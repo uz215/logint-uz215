@@ -473,7 +473,7 @@ def _find_entities(text: str, fm: dict):
     return wells, countries
 
 
-def ingest_markdown(conn, path: str, force: bool = False) -> str:
+def _ingest_markdown_impl(conn, path: str, force: bool = False) -> str:
     """入库一个 md 文件；返回 doc_id（已存在且未 force 时返回原 id）。"""
     mtime = os.path.getmtime(path)
     raw = open(path, encoding='utf-8', errors='replace').read()
@@ -565,10 +565,10 @@ def ingest_markdown(conn, path: str, force: bool = False) -> str:
     return doc_id
 
 
-def ingest_file(conn, path: str, force=False) -> str:
+def _ingest_file_impl(conn, path: str, force=False) -> str:
     ext = os.path.splitext(path)[1].lower()
     if ext == '.md':
-        return ingest_markdown(conn, path, force=force)
+        return _ingest_markdown_impl(conn, path, force=force)
     if ext == '.docx':
         return _ingest_docx(conn, path, force=force)
     raise ValueError('unsupported: ' + path)
@@ -613,7 +613,7 @@ def _ingest_docx(conn, path: str, force=False) -> str:
     return doc_id
 
 
-def ingest_directory(conn, root: str, limit: int | None = None, force=False,
+def _ingest_directory_impl(conn, root: str, limit: int | None = None, force=False,
                      exts=('.md', '.docx')) -> dict:
     """递归入库目录（默认 md/docx），返回统计。"""
     ok, fail = 0, []
@@ -627,7 +627,7 @@ def ingest_directory(conn, root: str, limit: int | None = None, force=False,
                 continue
             p = os.path.join(dp, f)
             try:
-                ingest_file(conn, p, force=force)
+                _ingest_file_impl(conn, p, force=force)
                 ok += 1
             except Exception as e:
                 fail.append((p, '%s: %s' % (type(e).__name__, e)))
@@ -635,3 +635,20 @@ def ingest_directory(conn, root: str, limit: int | None = None, force=False,
             if limit and n >= limit:
                 return {'ok': ok, 'fail': len(fail), 'errors': fail[:10], 'stopped_at_limit': limit}
     return {'ok': ok, 'fail': len(fail), 'errors': fail[:10]}
+
+
+# ── 兼容包装：旧入口一律回到 logknow.ingest 单一入口，避免分散入库 ──
+def ingest_markdown(conn, path: str, force: bool = False) -> str:
+    from logknow.ingest import ingest_markdown as _entry
+    return _entry(conn, path, force=force)
+
+
+def ingest_file(conn, path: str, force=False) -> str:
+    from logknow.ingest import ingest_file as _entry
+    return _entry(conn, path, force=force)
+
+
+def ingest_directory(conn, root: str, limit: int | None = None, force=False,
+                     exts=('.md', '.docx')) -> dict:
+    from logknow.ingest import ingest_directory as _entry
+    return _entry(conn, root, limit=limit, force=force, exts=exts)

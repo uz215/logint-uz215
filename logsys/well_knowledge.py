@@ -906,7 +906,7 @@ def ingest_well_knowledge_db(well_dir, well_name=None, results=None,
     """把井目录知识摘要写入 kb.db（文档/FTS/实体），并更新 manifest。"""
     import hashlib, json, os, time
     from .knowledge.db import connect
-    from .knowledge.ingest import ingest_markdown
+    from logknow.ingest import ingest_markdown
     if md_path:
         mp = Path(md_path)
         k = load_well_knowledge(well_name) or {}

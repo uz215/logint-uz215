@@ -4,12 +4,12 @@ title: logknow 入档流程与外文归一准则——bootstrap_knowledge.py 为
 type: 体系规则
 scope: 全局
 status: 已验证
-version: 1
-date: 2026-11-13
+version: 2
+date: 2026-11-24
 source: 用户定调（"用logknow来入档，也就是其目录下的bootstrap_knowledge.py"；"入库后的关键词可以是中文，但是扫描时的外文需要识别成中文入库，也就是不能重复"；本轮确认"文档全文+图谱双写"、"让它跑完再切 logknow"）
 supersedes: []
 relates: [K-SYS-001, K-SYS-002, K-SYS-003]
-code_ref: logknow/bootstrap_knowledge.py（GeoKnowledgeLoader / scan_docs_in_path / scanpath 子命令 / _cn 归一 / 合规粗筛）；logknow/bootstrap.py（再导出修复）；logknow/region_normalize.yaml（12 国英文别名 + 泰国条目 + 67 条术语）；logknow/region_normalizer.py（_key / normalize_term / normalize_phrase）；gen_kb_reports.py（分类说明「入档流程」章）
+code_ref: logknow/ingest.py（统一入库入口 ingest + backfill_classification）；logknow/bootstrap_knowledge.py（GeoKnowledgeLoader / scan_docs_in_path / scanpath 子命令 / _cn 归一 / 合规粗筛）；logknow/kb_scan.py（fast 后端）；logknow/ingest_static_geo.py（兼容包装）；logsys/knowledge/ingest.py（fulltext 后端 + 旧名兼容包装）；logsys/knowledge/ingest_rich.py（rich 后端）；logknow/region_normalize.yaml（12 国英文别名 + 泰国条目 + 67 条术语）；logknow/region_normalizer.py（_key / normalize_term / normalize_phrase）；gen_kb_reports.py（分类说明「入档流程」章）
 tags: [元原则, 知识管理, 入档流程, logknow, 知识图谱, 外文归一, 去重, 收录合规]
 ---
 
@@ -98,10 +98,41 @@ tags: [元原则, 知识管理, 入档流程, logknow, 知识图谱, 外文归�
   `python logknow/bootstrap_knowledge.py bootstrap` 与
   `python logknow/bootstrap_knowledge.py scanpath "G:/入库整理后"`，
   随后重算报告、全库合规复核、刷新四同步数字。
-- 遗留：`logknow/ingest_static_geo.py` 仍引用 `bootstrap_knowledge.GraphStore`（旧 JSON 图谱
-  `graph_store.json` 体系），与本正本的 `entity`/`fact` 落点不同，本轮**刻意未改动**，如需恢复该链路另议。
+- 遗留（已处置）：`logknow/ingest_static_geo.py` 曾引用已不存在的 `bootstrap_knowledge.GraphStore`
+  （旧 JSON 图谱 `graph_store.json` 体系）；现已改为 `logknow.ingest(mode='static_geo')` 兼容包装，
+  落点与本正本一致（SQLite `entity`/`fact`），详见第八节。
 
 ## 七、校正历史
 
 - 2026-11-13 v1：用户指定 logknow/bootstrap_knowledge.py 为入档正本，确立全文+图谱双写、
   外文归一中文不重复；修复断裂入口、扩充归一表、新增 scanpath 与归档优先，并完成临时环境验证。
+- 2026-11-24 v2：用户定调「作2-4，不备份」，处置旧 `ingest_static_geo.py` 断裂入口、
+  回填空分类文档、把全文/富文本/快速分块/图谱归档/static_geo 五条入库路径统一收敛到
+  `logknow.ingest()`；保留旧函数名的兼容包装，数据格式与错误处理不变。
+
+## 八、统一入库入口与参数映射（2026-11-24）
+
+唯一对外入口：`from logknow import ingest`（实现 `logknow/ingest.py`）。
+
+| mode | 用途 | 后端 | 关键参数 |
+|---|---|---|---|
+| `fulltext` | md/docx 全文 → doc/chunk/FTS + 实体/事实 | `logsys.knowledge.ingest._ingest_file_impl` / `_ingest_directory_impl` | `conn`, `force`, `limit`, `exts` |
+| `rich` | PDF/PPTX 富文本 → doc/chunk/FTS | `logsys.knowledge.ingest_rich` | `conn`, `limit` |
+| `fast` | 快速分块 → doc/chunk（路径+大小判重） | `logknow.kb_scan.scan_dir_ingest` | `db_path`, `dry_run`, `max_files`, `depth`, `chunk_size`, `overlap` |
+| `graph` | 原件归档 + 结构化抽取 → entity/fact | `logknow.bootstrap_knowledge.scan_docs_in_path` | `stats_out` |
+| `static_geo` | 28 国静态区域知识 → entity/fact | `GeoKnowledgeLoader.run()` | `db_path` |
+
+兼容映射（旧调用一律回到本入口，不再直接写库）：
+`logsys.knowledge.ingest_markdown/ingest_file/ingest_directory` → `logknow.ingest(mode='fulltext')`；
+`logsys.knowledge.build` 的全文/富文本两路 → `logknow.ingest(mode='fulltext'|'rich')`；
+`logsys/well_knowledge.py` → `logknow.ingest_markdown`；
+`bootstrap_knowledge.py bootstrap/scanpath` 与 `kb_scan.py` CLI → `logknow.ingest(mode='static_geo'|'graph'|'fast')`；
+`logknow/ingest_static_geo.py` 的 `ingest(gs, dry_run)` → `logknow.ingest(mode='static_geo')`（`gs` 仅保留参数位）。
+
+存量补分类：`logknow.backfill_classification()` 只给 `category` 为空的 doc 回填
+`category/tech_type/tech_minor/country/scope`，复用 `classify_knowledge` 与 `detect_country`，
+不覆盖已有分类、不动 doc/chunk 正文与 id；`dry_run=True` 只读统计。
+
+验证要点：① `py_compile` 全部改动模块；② 旧名包装与入口互调（monkeypatch 验证双向路由）；
+③ `backfill_classification(dry_run=True)` 只读通过；④ 回填后空分类归零、doc/chunk 总数不变；
+⑤ `static_geo` 兼容入口 dry-run 计数与 197 个 json 一致；⑥ 不新增独立入库 CLI。

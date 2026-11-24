@@ -19,7 +19,7 @@ import sys
 import time
 
 from .db import connect, stats, dedupe_entities
-from .ingest import ingest_directory
+from logknow.ingest import ingest as kb_ingest
 from .query import search
 from .cases import import_cases
 
@@ -64,7 +64,7 @@ def main(argv=None):
             print('没有可入库目录（--root 指定）', file=sys.stderr)
         for root in roots:
             print('入库:', root, flush=True)
-            r = ingest_directory(conn, root, limit=args.limit, force=args.force)
+            r = kb_ingest(root, mode='fulltext', conn=conn, limit=args.limit, force=args.force)
             print('  ok=%d fail=%d %s' % (r.get('ok', 0), r.get('fail', 0),
                                           json.dumps(r.get('errors', [])[:3], ensure_ascii=False)), flush=True)
             total['ok'] += r.get('ok', 0)
@@ -80,8 +80,7 @@ def main(argv=None):
             if not rr or not os.path.isdir(rr):
                 continue
             try:
-                from .ingest_rich import ingest_rich_directory
-                r = ingest_rich_directory(conn, rr, limit=rl)
+                r = kb_ingest(rr, mode='rich', conn=conn, limit=rl)
                 print('富文本入库: %s -> ok=%d skip=%d fail=%d' % (
                     rr, r.get('ok', 0), r.get('skip', 0), r.get('fail', 0)), flush=True)
                 total['ok'] += r.get('ok', 0)

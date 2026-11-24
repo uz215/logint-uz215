@@ -683,12 +683,12 @@ def cli_scan():
 def main():
     import sys
     argv = sys.argv[1:]
-    loader = GeoKnowledgeLoader(DB_PATH)
     if not argv:
         print("subcommand: check | bootstrap | scan | scanpath <root>")
         return
     if argv[0] == "check":
-        errs = loader.run()
+        from logknow.ingest import ingest as kb_ingest
+        errs = kb_ingest(mode='static_geo')['errors']
         if errs:
             print("\n==== 错误列表 ====")
             for e in errs:
@@ -696,7 +696,8 @@ def main():
         else:
             print("✅ 全部静态 geo 文件校验通过，无异常")
     elif argv[0] == "bootstrap":
-        errs = loader.run()
+        from logknow.ingest import ingest as kb_ingest
+        errs = kb_ingest(mode='static_geo')['errors']
         if errs:
             print(f"入库过程存在 {len(errs)} 条错误：")
             for e in errs:
@@ -710,7 +711,8 @@ def main():
             print("usage: bootstrap_knowledge.py scanpath <root>")
             return
         st: Dict[str, Any] = {}
-        cnt, errs = scan_docs_in_path(argv[1], stats_out=st)
+        from logknow.ingest import ingest as kb_ingest
+        cnt, errs = kb_ingest(argv[1], mode='graph', stats_out=st)
         print(f"\n[scanpath] 扫描 {st.get('scanned', 0)} / 归档原件 {st.get('archived', 0)} / "
               f"含结构化知识 {st.get('with_records', 0)} / 知识记录 {cnt}")
         print(f"[scanpath] 跳过：已入 {st.get('skip_known', 0)} / 无有效文本 {st.get('skip_no_text', 0)} / "
