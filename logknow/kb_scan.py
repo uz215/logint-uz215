@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """kb_scan：目录扫描入库。供 logknow 调用，也可独立运行。
 判重：路径+文件大小；进度：同目录 scan_state.json；dry-run 不写进度、不写库。
+paths 非空时只处理显式给定的文件（仍按 exts 过滤），用于全盘盘点后的定向入库。
 """
 import os, json, hashlib, sqlite3, argparse
 from pathlib import Path
@@ -135,7 +136,7 @@ def _chunks(text, size=1200, overlap=200):
 
 def scan_dir_ingest(root, dry_run=True, exts=('.pdf', '.docx', '.pptx', '.txt', '.md', '.las', '.xlsx', '.xls'),
                     db_path=None, max_files=None, chunk_size=1200, overlap=200, verbose=True,
-                    depth=None):
+                    depth=None, paths=None):
     db_path = _db_path(db_path)
     state = {}
     if os.path.exists(STATE_PATH):
@@ -182,28 +183,38 @@ def scan_dir_ingest(root, dry_run=True, exts=('.pdf', '.docx', '.pptx', '.txt', 
         stat.update({'ok': False, 'msg': '路径不存在：%s' % root})
         return stat
 
-    skip_dirs = {'$RECYCLE.BIN', 'System Volume Information', 'Windows', 'Program Files'}
-    files = []
-    dirs_walked = 0
-    stop = False
-    base_parts = len(root.parts)
-    for dp, dns, fns in os.walk(root):
-        dirs_walked += 1
-        if depth is not None and (len(Path(dp).parts) - base_parts) >= depth:
-            dns[:] = []
-        dns[:] = [d for d in dns if d not in skip_dirs and not d.startswith('.')]
-        if verbose and dirs_walked % 200 == 0:
-            print('  ...walked %d dirs, matched %d files' % (dirs_walked, len(files)), flush=True)
-        for fn in fns:
-            if fn.startswith('~$'):
-                continue
-            if Path(fn).suffix.lower() in exts:
-                files.append(Path(dp) / fn)
+    if paths is not None:
+        files = []
+        for p in paths:
+            fp = Path(p)
+            if fp.suffix.lower() in exts and fp.exists():
+                files.append(fp)
                 if max_files and len(files) >= max_files:
-                    stop = True
                     break
-        if stop:
-            break
+        dirs_walked = 0
+    else:
+        skip_dirs = {'$RECYCLE.BIN', 'System Volume Information', 'Windows', 'Program Files'}
+        files = []
+        dirs_walked = 0
+        stop = False
+        base_parts = len(root.parts)
+        for dp, dns, fns in os.walk(root):
+            dirs_walked += 1
+            if depth is not None and (len(Path(dp).parts) - base_parts) >= depth:
+                dns[:] = []
+            dns[:] = [d for d in dns if d not in skip_dirs and not d.startswith('.')]
+            if verbose and dirs_walked % 200 == 0:
+                print('  ...walked %d dirs, matched %d files' % (dirs_walked, len(files)), flush=True)
+            for fn in fns:
+                if fn.startswith('~$'):
+                    continue
+                if Path(fn).suffix.lower() in exts:
+                    files.append(Path(dp) / fn)
+                    if max_files and len(files) >= max_files:
+                        stop = True
+                        break
+            if stop:
+                break
 
     for fp in files:
         stat['scanned'] += 1
