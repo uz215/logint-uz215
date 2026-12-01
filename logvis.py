@@ -7,15 +7,23 @@
 # 4. 添加PE曲线刻度
 # =============================================================================
 
+# 【R84】必须最先预导入 PyMuPDF：pymupdf 新版 import 时会加载 onnxruntime C
+# 扩展，若晚于本文件下方的 Qt/matplotlib 导入会 access violation（详见
+# logsys/fitz_safe.py）。放在所有第三方 import 之前，一次锁定加载时机。
+from logsys.fitz_safe import preload as _fitz_preload  # noqa: E402
+_fitz_preload()
+
 import os
+import re
 import sys
 import json
+import colorsys
 import logging
 import math
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-from matplotlib.gridspec import GridSpec
+from matplotlib.gridspec import GridSpec as MplGridSpec
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox
 from matplotlib.path import Path as MplPath
 from matplotlib.patches import PathPatch
@@ -23,6 +31,29 @@ from pathlib import Path
 import datetime
 import shutil
 import tempfile
+
+# 【R81 合并交互绘图 / R83 切换 PyQt5】交互画布/窗口所需 import
+from dataclasses import dataclass, field, asdict
+import matplotlib                      # canvas 用 matplotlib.lines.Line2D 画道头色标
+try:                                    # matplotlib 3.10+ 推荐 qtagg（同时支持 PyQt5/PyQt6）
+    from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+except Exception:                       # 老版本仍提供 qt5agg
+    from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
+from matplotlib.figure import Figure
+from PyQt5.QtCore import Qt, QMimeData
+from PyQt5.QtGui import QDrag, QFont, QKeySequence, QColor
+from PyQt5.QtWidgets import QAction
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QFrame, QSplitter,
+    QTreeWidget, QTreeWidgetItem, QTabWidget, QComboBox, QLineEdit,
+    QPushButton, QLabel, QScrollArea, QScrollBar, QVBoxLayout, QHBoxLayout,
+    QAbstractItemView, QSizePolicy,
+    QDialog, QDialogButtonBox, QFormLayout, QColorDialog, QFileDialog,
+    QMenu, QTableWidget, QTableWidgetItem, QSpinBox, QDoubleSpinBox, QCheckBox,
+)
+from logsys import qtgui as _qg
+from logsys import project_model as pm
+from logsys import variable_catalog as vc
 
 # 【2026-10-20 RASHIDPUR_13】解除 Pillow 防炸图像素上限（默认 1.79 亿）。
 # 本模块只打开**本地自生成**的 PNG（深井 quick look 长图可超 4 亿像素，
@@ -63,6 +94,37 @@ PLOT_FORMATS = {
 TEMPLATES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'templates')
 _TEMPLATE_CACHE = {}          # key -> {'mtime': float, 'tpl': dict|None}
 _TEMPLATE_CACHE_MTIME = {}    # key -> 文件修改时间（GUI 常驻时改 json 可自动重载）
+
+
+def _curve_is_dead(data, col, tol_span=0.002):
+    """【R107】曲线是否"死曲线"：几乎没数据，或全程一条直线。
+
+    logInt 侧 drop_invalid_curves() 已在解释前剔除并留痕
+    （data.attrs['dropped_curves']），这里再兜一次，保证单独打开 LAS
+    绘图时也不会画出 SP 这种恒定曲线。
+    """
+    try:
+        _dr = (getattr(data, 'attrs', {}) or {}).get('dropped_curves') or {}
+        if col in _dr:
+            return True
+        v = pd.to_numeric(data[col], errors='coerce')
+        if getattr(v, 'dtype', None) == bool or str(v.dtype) == 'boolean':
+            v = v.astype(float)
+        n = int(v.notna().sum())
+        if n == 0 or n < max(10, int(0.05 * len(v))):
+            return True
+        p5 = float(v.quantile(0.05))
+        p95 = float(v.quantile(0.95))
+        # 与 logInt 同一把尺：跨度 <5% 物理量程即死曲线（SP 本井 5mV/220mV）
+        _scale = {'SP': 220.0, 'GR': 150.0, 'KTH': 150.0, 'DEN': 1.0,
+                  'RHOB': 1.0, 'CNL': 0.5, 'DT': 150.0, 'PE': 10.0,
+                  'CAL': 20.0, 'RT': 3.0, 'SW': 100.0, 'POR': 50.0}.get(
+                      str(col).upper(), 1.0)
+        if not np.isfinite(p5) or not np.isfinite(p95):
+            return True
+        return (p95 - p5) < max(0.05 * _scale, 1e-9)
+    except Exception:
+        return False
 
 
 def load_plot_template(key, use_cache=True):
@@ -375,6 +437,20 @@ def _lith_bg_color(lith_name):
     return LITH_BG_COLORS.get(str(lith_name).lower(), '#D3D3D3')
 
 
+# 【R136】PROFILE 道矿物比例带（静态图与交互图共用同一套候选列/颜色/符号）。
+# 顺序即堆叠顺序：泥质 → 石英 → 方解石 → 白云石；孔隙度在右端留白。
+PROFILE_MINERALS = [
+    (['VOL_ILLITE', 'VClay', 'VSH'], 'shale', 'Shale',
+     _lith_bg_color('shale'), 'ref'),
+    (['VQuartz', 'VSAND'], 'sandstone', 'Sandstone',
+     _lith_bg_color('sandstone'), 'ref'),
+    (['VOL_CALCITE', 'VCalcite'], 'limestone', 'Limestone',
+     _lith_bg_color('limestone'), 'ref'),
+    (['VOL_DOLOM', 'VDolomite'], 'dolomite', 'Dolomite',
+     _lith_bg_color('dolomite'), 'ref'),
+]
+
+
 # ---------------------------------------------------------------------------
 # 【2026-10-20 用户定案】岩性符号"一切以 symbol/ 参考图为准"：全部有可用
 # 参考图的岩性统一走参考图墨迹瓦片（kind 'ref'）——符号几何直接取参考图
@@ -524,6 +600,17 @@ _SYMBOL_REF_UNIT = {
     # 512²：一格 73x128，短线 63x23、列隙 10 → 20x30 单元得线长 17px/线厚
     # 5.4px/列隙 2.7px；Sandstone.png 128²：点 Φ10/格 16 → 54x54 单元得点
     # Φ6.4px/隙 3.2px），使短线、点阵在被压缩显示后仍可分辨。
+    # 【R68 用户反馈"2440m 这一排泥岩小短线看得很模糊、各行大小/深浅不一"】
+    # 整页 150dpi 栅格嵌入 200in 页（PDF 上限），屏幕 100% 时整页被压缩
+    # ~3.7 倍 → 10x18 单元里 1.4px 的横线间隙、3px 的线厚被插值糊成一整条，
+    # 逐行看即"深浅不一"。按**参考图原始 motif 比例**放大单元（Shale.png
+    # 512²：一格 73x128，短线 63x23、列隙 10 → 20x30 单元得线长 17px/线厚
+    # 5.4px/列隙 2.7px；Sandstone.png 128²：点 Φ10/格 16 → 54x54 单元得点
+    # Φ6.4px/隙 3.2px），使短线、点阵在被压缩显示后仍可分辨。
+    # 【R133】格距（瓦片尺寸）保持不变以免纹理变密；改为在瓦片内部对墨迹
+    # 做腐蚀（见 _SYMBOL_REF_INK_ERODE），泥岩横条变细、砂岩黑点变小。
+    # 【R136】用户要求再窄/再小：泥岩纵向 2px、横向 1px（保留长度只压薄），
+    # 砂岩纵横各 2px（点由 6×6 收到 2×2）。
     'Shale.png': (13, 53, 73, 128, 20, 30),
     'Sandstone.png': (10, 15, 96, 96, 54, 54),
     # 【2026-10-30 R54】basalt 原生 motif 单元：96px 参考图含 2×2 个 Γ
@@ -532,6 +619,95 @@ _SYMBOL_REF_UNIT = {
     # 28px ⇒ Γ 间距=28px（=2026-10-20 确认格距的本意：一个 Γ 一个单元）。
     'basalt.png': (0, 0, 48, 48, 28, 28),
 }
+
+# 【R133】motif 单元内墨迹腐蚀半径（像素）：只把符号本身变细/变小，瓦片
+# 格距与行列间距保持不变，因此纹理不会变密。0=不处理。
+_SYMBOL_REF_INK_ERODE = {
+    # 仅作非砂/泥岩的通用兜底；Shale/Sandstone 走下面的精确形状重绘。
+    'Shale.png': (0, 0),
+    'Sandstone.png': (0, 0),
+}
+
+# 【R136】砂/泥 motif 的最终墨迹形状：不再靠腐蚀掉像素（会掉到 3% 以下
+# 让纹理发虚），而是把每个连通的符号按原长度/位置重绘成固定尺寸：
+# - Shale：横条保留原长度，厚度固定 3px（R133 为 4px，再压薄 1px）；
+# - Sandstone：每个点固定 3×3px（R133 为 4×4px，再缩小）。
+_SYMBOL_REF_INK_SHAPE = {
+    'Shale.png': ('bar', 2, 12),   # 厚度 2px，最长 12px（只留一条细横线）
+    'Sandstone.png': ('square', 3),
+}
+
+
+def _erode_mask(mask, px=1, px_x=None):
+    """二维布尔墨迹掩膜腐蚀：纵向 px 圈、横向 px_x 圈（默认等量）。
+
+    边界按无缝平铺回卷，因此泥岩横条只变窄不变短、砂岩点只变小不位移。
+    """
+    m = np.asarray(mask, dtype=bool)
+    py = max(0, int(px))
+    pxx = py if px_x is None else max(0, int(px_x))
+    for _ in range(py):
+        m = m & np.roll(m, 1, axis=0) & np.roll(m, -1, axis=0)
+    for _ in range(pxx):
+        m = m & np.roll(m, 1, axis=1) & np.roll(m, -1, axis=1)
+    return m
+
+
+def _ink_components(mask):
+    """四邻接连通域（瓦片边界视作可回卷），返回 [(ys, xs), ...]。"""
+    m = np.asarray(mask, dtype=bool)
+    h, w = m.shape[:2]
+    seen = np.zeros_like(m, dtype=bool)
+    comps = []
+    for y0, x0 in zip(*np.where(m)):
+        if seen[y0, x0]:
+            continue
+        stack = [(int(y0), int(x0))]
+        seen[y0, x0] = True
+        pts = []
+        while stack:
+            y, x = stack.pop()
+            pts.append((y, x))
+            for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                yy, xx = (y + dy) % h, (x + dx) % w
+                if m[yy, xx] and not seen[yy, xx]:
+                    seen[yy, xx] = True
+                    stack.append((yy, xx))
+        ys = np.array([p[0] for p in pts], dtype=int)
+        xs = np.array([p[1] for p in pts], dtype=int)
+        comps.append((ys, xs))
+    return comps
+
+
+def _shape_ink_mask(mask, kind='bar', size=3, max_len=None):
+    """按连通符号重绘固定尺寸墨迹，保证砂/泥纹理不再发虚。
+
+    bar   ：保留原横向长度（可限 max_len），厚度固定 size 像素；
+    square：每个点重绘成 size×size 实心方块。
+    """
+    m = np.asarray(mask, dtype=bool)
+    if not m.any():
+        return m
+    h, w = m.shape[:2]
+    half = max(1, int(size)) // 2
+    out = np.zeros_like(m)
+    for ys, xs in _ink_components(m):
+        if kind == 'bar':
+            cy = int(round((int(ys.min()) + int(ys.max())) / 2.0))
+            xcols = np.unique(xs.astype(int) % w)
+            if max_len and len(xcols) > int(max_len):
+                xcols = np.sort(xcols)
+                start = (len(xcols) - int(max_len)) // 2
+                xcols = xcols[start:start + int(max_len)]
+            for yy in range(cy - half, cy + half + 1):
+                out[yy % h, xcols] = True
+        else:
+            cy = int(round(float(ys.mean())))
+            cx = int(round(float(xs.mean())))
+            for yy in range(cy - half, cy + half + 1):
+                for xx in range(cx - half, cx + half + 1):
+                    out[yy % h, xx % w] = True
+    return out
 
 
 def _ref_row_phase(ref_file):
@@ -795,6 +971,17 @@ def _lith_ink_tile(ref_file, tpx=None):
                 _frac = float(_cm.mean())
                 _frac = min(max(_frac, 0.01), 0.6)
                 _m = _cov >= float(np.quantile(_cov, 1.0 - _frac))
+                _shape = _SYMBOL_REF_INK_SHAPE.get(str(ref_file))
+                if _shape:
+                    _m = _shape_ink_mask(_m, *_shape)
+                else:
+                    _er = _SYMBOL_REF_INK_ERODE.get(str(ref_file), 0)
+                    if isinstance(_er, (tuple, list)):
+                        _ey, _ex = int(_er[0]), int(_er[1])
+                    else:
+                        _ey = _ex = int(_er or 0)
+                    if _ey or _ex:
+                        _m = _erode_mask(_m, _ey, _ex)
                 a = np.empty((_th, _tw, 3), dtype=np.float64)
                 a[_m] = _inkc
                 a[~_m] = _bgc
@@ -2282,67 +2469,6 @@ def _ql_vtable(fig, x_left, x_right, y_top, y_bottom, rows, fontsize=6.5,
     return y_mid, y_bottom
 
 
-def _ql_bhcs_table(fig, x_left, x_right, y_top, y_bottom, bh_rows, cs_rows,
-                   bh_title='BOREHOLE RECORD', cs_title='CASING RECORD',
-                   du='ft'):
-    """BOREHOLE RECORD | CASING RECORD 并排 3 列表格（样本第 0 页第二段）。
-
-    rows: [{size, from, to}, ...]（SIZE/FROM/TO 三列）
-    du: 深度单位（'ft'/'m'）——SIZE 列统一追加 IN（英寸），FROM/TO 追加深度单位；
-        值已自带单位（含字母）时不再重复追加。
-    """
-    from matplotlib.lines import Line2D
-    import re
-    _dep_unit = ' FT' if str(du).lower().startswith('ft') else ' M'
-
-    def _u(v, unit):
-        s = str(v).strip()
-        if not s:
-            return ''
-        if re.search(r'[A-Za-z]', s):
-            return s  # 已带单位（如 "26 IN"）
-        return s + unit
-
-    half = (x_right - x_left) / 2
-    for _sec, (_x0, _x1, _title, _rows) in enumerate((
-            (x_left, x_left + half, bh_title, bh_rows),
-            (x_left + half, x_right, cs_title, cs_rows))):
-        fig.text((_x0 + _x1) / 2, y_top - 0.004, _title, fontsize=8,
-                 fontweight='bold', ha='center', va='top',
-                 fontfamily='Microsoft YaHei', color='black')
-        _th = y_top - 0.022  # 表头行
-        _cw = (_x1 - _x0) / 3
-        for _ci, _h in enumerate(('SIZE', 'FROM', 'TO')):
-            fig.text(_x0 + (_ci + 0.5) * _cw, _th, _h, fontsize=6.5,
-                     fontweight='bold', ha='center', va='center',
-                     fontfamily='Microsoft YaHei', color='black')
-            fig.add_artist(Line2D([_x0 + _ci * _cw, _x0 + _ci * _cw],
-                                  [_th - 0.012, y_bottom], color='black',
-                                  linewidth=0.4, transform=fig.transFigure,
-                                  zorder=2900))
-        _n_rows = max(len(_rows), 1)
-        _rh = (y_bottom - _th) / (_n_rows + 1)
-        for _ri, _r in enumerate(_rows):
-            _ry = _th - (_ri + 1.5) * _rh
-            _vals = [_u(_r.get('size', ''), ' IN'),
-                     _u(_r.get('from', ''), _dep_unit),
-                     _u(_r.get('to', ''), _dep_unit)]
-            for _ci, _v in enumerate(_vals):
-                fig.text(_x0 + (_ci + 0.5) * _cw, _ry, _v, fontsize=6.5,
-                         ha='center', va='center',
-                         fontfamily='Microsoft YaHei', color='black')
-            fig.add_artist(Line2D([_x0, _x1], [_ry + _rh / 2, _ry + _rh / 2],
-                                  color='black', linewidth=0.4,
-                                  transform=fig.transFigure, zorder=2900))
-        # 表格外框
-        fig.add_artist(Line2D([_x0, _x1], [_th - 0.012, _th - 0.012],
-                              color='black', linewidth=0.5,
-                              transform=fig.transFigure, zorder=2900))
-        fig.add_artist(Line2D([_x1, _x1], [_th - 0.012, y_bottom],
-                              color='black', linewidth=0.5,
-                              transform=fig.transFigure, zorder=2900))
-
-
 def _ql_rotated_header(rows1, rows2, well_name, title_text, scale_text,
                        company_logo, contractor_logo, bh_rows=None,
                        cs_rows=None, disclaimer='', legend_title='',
@@ -3243,8 +3369,146 @@ def _save_single_page_pdf_from_image(im, pdf_path, dpi=150):
         return None
 
 
+def _assemble_ql_vector(well_name, p1, p2, legend, body_pdf_path,
+                        footer, pdf_out_dir, timestamp, dpi=150):
+    """R146：quick look 单页矢量 PDF 组装。
+
+    页1/页2/LEGEND/footer 仍是小面积栅格表（无纹理），正图主体直接嵌入
+    matplotlib 生成的矢量 PDF 页面（show_pdf_page），不再把整张正图压成
+    150dpi 位图。这样查看器缩放时只重采样局部纹理块，不会出现整页
+    20–40m 周期的摩尔纹。
+
+    body_pdf_path 必须是正图 figure 单独导出的 PDF；legend 为 LEGEND 表
+    PIL Image，拼接顺序与原 _assemble_ql_full 一致：p1 → p2 → legend →
+    body → footer。
+    """
+    import io as _io
+    import fitz
+    from PIL import Image as _PIL
+
+    _PIL.MAX_IMAGE_PIXELS = None
+    _out = Path(pdf_out_dir) if pdf_out_dir else Path('.')
+    _pdf = _out / f'{well_name}_quicklook_{timestamp}.pdf'
+
+    def _im(_x):
+        if _x is None:
+            return None
+        if isinstance(_x, _PIL.Image):
+            return _x.convert('RGB')
+        if not Path(_x).exists():
+            return None
+        return _PIL.open(str(_x)).convert('RGB')
+
+    def _png_bytes(_img):
+        _buf = _io.BytesIO()
+        _img.save(_buf, format='PNG')
+        _v = _buf.getvalue()
+        _buf.close()
+        return _v
+
+    try:
+        _bdoc = fitz.open(str(body_pdf_path))
+        _brect = _bdoc[0].rect
+        # 页宽以正图物理宽度为准（px/dpi*72pt），其它页按此宽度等比缩放
+        _width = _brect.width
+        _body_h = _brect.height
+        _rows = []
+        for _img in (_im(p1), _im(p2), _im(legend)):
+            if _img is None:
+                continue
+            _h = _img.height * _width / max(1, _img.width)
+            _rows.append(('img', _img, _h))
+        _rows.append(('body', None, _body_h))
+        _f = _im(footer)
+        if _f is not None:
+            _rows.append(('img', _f, _f.height * _width / max(1, _f.width)))
+        _total_h = sum(_r[2] for _r in _rows)
+        _scale = min(1.0, 14400.0 / max(_width, _total_h))
+        _w_pt, _h_pt = _width * _scale, _total_h * _scale
+        _doc = fitz.open()
+        _page = _doc.new_page(width=_w_pt, height=_h_pt)
+        _y = 0.0
+        for _kind, _img, _rh in _rows:
+            _rh *= _scale
+            _rect = fitz.Rect(0, _y, _w_pt, _y + _rh)
+            if _kind == 'body':
+                _page.show_pdf_page(_rect, _bdoc, 0, keep_proportion=False)
+            else:
+                _page.insert_image(_rect, stream=_png_bytes(_img))
+            _y += _rh
+        # 底部外框粗线，与原长图一致
+        try:
+            _page.draw_line(fitz.Point(0, _h_pt - 2),
+                            fitz.Point(_w_pt, _h_pt - 2),
+                            color=(0, 0, 0), width=2)
+        except Exception:
+            pass
+        _doc.save(str(_pdf), deflate=True, garbage=4)
+        _doc.close()
+        _bdoc.close()
+        logger.info('矢量单页 PDF 已生成: %s (%.1fx%.1f in)',
+                    _pdf.absolute(), _w_pt / 72, _h_pt / 72)
+        return None, str(_pdf.absolute())
+    except Exception as _e:
+        logger.warning('矢量 PDF 组装失败，回退位图拼接: %s', _e)
+        return None, None
+
+
+def _assemble_vector_page(body_pdf_path, footer_img, pdf_path):
+    """R147：单页矢量 PDF（正图主体矢量 + 可选 footer 小条位图）。
+
+    综合图（非 quicklook）使用：主体 figure 直接存矢量 PDF，footer 道头条
+    仍按原逻辑裁成小图，嵌在矢量页下方；页面仍保持单页、200in 上限。
+    """
+    import io as _io
+    import fitz
+    from PIL import Image as _PIL
+
+    try:
+        _bdoc = fitz.open(str(body_pdf_path))
+        _brect = _bdoc[0].rect
+        _w = _brect.width
+        _body_h = _brect.height
+        _ft = None
+        if footer_img is not None:
+            _ft = (footer_img.convert('RGB')
+                   if isinstance(footer_img, _PIL.Image)
+                   else _PIL.open(str(footer_img)).convert('RGB'))
+        _ft_h = (_ft.height * _w / max(1, _ft.width)) if _ft is not None else 0.0
+        _total = _body_h + _ft_h
+        _scale = min(1.0, 14400.0 / max(_w, _total))
+        _w_pt, _h_pt = _w * _scale, _total * _scale
+        _doc = fitz.open()
+        _page = _doc.new_page(width=_w_pt, height=_h_pt)
+        _page.show_pdf_page(fitz.Rect(0, 0, _w_pt, _body_h * _scale),
+                            _bdoc, 0, keep_proportion=False)
+        if _ft is not None:
+            _buf = _io.BytesIO()
+            _ft.save(_buf, format='PNG')
+            _page.insert_image(
+                fitz.Rect(0, _body_h * _scale, _w_pt, _h_pt),
+                stream=_buf.getvalue())
+            _buf.close()
+        try:
+            _page.draw_line(fitz.Point(0, _h_pt - 2),
+                            fitz.Point(_w_pt, _h_pt - 2),
+                            color=(0, 0, 0), width=2)
+        except Exception:
+            pass
+        _doc.save(str(pdf_path), deflate=True, garbage=4)
+        _doc.close()
+        _bdoc.close()
+        logger.info('矢量单页 PDF 已生成: %s (%.1fx%.1f in)',
+                    Path(str(pdf_path)).absolute(), _w_pt / 72, _h_pt / 72)
+        return str(Path(str(pdf_path)).absolute())
+    except Exception as _e:
+        logger.warning('矢量单页 PDF 组装失败: %s', _e)
+        return None
+
+
 def _assemble_ql_full(well_name, p1_path, p2_path, p3_path, out_dir,
-                      timestamp, dpi=150, footer_path=None, pdf_out_dir=None):
+                      timestamp, dpi=150, footer_path=None, pdf_out_dir=None,
+                      body_pdf_path=None, legend_img=None):
     """【2026-10-13 用户定案】quick look 完整一张图（对齐样本格式）。
 
     样本 BET-1 PDF 为"一张连续图"：页1 右转信息表 → 页2 免责+BH/CS 表 →
@@ -3272,6 +3536,14 @@ def _assemble_ql_full(well_name, p1_path, p2_path, p3_path, out_dir,
     _out = Path(out_dir) if out_dir else Path('.')
     _pdf = Path(pdf_out_dir) if pdf_out_dir else _out
     _pdf = _pdf / f'{well_name}_quicklook_{timestamp}.pdf'
+
+    # R146：优先走矢量正图路径；失败再回退原整页位图拼接
+    if body_pdf_path and Path(str(body_pdf_path)).exists():
+        _vp, _vpdf = _assemble_ql_vector(
+            well_name, p1_path, p2_path, legend_img, body_pdf_path,
+            footer_path, pdf_out_dir, timestamp, dpi=dpi)
+        if _vpdf:
+            return _vp, _vpdf
 
     def _ql_to_img(_x):
         if _x is None:
@@ -3571,255 +3843,6 @@ def _ql_header_rows_from_cfg(_tpl, quicklook_config, well_info, param_info, du):
     return _mk(_fv.get('table1')), _mk(_fv.get('table2'))
 
 
-def _render_quicklook_header_page(well_info, param_info, results, well_name, output_dir,
-                                  company_logo=None, contractor_logo=None,
-                                  quicklook_config=None, _du='ft'):
-    """两页式 quick look 第 1 页：横向信息表页（转 90 度排布的信息表）。
-
-    页面从上到下依次为：
-      1) 标题条：左上 company 图标 / 右上 contractor 图标 / 中央图名
-      2) 井信息表（竖向两列 label:value，含 BOREHOLE RECORD / CASING RECORD 分组）
-      3) 免责声明（DISCLAIMER，图版 header_page.disclaimer 可配）
-      4) 图例（流体类别 12 类，每行 items_per_row 项）
-      5) 页脚：出图时间/程序说明
-
-    参照 BET-1_8.5IN_SLAM_Res_MD200_20261003.pdf 第一页版式；
-    布局与文案全部读 templates/qlpt.json 的 header_page 段。
-    返回保存的 PNG 绝对路径。
-    """
-    import datetime
-    _tpl = load_plot_template('qlpt') or {}
-    _fig_cfg = _tpl.get('figure') or {}
-    _title_cfg = _tpl.get('title') or {}
-    _hp = _tpl.get('header_page') or {}
-    _lg = _tpl.get('legend') or {}
-    _hdr = _tpl.get('header') or {}
-    _font_cfg = _tpl.get('font') or {}
-
-    _du_u = str(_du).upper()
-    figwidth = float(_fig_cfg.get('figwidth_inch') or 24)
-    dpi = int(_fig_cfg.get('dpi') or 150)
-    page_h = float(_hp.get('height_inch') or 13.0)
-    fig = plt.figure(figsize=(figwidth, page_h), dpi=dpi)
-    fig.patch.set_facecolor('white')
-
-    _family = _font_cfg.get('family') or 'Microsoft YaHei'
-
-    # ---- 甲方固定信息（quicklook_config.header_fixed > 图版 header.fixed > 数据源） ----
-    _qfix = {}
-    if quicklook_config and isinstance(quicklook_config, dict):
-        _qfix = quicklook_config.get('header_fixed') or {}
-    if not _qfix:
-        _qfix = _hdr.get('fixed') or {}
-    _QL_EMPTY = {'', 'unknown', 'n/a', 'na', 'none', 'nan', '-', 'null', 'undefined'}
-    for _k, _v in _qfix.items():
-        if _v and str(well_info.get(_k, '')).strip().lower() in _QL_EMPTY:
-            well_info[_k] = str(_v)
-
-    # 【2026-10-14 用户定案】钻头/套管优先取 <井名>info.json（人工修改生效）
-    _qbh = _wellinfo_rec_rows(well_info.get('borehole_record')) or \
-        ((quicklook_config or {}).get('borehole_record') if quicklook_config else None)
-    if not _qbh:
-        _qbh = _hdr.get('borehole_record')
-    _qcs = _wellinfo_rec_rows(well_info.get('casing_record')) or \
-        ((quicklook_config or {}).get('casing_record') if quicklook_config else None)
-    if not _qcs:
-        _qcs = _hdr.get('casing_record')
-
-    def _fmt_val(v):
-        if v is None or str(v).strip() == '':
-            return ''
-        try:
-            return f'{float(v):.2f}'
-        except (ValueError, TypeError):
-            return str(v)
-
-    _bh_txt = ('; '.join(f"{r.get('size', '')}in {r.get('from', '')}-{r.get('to', '')}{_du_u}"
-                         for r in _qbh) if _qbh else '')
-    _cs_txt = ('; '.join(f"{r.get('size', '')}in {r.get('from', '')}-{r.get('to', '')}{_du_u}"
-                         for r in _qcs) if _qcs else '')
-
-    # ---- 组装信息表行（读图版 header.fields；__section__ 为分组标题行） ----
-    _fields = _hdr.get('fields') or [
-        ['Company', 'company'], ['Country', 'country'], ['Field', 'field_name'],
-        ['Well Name', 'well_name'], ['Area', 'area'], ['Log Date', 'log_date'],
-        ['Datum', 'permanent_datum'], ['TD', 'stop_depth'],
-        ['BOREHOLE RECORD', '__section__'], ['Bit Size / Section', 'borehole_section'],
-        ['Start Depth', 'start_depth'], ['Stop Depth', 'stop_depth'],
-        ['Mud Type', 'drilling_fluid_type'], ['Mud Density', 'drilling_fluid_density'],
-        ['Mud Viscosity', 'drilling_fluid_viscosity'], ['Mud Loss', 'drilling_fluid_loss'],
-        ['CASING RECORD', '__section__'], ['Casing Size / Section', 'casing_section'],
-        ['Casing Shoe', 'casing_shoe_depth'], ['Cement TOC', 'cement_top_depth'],
-    ]
-    _rows = []
-    for _label, _key in _fields:
-        if _key == '__section__':
-            _rows.append((_label, None, True))
-            continue
-        if _key == 'borehole_section':
-            _val = _bh_txt
-        elif _key == 'casing_section':
-            _val = _cs_txt
-        elif _key in ('start_depth', 'stop_depth', 'casing_shoe_depth', 'cement_top_depth'):
-            _raw = well_info.get(_key, '')
-            _val = f"{_fmt_val(_raw)} {_du_u}" if _raw else ''
-        elif _key in ('drilling_fluid_density', 'drilling_fluid_viscosity',
-                      'drilling_fluid_loss', 'bit_size'):
-            _val = _fmt_val(param_info.get(_key, ''))
-        else:
-            _val = str(well_info.get(_key, '') or param_info.get(_key, '') or '')
-        _rows.append((_label, _val, False))
-
-    # ---- 1. 标题条 ----
-    _title_txt = _hp.get('title') or _title_cfg.get('template') or \
-        '{well} Well Logging Interpretation Result Plot'
-    try:
-        _title_txt = _title_txt.format(
-            well=well_name,
-            start=well_info.get('start_depth', ''),
-            stop=well_info.get('stop_depth', ''),
-            unit=_du_u)
-    except Exception:
-        _title_txt = f'{well_name} Well Logging Interpretation Result Plot'
-
-    _title_h_ratio = float(_hp.get('title_height_ratio') or 0.10)
-    _title_bottom = 1.0 - _title_h_ratio
-    fig.text(0.5, _title_bottom + _title_h_ratio * 0.42, _title_txt,
-             fontsize=int(_hp.get('title_fontsize') or _title_cfg.get('fontsize') or 16),
-             fontweight=_title_cfg.get('fontweight') or 'bold',
-             color=_title_cfg.get('color') or '#000000',
-             ha='center', va='center', fontfamily=_family)
-    _draw_logo_pair(fig, company_logo, contractor_logo,
-                    logo_cx=_title_bottom + _title_h_ratio * 0.5,
-                    logo_h_ratio=0.68,
-                    title_zone_top=1.0)
-
-    # ---- 2. 信息表（竖向两列，label 左 value 右；section 行整宽） ----
-    _table_x0 = float(_hp.get('table_x0') or 0.02)
-    _table_x1 = float(_hp.get('table_x1') or 0.98)
-    _table_top = float(_hp.get('table_top') or 0.90)
-    _table_bottom = float(_hp.get('table_bottom') or 0.42)
-    _n_rows = len(_rows)
-    _rh = (_table_top - _table_bottom) / _n_rows if _n_rows else 0.02
-    _row_fs = int(_hp.get('table_fontsize') or _hdr.get('table_fontsize') or 8)
-
-    # 边框
-    from matplotlib.lines import Line2D
-    fig.add_artist(Line2D([_table_x0, _table_x1], [_table_top, _table_top],
-                          color='black', linewidth=0.6, transform=fig.transFigure))
-    fig.add_artist(Line2D([_table_x0, _table_x1], [_table_bottom, _table_bottom],
-                          color='black', linewidth=0.6, transform=fig.transFigure))
-    fig.add_artist(Line2D([_table_x0, _table_x0], [_table_top, _table_bottom],
-                          color='black', linewidth=0.6, transform=fig.transFigure))
-    fig.add_artist(Line2D([_table_x1, _table_x1], [_table_top, _table_bottom],
-                          color='black', linewidth=0.6, transform=fig.transFigure))
-    _label_w = float(_hp.get('label_width_ratio') or 0.24)
-    fig.add_artist(Line2D([_table_x0 + (_table_x1 - _table_x0) * _label_w,
-                           _table_x0 + (_table_x1 - _table_x0) * _label_w],
-                          [_table_top, _table_bottom], color='black',
-                          linewidth=0.4, transform=fig.transFigure))
-    for _i, (_label, _val, _is_sec) in enumerate(_rows):
-        _yc = _table_top - (_i + 0.5) * _rh
-        if _is_sec:
-            # 分组标题行：整宽浅灰底 + 粗体
-            fig.add_artist(plt.Rectangle((_table_x0, _yc - _rh / 2),
-                                         _table_x1 - _table_x0, _rh,
-                                         transform=fig.transFigure,
-                                         facecolor='#E8E8E8', edgecolor='black',
-                                         linewidth=0.4, zorder=3000))
-            fig.text((_table_x0 + _table_x1) / 2, _yc, _label,
-                     fontsize=_row_fs + 1, fontweight='bold', ha='center',
-                     va='center', fontfamily=_family, color='black', zorder=3001)
-        else:
-            fig.text(_table_x0 + 0.004, _yc, _label, fontsize=_row_fs,
-                     ha='left', va='center', fontfamily=_family, color='black')
-            fig.text(_table_x0 + (_table_x1 - _table_x0) * _label_w + 0.004,
-                     _yc, str(_val), fontsize=_row_fs, ha='left', va='center',
-                     fontfamily=_family, color='black')
-        if _i < _n_rows - 1:
-            fig.add_artist(Line2D([_table_x0, _table_x1], [_yc - _rh / 2, _yc - _rh / 2],
-                                  color='#AAAAAA', linewidth=0.3,
-                                  transform=fig.transFigure))
-
-    # ---- 3. 免责声明 ----
-    _disc = _hp.get('disclaimer') or (
-        'DISCLAIMER: This Quick Look interpretation is generated automatically by '
-        'computer-aided log interpretation software. Results are preliminary and for '
-        'reference only. Final interpretation, reservoir evaluation and well testing '
-        'recommendations must be reviewed and confirmed by qualified petrophysicists '
-        'and geologists.'
-    )
-    _disc_top = float(_hp.get('disclaimer_top') or 0.40)
-    _disc_bottom = float(_hp.get('disclaimer_bottom') or 0.335)
-    _disc_fs = int(_hp.get('disclaimer_fontsize') or 7)
-    fig.add_artist(plt.Rectangle((_table_x0, _disc_bottom),
-                                 _table_x1 - _table_x0, _disc_top - _disc_bottom,
-                                 transform=fig.transFigure,
-                                 facecolor='#FAFAFA', edgecolor='#999999',
-                                 linewidth=0.4, zorder=3000))
-    fig.text((_table_x0 + _table_x1) / 2, (_disc_top + _disc_bottom) / 2,
-             _disc, fontsize=_disc_fs, ha='center', va='center',
-             fontfamily=_family, color='#444444', zorder=3001)
-
-    # ---- 4. 图例（流体类别，每行 items_per_row 项） ----
-    _lg_items = []
-    if quicklook_config and quicklook_config.get('legend_items'):
-        _lg_items = [(it['label'], it.get('color', '#bdbdbd'))
-                     for it in quicklook_config['legend_items']]
-    if not _lg_items:
-        _lg_items = [(it['label'], it['color']) for it in _lg.get('items') or []]
-    _lg_title = (quicklook_config or {}).get('legend_title') or _lg.get('title') or \
-        'LEGEND OF WELL-LOGGING RESULT'
-    _per_row = int(_lg.get('items_per_row') or 6)
-    _lg_rows = max(1, (len(_lg_items) + _per_row - 1) // _per_row)
-    _lg_top = float(_hp.get('legend_top') or 0.33)
-    _lg_bottom = float(_hp.get('legend_bottom') or 0.09)
-    _lg_h = _lg_top - _lg_bottom
-    # 标题行
-    fig.text((_table_x0 + _table_x1) / 2, _lg_top - _lg_h * 0.10,
-             _lg_title + ':', fontsize=int(_hp.get('legend_title_fontsize') or 8),
-             ha='center', va='center', fontweight='bold',
-             fontfamily=_family, color='black')
-    _row_h = (_lg_h * 0.78) / _lg_rows
-    _sq = min(_row_h * 0.6, 0.018)
-    for _r in range(_lg_rows):
-        _items = _lg_items[_r * _per_row: (_r + 1) * _per_row]
-        _yc = _lg_top - _lg_h * 0.20 - (_r + 0.5) * _row_h
-        _n = len(_items)
-        for _j, (_name, _color) in enumerate(_items):
-            _cx = _table_x0 + (_table_x1 - _table_x0) * (0.5 - _n * 0.075 + _j * 0.15)
-            fig.add_artist(plt.Rectangle((_cx, _yc - _sq / 2), _sq, _sq,
-                                         transform=fig.transFigure,
-                                         facecolor=_color, edgecolor='black',
-                                         linewidth=0.4, zorder=3000))
-            fig.text(_cx + _sq + 0.003, _yc, _name,
-                     fontsize=int(_lg.get('item_fontsize') or 5),
-                     ha='left', va='center', fontfamily=_family, color='black')
-
-    # ---- 5. 页脚 ----
-    _foot = f'Quick Look Interpretation  |  Generated: {datetime.datetime.now():%Y-%m-%d %H:%M}  |  logvis (logInt)'
-    fig.text((_table_x0 + _table_x1) / 2, 0.035, _foot,
-             fontsize=6, ha='center', va='center',
-             fontfamily=_family, color='#666666')
-
-    # ---- 保存 ----
-    well_output_dir = Path(output_dir) if output_dir else (Path('output') / well_name)
-    well_output_dir.mkdir(exist_ok=True, parents=True)
-    timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-    _io = _tpl.get('io') or {}
-    _fn = (_io.get('header_filename_template') or '{well}_quicklook_header_{timestamp}.png')
-    try:
-        _fn = _fn.format(well=well_name, timestamp=timestamp)
-    except Exception:
-        _fn = f'{well_name}_quicklook_header_{timestamp}.png'
-    _out = well_output_dir / _fn
-    fig.savefig(str(_out), dpi=dpi, bbox_inches='tight',
-                facecolor='white', edgecolor='none')
-    plt.close(fig)
-    logger.info('quick look 图头页已保存: %s', _out)
-    return str(_out)
-
-
 def fill_gas_effect(ax, md, nphi, den,
                     nphi_range=(1.1, -0.1), den_range=(1.7, 2.9),
                     color='red', alpha=0.45, zorder=1):
@@ -3897,12 +3920,20 @@ def ensure_render_gate():
     if _stamp.exists() and _stamp.stat().st_mtime >= _key:
         return
     logger.info('渲染门禁触发（logvis/门禁脚本有更新），运行 _test_symbol_texture.py ...')
+    # 【R99】Windows 下默认按系统编码(GBK)解码子进程输出，门禁脚本输出里有
+    # UTF-8 中文/符号 → _readerthread 抛 UnicodeDecodeError，门禁被误判失败。
+    # 显式按 UTF-8 解码并容错，且给子进程固定 UTF-8 输出。
+    _env = dict(os.environ)
+    _env['PYTHONIOENCODING'] = 'utf-8'
+    _env['PYTHONUTF8'] = '1'
     try:
         _r = subprocess.run([sys.executable, str(_gate)], cwd=str(_here),
-                            capture_output=True, text=True, timeout=600)
+                            capture_output=True, text=True, timeout=600,
+                            encoding='utf-8', errors='replace', env=_env)
     except subprocess.TimeoutExpired:
         raise RuntimeError('渲染门禁超时(600s)，禁止出图')
-    _tail = '\n'.join((_r.stdout or '').splitlines()[-10:])
+    _tail = '\n'.join((( _r.stdout or '') + (('' if not _r.stderr else '\n' + _r.stderr))
+                       ).splitlines()[-10:])
     if _r.returncode != 0:
         logger.error('渲染门禁 FAIL（exit %d）——出图中止。门禁输出尾部:\n%s',
                      _r.returncode, _tail)
@@ -3917,28 +3948,6 @@ def ensure_render_gate():
 _QC_SKIP_LITH_PREFIX = ('basalt', 'ign', 'volcanic', 'andesite', 'rhyolite',
                         'granite', 'diorite', 'porphyry', 'spilit',
                         'halite', 'anhy')
-
-
-def _qc_window_skip(data, d0, d1):
-    """窗口内主岩性属天然不规则类，或主 VALID_CURVES_COUNT<3（岩性道合法
-    留空，R33）→ 跳过行距/空白断言。"""
-    try:
-        if data is None or 'LITHOLOGY' not in getattr(data, 'columns', []):
-            return True
-        md = data['MD'] if 'MD' in data.columns else data.index
-        mask = (md >= min(d0, d1)) & (md <= max(d0, d1))
-        if not bool(mask.any()):
-            return True
-        _v = str(data.loc[mask, 'LITHOLOGY'].mode().iloc[0]).lower()
-        if any(_v.startswith(_p) for _p in _QC_SKIP_LITH_PREFIX):
-            return True
-        if 'VALID_CURVES_COUNT' in data.columns:
-            _vc = data.loc[mask, 'VALID_CURVES_COUNT'].mode()
-            if len(_vc) and int(_vc.iloc[0]) < 3:
-                return True
-        return False
-    except Exception:
-        return True
 
 
 def figure_texture_qc(fig, well_name='', data=None):
@@ -4159,12 +4168,21 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
         # 如果某段深度所有10条曲线的值都无效（NaN或超出合理范围），则不绘制这段区域
         
         # 获取数据中实际可用的曲线
-        available_curves = [curve for curve in raw_curves if curve in data.columns]
+        # 【R107 2026-11-26 用户定案】无效曲线不画：全程一条直线（如本井 SP
+        # 恒定）、或有效点 <5% 的曲线，解释里也已剔除，绘图同步跳过。
+        available_curves = [curve for curve in raw_curves
+                            if curve in data.columns
+                            and not _curve_is_dead(data, curve)]
 
         # 【2026-10-21 R18】绘图前置：套管/水泥块段与「有效曲线 <3 条」段整段置空
         # （只作用于绘图副本，不回写 processed.csv）
         _pr_cfg = _load_plot_range_cfg()
         _minc_draw = int(_pr_cfg.get('start_min_valid_curves', 3) or 3)
+        # 【R101】孔/套管标记先留底：_blank_borehole_and_lowcurve() 会把套管内
+        # 布尔列统一置 False（绘图副本口径），底部"裸眼段起点"判据就再也找不到
+        # 套管点（实测 TITAS-31 只剩 0 点、图从 45 m 的套管内起画）。这里先快照。
+        _cs_snapshot = (data['IS_CASING'].fillna(False).astype(str).str.lower()
+                        .isin(('true', '1', '1.0')) if 'IS_CASING' in data.columns else None)
         data, _n_blank = _blank_borehole_and_lowcurve(
             data, _minc_draw, '快速解释图' if quicklook else '综合图')
 
@@ -4174,13 +4192,12 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
         # IS_CASING=True 的套管段点测井反映泥浆/钢材，不作为绘图起点，
         # depth_min 取第一个裸眼采样点（BET-1 实测：6307→6456ft）
         actual_first_depth = data['MD'].iloc[0]
-        if 'IS_CASING' in data.columns:
-            _cs = data['IS_CASING'].fillna(False).astype(str).str.lower().isin(('true', '1', '1.0'))
-            _oh = data.loc[~_cs, 'MD']
+        if _cs_snapshot is not None and bool(_cs_snapshot.any()) and len(_cs_snapshot) == len(data):
+            _oh = data.loc[~_cs_snapshot.values, 'MD']
             if len(_oh) > 0:
                 actual_first_depth = float(_oh.iloc[0])
                 logger.info('从裸眼段起点 %.1f 开始（套管段已跳过，%d 点）',
-                            actual_first_depth, int(_cs.sum()))
+                            actual_first_depth, int(_cs_snapshot.sum()))
         # 【2026-10-21 R18 用户口径】"出图也要参照综合图的要求，少于3条有效曲线
         # 或者在套管内就不绘制，只绘制在裸眼的井段图" —— 综合图起点判据是
         # VALID_CURVES_COUNT >= 3（config plot_range.start_min_valid_curves），
@@ -4538,29 +4555,26 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             # 【2026-10-13 用户要求正图带油气水】RESULT 道由 0.20 加宽至 0.42。
             # 【2026-10-15 用户要求】电阻率道与综合图逻辑一致：传统道+阵列道分道
             # （两者都有→2道，只有其一→1道）；道宽1.4 与综合图相同（容纳刻度数字）。
-            _q_layout = [('LITHO', 1.2)]
-            if trad_res_cols:
-                _q_layout.append(('RES_TRAD', 1.4))
-            if array_res_cols:
-                _q_layout.append(('RES_ARRAY', 1.4))
-            # 【2026-10-22 用户要求】3 道深度道与 4 道孔隙度曲线道互换位置
-            # （与综合图 POR→DEPTH 顺序一致）
-            _q_layout += [('POR', 1.0), ('DEPTH', 0.30), ('SW', 0.6), ('POR2', 0.6)]
-            # 【2026-11-02】标定道：取芯岩性点 + XRD/XRF 点 + CALC1/CALC3-5 酸解曲线
-            _q_layout.append(('CALIB', 0.9))
-            # 【2026-10-22 用户要求】quicklook 把气测数据也绘制上 → 独立气测道
-            # （原做法仅把 TG 骑在电阻率道末槽，无法呈现组分；此处与综合图同实现）
-            # 【2026-10-26 用户要求】气测道与 profile 道互换 → 气测道在前
+            # 【R80】道布局改由模板解析（内置道布局解析），
+            # 与交互画布（logvis）同一套解析，避免两套版式分叉。
+            # 模板缺 track.layout 时回落到内置兜底（数值与原硬编码逐一对齐）。
+            _flags = {'has_res_trad': bool(trad_res_cols),
+                      'has_res_array': bool(array_res_cols),
+                      'has_gas': bool(has_gas)}
+            _q_layout, _from_tpl_layout = resolve_track_layout(
+                _tpl, 'qlpt', _flags, gas_track_width=min(gas_track_width, 1.6))
+            # 【R109】地层道：录井图读出的 FORMATION 列单独开一道画出来。
+            # 模板没有这一道就插在岩性道左侧（地层是比岩性更粗的框架）。
+            if 'FORMATION' in getattr(data, 'columns', []) and 'FORM' not in [t for t, _ in _q_layout]:
+                _q_layout.insert(0, ('FORM', 0.85))
+            logger.info("quicklook 道布局来源：%s，共 %d 道：%s",
+                        '模板 track.layout' if _from_tpl_layout else '内置兜底',
+                        len(_q_layout), [t for t, _ in _q_layout])
             if has_gas:
-                _q_layout.append(('GAS', min(gas_track_width, 1.6)))
                 logger.info("气测道已插入 quicklook 道布局（位于 profile 道之前）")
-            _q_layout.append(('PROFILE', 1.0))
-            # 【2026-10-27 R27 用户要求】REG 道撤出 quicklook：REG 对比改在
-            # 交会图中呈现（CGI-Sw / RTI-孔隙度，作气层或油气层依据）。
-            _q_layout.append(('INTERP', 0.42))
             _n_tracks = len(_q_layout)
             # 【2026-10-13 用户要求】解释图与表1/表2/表3 一样宽：近满幅（留半线宽余量）。
-            gs = GridSpec(1, _n_tracks, width_ratios=[w for _, w in _q_layout], wspace=0,
+            gs = MplGridSpec(1, _n_tracks, width_ratios=[w for _, w in _q_layout], wspace=0,
                           left=0.002, right=0.998, top=1.0, bottom=0.0)
             axes = [fig.add_subplot(gs[i]) for i in range(_n_tracks)]
             _q_map = {name: i for i, (name, _) in enumerate(_q_layout)}
@@ -4579,29 +4593,25 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             IDX_CALIB = _q_map.get('CALIB')
             IDX_LITHO_FILL = IDX_FACIES = None
             IDX_REG = _q_map.get('REG')
+            IDX_FORM = _q_map.get('FORM')
         else:
             # 【2026-10-15 用户要求】综合图道布局动态化：
             #   ①传统电阻率(RD/RS/MSFL 3条)与阵列电阻率(AT/AF/M2R 全系列)两者都有
             #     →2个电阻率道（道宽1.4 容纳刻度数字与曲线名），只有其一→1道；
             #   ②SW与孔隙度合并一道（Sw 左锚 + 孔隙度反刻度右锚），原第6道取消；
             #   ③气测道在合并道之后。
-            _layout = [('LITHO', 1.0)]
-            if trad_res_cols:
-                _layout.append(('RES_TRAD', 1.4))
-            if array_res_cols:
-                _layout.append(('RES_ARRAY', 1.4))
-            # 【2026-10-16 用户要求】孔隙度道加宽 1.0 → 1.25：刻度数字与
-            # 文字不再重叠
-            _layout += [('POR', 1.25), ('DEPTH', 0.5), ('SWPOR', 1.0)]
-            if has_gas:
-                _layout.append(('GAS', gas_track_width))
-            _layout += [('LITHO_FILL', 1.0), ('FACIES', 1.0), ('PROFILE', 1.0)]
-            # 【2026-10-27 R27 用户要求】REG 道撤出综合图：REG 对比改在交会图
-            # 中呈现（CGI-Sw / RTI-孔隙度，作气层或油气层依据）。
-            _layout.append(('INTERP', 1.0))
+            # 【R80】同 quicklook：道布局由模板解析，与交互画布同源。
+            _flags = {'has_res_trad': bool(trad_res_cols),
+                      'has_res_array': bool(array_res_cols),
+                      'has_gas': bool(has_gas)}
+            _layout, _from_tpl_layout = resolve_track_layout(
+                _tpl, 'cmpt', _flags, gas_track_width=gas_track_width)
+            logger.info("综合图道布局来源：%s，共 %d 道：%s",
+                        '模板 track.layout' if _from_tpl_layout else '内置兜底',
+                        len(_layout), [t for t, _ in _layout])
             track_widths = [w for _, w in _layout]
             _n_tracks = len(_layout)
-            gs = GridSpec(1, _n_tracks, width_ratios=track_widths, wspace=0)
+            gs = MplGridSpec(1, _n_tracks, width_ratios=track_widths, wspace=0)
             axes = [fig.add_subplot(gs[i]) for i in range(_n_tracks)]
             _idx_map = {name: i for i, (name, _) in enumerate(_layout)}
             IDX_LITHO = _idx_map['LITHO']
@@ -4619,6 +4629,7 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             IDX_POR2 = None  # 综合图孔隙度已并入 SWPOR 合并道
             IDX_CALIB = None
             IDX_REG = _idx_map.get('REG')
+            IDX_FORM = None  # 地层道仅用于 quicklook 布局
         
         for i in range(len(axes)):
             if i != IDX_LITHO:
@@ -4813,6 +4824,45 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             fig.add_artist(Line2D([x_pos, x_pos], [0, header_top_y],
                                   color='black', linewidth=linewidth, transform=fig.transFigure, zorder=5000))
         
+        # ========== 第0道: 地层道（R109，录井图 FORMATION 分段） ==========
+        if IDX_FORM is not None:
+            from matplotlib.patches import Rectangle as _FmtRect
+            _axf = axes[IDX_FORM]
+            _setup_track_with_header(_axf, depth_max, depth_min, curve_height_ratio,
+                                     header_bottom_y, header_top_y)
+            _axf.set_xlim(0, 1)
+            _axf.set_ylim(depth_max, depth_min)
+            _axf.set_xticks([])
+            _axf.set_yticks([])
+            _dm = pd.to_numeric(depth, errors='coerce')
+            _form = data['FORMATION'].astype(str)
+            _runs = []
+            _prev = None
+            for _i in range(len(_form)):
+                _v = _form.iloc[_i]
+                _d = _dm.iloc[_i]
+                if pd.isna(_d):
+                    continue
+                if _v != _prev:
+                    _runs.append([_v, float(_d), float(_d)])
+                    _prev = _v
+                else:
+                    _runs[-1][2] = float(_d)
+            for _k, (_name, _t, _b) in enumerate(_runs):
+                if _name in ('nan', 'None', ''):
+                    continue
+                _h = max(_b - _t, 0.5)
+                _axf.add_patch(_FmtRect((0, _t), 1, _h,
+                                        facecolor=('#eeeeee' if _k % 2 else '#ffffff'),
+                                        edgecolor='none', zorder=0))
+                if _h > 12:      # 太薄的段画字只会糊成一团，只留界线
+                    _axf.text(0.5, _t + _h / 2.0, _name, rotation=90,
+                              ha='center', va='center', fontsize=7, zorder=3)
+                if _k > 0:
+                    _axf.axhline(_t, color='k', linewidth=0.6, zorder=2)
+            _axf.text(0.5, 1.0, '地层', transform=_axf.transAxes, ha='center',
+                      va='bottom', fontsize=7, clip_on=False)
+
         # ========== 第1道: 岩性道 ==========
         ax1 = axes[IDX_LITHO]
         _setup_track_with_header(ax1, depth_max, depth_min, curve_height_ratio, header_bottom_y, header_top_y)
@@ -4899,7 +4949,7 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
         # SP（下一个槽位）
         # 【2026-10-15 用户要求】第一道没有曲线的（如SP）就不保留刻度条和曲线名——
         # SP 列缺失或全为 NaN 时不再画刻度条/'SP (mV)' 标签，后续曲线前移补位
-        if 'SP' in data.columns and data['SP'].notna().any():
+        if 'SP' in data.columns and data['SP'].notna().any() and not _curve_is_dead(data, 'SP'):
             _plot_curve(ax1, data['SP'], depth, 'blue', (-110, 110), depth_max, depth_min, curve_height_ratio, header_bottom_y)
             draw_tick_line(ax1, ALIGNED_POSITIONS_CM[track1_slot], 'blue')
             draw_tick_labels(ax1, ALIGNED_POSITIONS_CM[track1_slot], 'SP (mV)', -100, 100, 'blue')
@@ -6228,6 +6278,15 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             well_output_dir = Path('output') / well_name
         
         well_output_dir.mkdir(exist_ok=True, parents=True)
+        # 【R118】解释图（快速图/综合图）首次出图时落一份 logvis 可编辑布局；
+        # 已存在 <井>logvis.json（用户在 logvis 里改过）则不覆盖。
+        try:
+            _lv_layout = save_static_logvis_layout(
+                well_name, well_output_dir, data, quicklook, tpl=_tpl)
+            if _lv_layout:
+                results['logvis_layout'] = _lv_layout
+        except Exception as _lve:
+            logger.warning('logvis 可编辑布局保存失败(不影响出图): %s', _lve)
         
         timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
         # 【2026-10-14 用户定案】出图只出一次、只交付单页 PDF：三种出图
@@ -6237,6 +6296,8 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
         # 全程不落任何 PNG 文件（综合图仍走临时 PNG→PDF 旧路径）。
         _tmp_dir = None
         _main_img = None
+        _ql_body_pdf = None
+        _comp_body_pdf = None
         if quicklook:
             output_path = None       # 无 PNG 文件；兜底名见 PDF 失败分支
         else:
@@ -6249,6 +6310,10 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
         # metadata={'Software': None} 可完全去除该字段（实测键值均不写入）。
         # 【2026-10-10 图版化】输出分辨率可配（图版 figure.dpi，默认150）
         _dpi = _fig_cfg.get('dpi') or 150
+        # 【R147】PDF 输出模式：vector（默认）/ raster；由设置写入 qlpt/cmpt
+        _pdf_mode = str(_fig_cfg.get('pdf_mode') or 'vector').strip().lower()
+        if _pdf_mode not in ('vector', 'raster'):
+            _pdf_mode = 'vector'
 
         # 【2026-10-12】页1：右转表（quicklook 时）——内存保留 PIL Image，不落 PNG
         _p1_img = None
@@ -6271,8 +6336,27 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             _PIL3.MAX_IMAGE_PIXELS = None
             _main_img = _PIL3.open(_buf).convert('RGB')
             _buf.close()
+            # R146/R147：正图主体另存一份矢量 PDF（不含 LEGEND/footer），
+            # 供 _assemble_ql_full 以 show_pdf_page 嵌入单页 PDF。
+            if _pdf_mode == 'vector':
+                try:
+                    _ql_body_pdf = (well_output_dir /
+                                    f'{well_name}_quicklook_body_{timestamp}.pdf')
+                    fig.savefig(str(_ql_body_pdf), format='pdf', dpi=300)
+                except Exception as _bve:
+                    logger.warning('正图矢量 PDF 导出失败，回退整页位图: %s', _bve)
+                    _ql_body_pdf = None
         else:
             plt.savefig(output_path, dpi=_dpi, metadata={'Software': None})
+            _comp_body_pdf = None
+            if _pdf_mode == 'vector':
+                try:
+                    _comp_body_pdf = (_tmp_dir /
+                                      f'{well_name}_composite_body_{timestamp}.pdf')
+                    fig.savefig(str(_comp_body_pdf), format='pdf', dpi=300)
+                except Exception as _cbv:
+                    logger.warning('综合图矢量 PDF 导出失败，回退位图: %s', _cbv)
+                    _comp_body_pdf = None
 
         # 【2026-10-12】页3：LEGEND 正放表 + 正图主体拼接（quicklook 时）
         # 【2026-10-14】同时裁出道头区块（1-8道曲线名/刻度整块）作 footer 用
@@ -6310,10 +6394,17 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             _full_png, _full_pdf = _assemble_ql_full(
                 well_name, results.get('header_page'), results.get('bhcs_page'),
                 _main_img, _tmp_dir, timestamp, dpi=_dpi,
-                footer_path=_hdr_blk, pdf_out_dir=well_output_dir)
+                footer_path=_hdr_blk, pdf_out_dir=well_output_dir,
+                body_pdf_path=_ql_body_pdf, legend_img=_ql_legend_pil)
             if _full_pdf:
                 results['quicklook_full_pdf'] = _full_pdf
                 _final_out = _full_pdf
+            # R146：主体矢量 PDF 只是中间件，合并后清理，避免输出目录多一份图
+            try:
+                if _ql_body_pdf and Path(str(_ql_body_pdf)).exists():
+                    Path(str(_ql_body_pdf)).unlink()
+            except Exception:
+                pass
             for _k in ('header_page', 'bhcs_page', 'quicklook_full'):
                 results.pop(_k, None)
 
@@ -6323,13 +6414,35 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             # 【2026-10-14 用户定案】综合图尾部也追加与 header 一致的 footer
             #（道头区块），再输出单页 PDF
             try:
-                _append_header_footer(str(output_path),
-                                      header_bottom_y, header_top_y)
+                _footer_h = _append_header_footer(
+                    str(output_path), header_bottom_y, header_top_y)
             except Exception as _cfe:
                 logger.warning('综合图 footer 处理失败(跳过): %s', _cfe)
+                _footer_h = 0
             _comp_pdf = well_output_dir / f'{well_name}_composite_log_{timestamp}.pdf'
-            _pdf_out = _save_single_page_pdf(str(output_path), str(_comp_pdf),
-                                             dpi=_dpi)
+            _pdf_out = None
+            if _pdf_mode == 'vector' and _comp_body_pdf:
+                _foot_img = None
+                try:
+                    if _footer_h:
+                        from PIL import Image as _CPIL
+                        _CPIL.MAX_IMAGE_PIXELS = None
+                        _cim = _CPIL.open(str(output_path)).convert('RGB')
+                        _cw, _ch = _cim.size
+                        _foot_img = _cim.crop(
+                            (0, max(0, _ch - int(_footer_h)), _cw, _ch))
+                    _pdf_out = _assemble_vector_page(
+                        _comp_body_pdf, _foot_img, _comp_pdf)
+                except Exception as _cvf:
+                    logger.warning('综合图矢量页组装失败，回退位图: %s', _cvf)
+            if not _pdf_out:
+                _pdf_out = _save_single_page_pdf(
+                    str(output_path), str(_comp_pdf), dpi=_dpi)
+            try:
+                if _comp_body_pdf and Path(str(_comp_body_pdf)).exists():
+                    Path(str(_comp_body_pdf)).unlink()
+            except Exception:
+                pass
             if _pdf_out:
                 results['composite_log_pdf'] = _pdf_out
                 _final_out = _pdf_out
@@ -7137,11 +7250,24 @@ def _setup_profile_track(ax, data, depth, depth_min, depth_max, curve_height_rat
         bad = (named in _special or s <= 1e-9
                or (ej is not None and mv[i, ej] < 0.15 * s))
         if bad:
-            # 整带按岩性定名填充：余量带承担除孔隙度外全部宽度（特殊岩性由
-            # spec_present 绘制，此处 bounds 矿物带置零避免误填；孔隙度区
-            # 同样留白，与第5道同源）
-            bounds[i, 1:k + 1] = 0.0
-            bounds[i, k + 1] = 1.0 - p
+            # 【R148】6317-6318 / 6383-6384m 白纹根因：岩性定名是灰岩，但
+            # 该点 VOL_CALCITE < 15%Σmv、VOL_DOLOM 反而 0.5-0.65。旧逻辑
+            # 把 4 条矿物带全部清零，整点只剩"余量带"→ 只铺底色、没有
+            # 砖纹，形成一条横贯全道的浅色/白纹。这里区分两种情况：
+            #   ①矿物列仍有有效总和 s>0：按真实矿物比例归一绘制（谁主谁画，
+            #     白云岩主就画白云岩），不再清空成整条底色；
+            #   ②s<=0（矿物列全失效或特殊岩性）：才退回 LITHOLOGY 整带。
+            if s > 1e-9:
+                total = 1.0 - p
+                scale = total / s
+                acc = 0.0
+                for j in range(k):
+                    acc += mv[i, j] * scale
+                    bounds[i, j + 1] = acc
+                bounds[i, k + 1] = total
+            else:
+                bounds[i, 1:k + 1] = 0.0
+                bounds[i, k + 1] = 1.0 - p
             continue
         total = 1.0 - p
         # 【2026-10-22 用户反馈修复】"灰岩和白云岩含量之后、孔隙度之前又出现
@@ -7161,6 +7287,36 @@ def _setup_profile_track(ax, data, depth, depth_min, depth_max, curve_height_rat
         bounds[i, k + 1] = total         # 余量带右界；其右为孔隙度留白
     for j in range(1, k + 2):
         bounds[:, j] = np.maximum(bounds[:, j], bounds[:, j - 1])
+
+    # 【R147】连续底色：矿物带按 bounds 分段绘制时，段与段、矿物/余量带之间
+    # 的夹缝会露出白底（6317-6318、6383-6384m 实见 1 个采样间隔白纹）。
+    # 先在 [0, 固体总量] 铺一条按岩性连续延伸的底色（zorder=7，低于矿物带），
+    # 孔隙度区仍留白；任何分段缝隙都显示岩石底色而不是白纸。
+    _base_r = np.minimum(bounds[:, k + 1], 1.0)
+    _n = len(md)
+    _nodraw = np.array([v == 'casing' for v in liths])
+    i0 = 0
+    while i0 < _n:
+        li = str(liths[i0])
+        if _nodraw[i0] or li in _special:
+            i0 += 1
+            continue
+        i1 = i0
+        while (i1 + 1 < _n and not _nodraw[i1 + 1]
+               and str(liths[i1 + 1]) == li):
+            i1 += 1
+        _end = (float(md[i1 + 1]) if i1 + 1 < _n
+                else float(md[i1]) + (float(md[i1] - md[i1 - 1])
+                                      if i1 > i0 else 0.1))
+        _md_seg = np.r_[md[i0:i1 + 1], _end]
+        _xr_seg = np.r_[_base_r[i0:i1 + 1], _base_r[i1]]
+        try:
+            ax.fill_betweenx(_md_seg, 0.0, _xr_seg,
+                             color=_lith_bg_color(li), alpha=1.0, lw=0,
+                             zorder=7)
+        except Exception as _bfe:
+            logger.warning('PROFILE 连续底色失败(跳过): %s', _bfe)
+        i0 = i1 + 1
 
     # ---------- 逐矿物带 + 统一符号（与岩性道同一函数、同一物理间距） ----------
     # 【2026-10-08 用户要求】套管段不绘制（留白）：填充 where 跳过套管点，
@@ -7234,7 +7390,7 @@ def _setup_profile_track(ax, data, depth, depth_min, depth_max, curve_height_rat
                             md[i0:i1 + 1], xl[i0:i1 + 1], xr[i0:i1 + 1], ax))
                 else:
                     _wq = (((xr[i0:i1 + 1] - xl[i0:i1 + 1]) * _trk_px)
-                           >= 0.6 * pitch)
+                           >= (2.0 if kind == 'ref' else 0.6 * pitch))
                     _m = i1 - i0 + 1
                     j0 = 0
                     while j0 < _m:
@@ -7315,7 +7471,8 @@ def _setup_profile_track(ax, data, depth, depth_min, depth_max, curve_height_rat
             if (kind_r in ('brick', 'slant_brick', 'ref')
                     and _trk_px_r is not None):
                 _wq_r = (((xRr[i0:i1 + 1] - xLr[i0:i1 + 1]) * _trk_px_r)
-                         >= 0.6 * _lith_pitch_px(kind_r))
+                         >= (2.0 if kind_r == 'ref'
+                             else 0.6 * _lith_pitch_px(kind_r)))
                 _m = i1 - i0 + 1
                 j0 = 0
                 while j0 < _m:
@@ -8993,6 +9150,9 @@ def visualize_fluid(data, results, output_dir=None, gas_data=None,
         _lith_cn = {r['key']: r['cn'] for r in LITHOLOGY_RULES if 'cn' in r}
     except Exception as _e:
         logger.debug('读取 LITHOLOGY_RULES 中文岩性名失败: %s', _e)
+    # 特殊岩性（不一定在 LITHOLOGY_RULES 中）补中文/英文图例名
+    _lith_cn.setdefault('volcanic', '火山岩')
+    _lith_cn.setdefault('basalt', '玄武岩')
     # 【2026-10-10 图版化】交汇图直接调用 templates/cppt.json 图版：
     # crossplots（组合表）/ figure.figsize / figure.dpi / min_thickness 可配
     _tpl = load_plot_template('cppt') or {}
@@ -9008,3 +9168,6554 @@ def visualize_fluid(data, results, output_dir=None, gas_data=None,
         gas_data=gas_data, min_thickness=min_thickness,
         lith_colors=_lith_colors, lith_cn=_lith_cn,
         crossplots=_crossplots, figsize=_figsize, dpi=_dpi)
+
+
+# ============================================================================
+# 【R81 合并自 logsys/logview/track_spec.py】
+# ============================================================================
+
+"""道（track）与曲线（curve）的配置数据结构 + 布局解析。
+
+【R80 交互绘图（logvis）】
+本模块是**道布局的唯一解析入口**，同时供两类消费方使用：
+  1. 静态出图（logvis.py 的快速图 / 综合图）；
+  2. 交互画布（logvis 内的多道交互测井图）。
+两者共用同一套解析逻辑，杜绝"交互画布与甲方交付图版式分叉"。
+
+原则（沿用手册 §0.3「单一裁决/单一来源」）：
+- **模板是布局的唯一源头**：`templates/<kind>.json` 的 `track.layout`；
+- 代码里的 FALLBACK_LAYOUT 只是**模板缺失时的兜底**，数值逐一对齐
+  `logvis.py` 的两处硬编码（quicklook / composite），保证老模板出图像素级不变；
+- 解析结果带 `from_template` 标志，出图时打日志说明布局来源，
+  避免再出现"改了模板没反应还不知道为什么"。
+
+字段命名对齐 templates/*.json 现有风格（英文小写下划线）。
+"""
+
+
+# --------------------------------------------------------------------------
+# 道 ID → 显示条件。None 表示无条件显示；字符串键表示依赖该运行时标志。
+# --------------------------------------------------------------------------
+TRACK_CONDITIONS = {
+    'RES_TRAD':  'has_res_trad',
+    'RES_ARRAY': 'has_res_array',
+    'GAS':       'has_gas',
+}
+
+#: 硬编码兜底布局：与 logvis.py 中 quicklook / composite 两处构造逐一对齐。
+#: 仅当模板缺失 track.layout 时使用，保证老模板出图结果完全不变。
+#: 注意：quicklook 含 CALIB（标定道，2026-11-02 加入），不可遗漏。
+FALLBACK_LAYOUT: dict[str, list] = {
+    'qlpt': [
+        ('LITHO', 1.2),
+        ('RES_TRAD', 1.4),
+        ('RES_ARRAY', 1.4),
+        ('POR', 1.0),
+        ('DEPTH', 0.30),
+        ('SW', 0.6),
+        ('POR2', 0.6),
+        ('CALIB', 0.9),
+        ('GAS', 'gas'),
+        ('PROFILE', 1.0),
+        ('INTERP', 0.42),
+    ],
+    'cmpt': [
+        ('LITHO', 1.0),
+        ('RES_TRAD', 1.4),
+        ('RES_ARRAY', 1.4),
+        ('POR', 1.25),
+        ('DEPTH', 0.5),
+        ('SWPOR', 1.0),
+        ('GAS', 'gas'),
+        ('LITHO_FILL', 1.0),
+        ('FACIES', 1.0),
+        ('PROFILE', 1.0),
+        ('INTERP', 1.0),
+    ],
+}
+
+#: 道 ID → 中文道名（道头显示）
+TRACK_NAMES = {
+    'FORM':       '地层道',
+    'LITHO':      '岩性道',
+    'RES_TRAD':   '电阻率道(传统)',
+    'RES_ARRAY':  '电阻率道(阵列)',
+    'POR':        '孔隙度道',
+    'DEPTH':      '深度道',
+    'SW':         '含水饱和度道',
+    'SWPOR':      '含水饱和度道',
+    'POR2':       '孔隙度道(2)',
+    'CALIB':      '标定道',
+    'GAS':        '气测道',
+    'PROFILE':    '剖面道',
+    'LITHO_FILL': '岩性填充道',
+    'FACIES':     '沉积相道',
+    'INTERP':     '解释结论道',
+}
+
+#: 道 ID → 绘制类型与默认候选曲线。
+#: 只描述"道怎么画"，不描述"有哪些道、多宽"——后者由 resolve_track_layout 解析。
+TRACK_KINDS = {
+    'LITHO':      ('lithology',      []),
+    'RES_TRAD':   ('curve',          ['RT', 'LLD', 'MSFL']),
+    'RES_ARRAY':  ('curve',          ['AT10', 'AT20', 'AT30', 'AT60', 'AT90']),
+    'POR':        ('curve',          ['DEN', 'NPHI', 'AC']),
+    'DEPTH':      ('depth',          []),
+    'SW':         ('curve',          ['Sw']),
+    'SWPOR':      ('curve',          ['Sw']),
+    'POR2':       ('curve',          ['porosity']),
+    'CALIB':      ('curve',          []),
+    'GAS':        ('gas',            ['TG']),
+    'PROFILE':    ('profile',        []),
+    'LITHO_FILL': ('lithology',      []),
+    'FACIES':     ('facies',         []),
+    'INTERP':     ('interpretation', []),
+}
+
+#: 道 ID → 期望的曲线族（按族挑曲线是 Techlog 的做法：族优先于固定列名）。
+#: 固定列名候选为空时，用这里的族回退。
+TRACK_FAMILY_HINTS = {
+    'RES_TRAD':   ('深电阻率', '浅电阻率', '电阻率', '侵入带电阻率'),
+    'RES_ARRAY':  ('阵列电阻率',),
+    'POR':        ('孔隙度', '有效孔隙度'),
+    'POR2':       ('孔隙度', '有效孔隙度'),
+    'SW':         ('含水饱和度',),
+    'SWPOR':      ('含水饱和度', '孔隙度'),
+    'GAS':        ('总烃', '气测'),
+    'CALIB':      ('岩心', '取心'),
+}
+
+#: 道 ID → 列名子串候选（族也匹配不到时用；子串为不区分大小写包含匹配）
+TRACK_NAME_PATTERNS = {
+    'RES_ARRAY':  ('AT10', 'AT20', 'AT30', 'AT60', 'AT90', 'AF10', 'M2R'),
+    'GAS':        ('TG', 'GAS'),
+    'CALIB':      ('CORE', 'XRD', 'XRF', 'CALC'),
+}
+
+
+def _pick_by_family(track_id: str, columns, column_family: dict | None,
+                    limit: int = 3) -> list[str]:
+    """按族挑默认曲线（族名取自 project_model.classify_variable）。"""
+    if not column_family:
+        return []
+    hints = TRACK_FAMILY_HINTS.get(track_id) or ()
+    if not hints:
+        return []
+    by_family: dict[str, list[str]] = {}
+    for col, fam in column_family.items():
+        if fam:
+            by_family.setdefault(fam, []).append(col)
+    out: list[str] = []
+    for fam in hints:
+        for col in sorted(by_family.get(fam, [])):
+            if col not in out:
+                out.append(col)
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _pick_by_pattern(track_id: str, columns, limit: int = 3) -> list[str]:
+    """按列名子串挑默认曲线（族匹配不到时的最后回退）。"""
+    pats = TRACK_NAME_PATTERNS.get(track_id) or ()
+    if not pats:
+        return []
+    out: list[str] = []
+    for col in columns:
+        up = str(col).upper()
+        if any(p.upper() in up for p in pats):
+            if col not in out:
+                out.append(col)
+            if len(out) >= limit:
+                break
+    return out
+
+
+@dataclass
+class CurveSpec:
+    """道内一条曲线的绘制规格。"""
+    column: str                      # DataFrame 列名，如 'GR' / 'RT' / 'Sw'
+    label: str = ''                  # 道头显示名（空则用 column）
+    color: str = ''                  # 空 = 取变量库该分支变量的默认色
+    linestyle: str = '-'
+    linewidth: float = 0.9
+    scale: str = 'lin'               # 'lin' | 'log'
+    xmin: float | None = None        # None = 自动（百分位）
+    xmax: float | None = None
+    fill_to: float | None = None     # 填充到该 x 值（如 Vsh 填到 0）
+    fill_color: str | None = None
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> 'CurveSpec':
+        known = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in (d or {}).items() if k in known})
+
+
+@dataclass
+class TrackSpec:
+    """一道（track）的配置。"""
+    id: str                          # 'LITHO' / 'RES_TRAD' / 'POR' / 'DEPTH' ...
+    name: str = ''                   # 中文道名，道头显示
+    kind: str = 'curve'              # curve|lithology|depth|interpretation|profile|gas|facies
+    width: float = 1.0
+    curves: list[CurveSpec] = field(default_factory=list)
+    array_key: str = ''              # 【R82】二维数据键（kind 为 nmr/waveform/image 时）
+    show_grid: bool = True
+    header_lines: int = 3            # 道头占几行文字高度
+    # 【R120】深度道比例尺：分母（1:N）与主刻度间距；0=自动（公制 1:200 / 英制 1:240）
+    depth_scale_den: float = 0.0
+    depth_step: float = 0.0
+    #: 启停：True/False 显式开关，'auto' 按运行时标志判定（沿用模板 reg_tracks 既有约定）
+    enabled: bool | str = 'auto'
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d['curves'] = [c.to_dict() for c in self.curves]
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> 'TrackSpec':
+        cs = [CurveSpec.from_dict(c) for c in (d or {}).get('curves', [])]
+        known = {f for f in cls.__dataclass_fields__}
+        kw = {k: v for k, v in (d or {}).items() if k in known and k != 'curves'}
+        return cls(curves=cs, **kw)
+
+
+def resolve_track_layout(tpl, kind: str, flags: dict, gas_track_width: float = 1.0):
+    """解析出道布局：[(道ID, 宽度float), ...]。
+
+    参数
+    ----
+    tpl   : logvis.load_plot_template(kind) 的返回（可为 None）
+    kind  : 'qlpt'（快速解释）| 'cmpt'（综合图）
+    flags : {'has_res_trad': bool, 'has_res_array': bool, 'has_gas': bool}
+            运行时可用道判定，对应代码里的 trad_res_cols / array_res_cols / has_gas
+    gas_track_width : 气测道实算宽度，用于替换模板里的 "gas" 占位
+
+    优先级
+    ------
+    模板 track.layout（有效项）→ FALLBACK_LAYOUT[kind]（应急兜底）
+
+    约定
+    ----
+    width 可为数字，或字符串 "gas"（表示用 gas_track_width 实算值）；
+    enabled 可为 true/false，或 "auto"（按 flags 判定，缺省即 auto）。
+    """
+    cfg = ((tpl or {}).get('track') or {}).get('layout')
+    raw = cfg if isinstance(cfg, list) and cfg else FALLBACK_LAYOUT.get(kind, [])
+    from_template = isinstance(cfg, list) and bool(cfg)
+
+    out: list[tuple[str, float]] = []
+    for it in raw:
+        if isinstance(it, dict):
+            tid = it.get('id')
+            width = it.get('width', 1.0)
+            enabled = it.get('enabled', 'auto')
+        else:                       # 兜底布局是 (id, width) 元组
+            if not it:
+                continue
+            tid, width, enabled = it[0], it[1], 'auto'
+        if not tid:
+            continue
+        # enabled: false → 显式关闭；true → 强制开启；auto → 按运行时标志判定
+        if enabled is False:
+            continue
+        if enabled == 'auto':
+            cond = TRACK_CONDITIONS.get(tid)
+            if cond and not (flags or {}).get(cond):
+                continue
+        if width == 'gas':
+            if not (flags or {}).get('has_gas'):
+                continue
+            width = gas_track_width
+        try:
+            out.append((str(tid), float(width)))
+        except (TypeError, ValueError):
+            continue
+
+    if not out:                     # 模板写了但全被禁用 → 回落兜底
+        return resolve_track_layout(None, kind, flags, gas_track_width)[0], False
+    return out, from_template
+
+
+def _default_scale(column: str, column_family: dict | None) -> str:
+    """默认曲线刻度：电阻率族用对数，其余线性。
+
+    电阻率动态范围可达 0.2~5000 ohm.m，线性轴会把整条曲线压成一条平线。
+    """
+    fam = (column_family or {}).get(column) or ''
+    if '电阻率' in fam or '电导率' in fam:
+        return 'log'
+    return 'lin'
+
+
+def build_tracks(tpl, kind: str, flags: dict, gas_track_width: float = 1.0,
+                 available_columns=None, curve_overrides=None,
+                 column_family=None) -> list[TrackSpec]:
+    """从模板解析布局 → 组装成 TrackSpec 列表。
+
+    与 logvis 静态出图调用同一个 resolve_track_layout，
+    因此交互画布与甲方交付图的道顺序、道宽、启停状态永远一致。
+
+    curve_overrides : {track_id: [CurveSpec, ...]} —— 交互态用户手工增减的曲线，
+                      优先于模板/默认曲线。
+    column_family   : {列名: 族显示名} —— 用于按族挑默认曲线（缺省则只认固定列名）。
+    """
+    layout, _from_tpl = resolve_track_layout(tpl, kind, flags, gas_track_width)
+    track_cfg = ((tpl or {}).get('track') or {})
+    defs = track_cfg.get('track_defs') or {}
+    names = {}
+    for t in (track_cfg.get('layout') or []):
+        if isinstance(t, dict) and t.get('id'):
+            names[t['id']] = t.get('name')
+    cols = set(available_columns or [])
+    overrides = curve_overrides or {}
+
+    out: list[TrackSpec] = []
+    for tid, width in layout:
+        d = defs.get(tid, {}) or {}
+        tk, default_curves = TRACK_KINDS.get(tid, ('curve', []))
+        if tid in overrides:
+            curves = list(overrides[tid])
+        else:
+            curves = [CurveSpec(**c) for c in (d.get('curves') or [])]
+            if not curves:
+                # 模板未定义曲线 → ①固定列名候选 ②按族 ③按列名子串
+                picked = [c for c in default_curves if not cols or c in cols]
+                if not picked:
+                    picked = _pick_by_family(tid, available_columns or [],
+                                             column_family)
+                if not picked:
+                    picked = _pick_by_pattern(tid, available_columns or [])
+                curves = [CurveSpec(column=c, scale=_default_scale(c, column_family))
+                          for c in picked]
+        # 【R114/R115】未指定颜色 → 变量库分支色；道头显示名用标准写法（So/Sg/Sw）
+        for c in curves:
+            if not c.color:
+                c.color = vc.variable_color(c.column)
+            if not c.label:
+                c.label = (vc.classify(c.column).get('display_key')
+                           or c.column)
+        # 【R119】同一条道内不出现两条同色曲线（阵列/气测组分自动分色）
+        assign_distinct_curve_colors(curves)
+        out.append(TrackSpec(
+            id=tid,
+            name=names.get(tid) or d.get('name') or TRACK_NAMES.get(tid, tid),
+            kind=d.get('kind', tk),
+            width=width,
+            curves=curves,
+            show_grid=d.get('show_grid', True),
+        ))
+    return out
+
+
+def default_quicklook_tracks(available_columns=None) -> list[TrackSpec]:
+    """模板完全不可用时的最后兜底（快速图版式）。"""
+    return build_tracks(
+        None, 'qlpt',
+        {'has_res_trad': True, 'has_res_array': False, 'has_gas': False},
+        available_columns=available_columns)
+
+
+def default_composite_tracks(available_columns=None) -> list[TrackSpec]:
+    """模板完全不可用时的最后兜底（综合图版式）。"""
+    return build_tracks(
+        None, 'cmpt',
+        {'has_res_trad': True, 'has_res_array': False, 'has_gas': False},
+        available_columns=available_columns)
+
+
+def tracks_to_dicts(tracks) -> list[dict]:
+    """TrackSpec 列表 → 可 JSON 化的 dict 列表（供模板/工程文件持久化）。"""
+    return [t.to_dict() for t in tracks]
+
+
+def save_static_logvis_layout(well_name: str, output_dir, data, quicklook: bool,
+                              tpl=None, overwrite: bool = False) -> str:
+    """【R118/R144】解释图（快速图/综合图）出图时落一份 logvis 可编辑布局。
+
+    R144 用户要求：**每次出图除 PDF 外都要有 logvis 可编辑格式**。
+    策略：
+      - 首次出图写 `<井>logvis.json`；
+      - 已有 `<井>logvis.json`（用户可能在 logvis 里手工改过）不覆盖，
+        而是另存一份带时间戳的 `<井>logvis_YYYYMMDD_HHMMSS.json`，
+        保证本次 PDF 对应一份可继续编辑、出正式图的工程；
+      - `overwrite=True` 时才直接覆盖基础布局。
+    布局包含道/曲线/刻度、图头、页脚开关、网格和标注，可直接在 logvis 打开。
+    """
+    try:
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        base_path = out / f'{well_name}{LAYOUT_FILE_SUFFIX}'
+        path = base_path
+        if base_path.exists() and not overwrite:
+            from datetime import datetime as _dt
+            path = out / f'{well_name}logvis_{_dt.now().strftime("%Y%m%d_%H%M%S")}.json'
+            logger.info('已有用户可编辑布局，保留 %s；本次出图另存 %s',
+                        base_path.name, path.name)
+        cols_obj = getattr(data, 'columns', None)
+        cols = list(cols_obj) if cols_obj is not None else []
+        flags = {
+            'has_res_trad': bool(_any_col(cols, ['RT', 'LLD', 'MSFL', 'RTD', 'ILD'])),
+            'has_res_array': bool(_any_col(cols, ['AT10', 'AT20', 'AT30', 'AT60', 'AT90',
+                                                  'M2R1', 'AF10'])),
+            'has_gas': bool(_any_col(cols, ['TG', 'C1TG', 'GAS', 'TOTAL_GAS'])),
+        }
+        kind = 'qlpt' if quicklook else 'cmpt'
+        tracks = build_tracks(tpl if tpl is not None else load_plot_template(kind),
+                              kind, flags, available_columns=cols)
+        if not tracks:
+            return ''
+        payload = {
+            'well_name': well_name,
+            'kind': kind,
+            'tracks': tracks_to_dicts(tracks),
+            'shapes': [],
+        }
+        # 【R144】网格设置随布局落盘，logvis 打开即为出图时的网格
+        try:
+            payload['grid'] = GridSpec().to_dict()
+        except Exception:
+            payload['grid'] = {}
+        # 【R122】首次出图也带一份可编辑图头（读同目录 <井>info.json）
+        try:
+            info = {}
+            p_info = out / f'{well_name}info.json'
+            if p_info.exists():
+                info = json.loads(p_info.read_text(encoding='utf-8-sig'))
+            payload['header'] = default_header_block(
+                info if isinstance(info, dict) else {}, kind, well_name, 'm').to_dict()
+        except Exception:
+            payload['header'] = default_header_block({}, kind, well_name, 'm').to_dict()
+        # 【R125】页脚=道头区复制，默认关闭；用户打开后随布局保存
+        try:
+            payload['footer'] = default_footer_block(info, well_name).to_dict()
+        except Exception:
+            payload['footer'] = default_footer_block({}, well_name).to_dict()
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        logger.info('logvis 可编辑布局已保存: %s', path)
+        return str(path)
+    except Exception as e:
+        logger.warning('logvis 可编辑布局保存失败（不影响出图）: %s', e, exc_info=True)
+        return ''
+
+
+_LEGACY_AUTO_COLORS = {'#1f77b4', '#ff0000', '#00ff00'}
+
+# 【R119】一道多曲线（阵列 AT/M2R、气测 C1/C2/TG 等）自动配色：
+# 优先保留变量库给的首选色，若与道内已有曲线撞色，就按这组高对比色板取下一个。
+AUTO_CURVE_PALETTE = (
+    '#1f77b4', '#ff7f0e', '#2ca02c', '#d62728',
+    '#9467bd', '#8c564b', '#e377c2', '#17becf',
+    '#bcbd22', '#7f7f7f', '#393b79', '#637939',
+    '#8c6d31', '#843c39', '#7b4173', '#3182bd',
+)
+
+
+def _color_key(color) -> str:
+    return str(color or '').strip().lower()
+
+
+def _next_distinct_curve_color(curves, preferred: str = '') -> str:
+    """给一条曲线选颜色：首选色空闲就用，撞色则从高对比色板取未用色。"""
+    used = {_color_key(getattr(c, 'color', '')) for c in (curves or [])}
+    used.discard('')
+    p = _color_key(preferred)
+    if p and p not in used:
+        return preferred
+    for cand in AUTO_CURVE_PALETTE:
+        if cand.lower() not in used:
+            return cand
+    # 色板也用完：按黄金角生成一个稳定、可区分的 HSV 色
+    i = max(len(used), 1)
+    r, g, b = colorsys.hsv_to_rgb((i * 0.61803398875) % 1.0, 0.62, 0.86)
+    return '#%02x%02x%02x' % (int(r * 255), int(g * 255), int(b * 255))
+
+
+def assign_distinct_curve_colors(curves) -> int:
+    """【R119】保证同一道内每条曲线颜色不同（保留首个占用该色的曲线）。
+
+    返回被改色的曲线数。用于自动生成道、载入旧布局和拖入新曲线三个入口。
+    """
+    changed = 0
+    seen = set()
+    for c in curves or []:
+        cur = _color_key(getattr(c, 'color', ''))
+        if cur and cur not in seen:
+            seen.add(cur)
+            continue
+        c.color = _next_distinct_curve_color(
+            [x for x in curves if x is not c], cur)
+        seen.add(_color_key(c.color))
+        changed += 1
+    return changed
+
+
+def _adopt_variable_colors(tracks) -> int:
+    """【R114】把旧版占位默认色（蓝/红/绿）换成变量库分支默认色。
+
+    只迁移历史自动配色，手工选过的其它颜色原样保留；返回迁移条数。
+    """
+    n = 0
+    for t in tracks or []:
+        for c in getattr(t, 'curves', []) or []:
+            old = str(getattr(c, 'color', '') or '').lower()
+            if old not in _LEGACY_AUTO_COLORS:
+                continue
+            new = vc.variable_color(getattr(c, 'column', '') or '')
+            if new and new.lower() != old:
+                c.color = new
+                n += 1
+    return n
+
+
+def tracks_from_dicts(items) -> list[TrackSpec]:
+    """dict 列表 → TrackSpec 列表（旧默认色自动改用变量库颜色）。"""
+    tracks = [TrackSpec.from_dict(it) for it in (items or [])]
+    # 【R128】深度道必须有道名；空名布局载入时自动补默认名
+    for t in tracks:
+        if getattr(t, 'kind', '') == 'depth' and not (t.name or '').strip():
+            t.name = TRACK_NAMES.get(t.id, t.id)
+    _adopt_variable_colors(tracks)
+    # 【R119】旧布局里同道同色的阵列/气测组分，载入时也自动分开
+    for t in tracks:
+        assign_distinct_curve_colors(getattr(t, 'curves', []))
+    return tracks
+
+
+# ============================================================================
+# 【R81 合并自 logsys/logview/decimate.py】
+# ============================================================================
+
+"""深度视窗内的包络降采样。
+
+【R80 交互绘图】
+测井曲线的尖峰（薄层、扩径、煤层响应）是关键地质信息，
+**均值抽稀会抹平**，必须取 min/max 包络。
+
+目标：把 4 万行数据压到 ~2×画布像素高度的点数，且保留尖峰。
+"""
+
+
+
+def envelope_decimate(values, n_bins: int):
+    """返回 (抽稀后的值数组, 对应的原始索引数组)。
+
+    每个 bin 取 min 和 max 两点，并按原始先后顺序排列，
+    保证连线形状忠实于原曲线的包络。
+    全 NaN 的 bin 跳过（不产生伪值）。
+    """
+    v = np.asarray(values, dtype=float)
+    n = v.size
+    if n_bins <= 0 or n <= n_bins * 2:
+        idx = np.arange(n)
+        return v, idx
+
+    edges = np.linspace(0, n, n_bins + 1).astype(int)
+    out_v: list[float] = []
+    out_i: list[int] = []
+    for a, b in zip(edges[:-1], edges[1:]):
+        if b <= a:
+            continue
+        seg = v[a:b]
+        if seg.size == 0:
+            continue
+        finite = seg[~np.isnan(seg)]
+        if finite.size == 0:
+            continue                      # 全 NaN 的 bin 跳过，不产生伪值
+        with np.errstate(invalid='ignore'):
+            seg2 = np.where(np.isnan(seg), np.nan, seg)
+            imin = int(np.nanargmin(seg2))
+            imax = int(np.nanargmax(seg2))
+        for k in sorted({imin, imax}):
+            out_v.append(seg[k])
+            out_i.append(a + k)
+    if not out_v:
+        idx = np.arange(n)
+        return v, idx
+    return np.asarray(out_v), np.asarray(out_i)
+
+
+def depth_window_slice(depth, top, bottom):
+    """返回深度落在 [top, bottom] 内的布尔掩码（深度轴假定单调）。"""
+    d = np.asarray(depth, dtype=float)
+    lo, hi = (top, bottom) if top <= bottom else (bottom, top)
+    return (d >= lo) & (d <= hi)
+
+
+def decimate_for_pixels(values, depth, top, bottom, pixel_height: int,
+                        min_bins: int = 40, max_bins: int = 2000):
+    """按画布像素高度决定抽稀档位，并只取深度窗口内的点。
+
+    返回 (值数组, 深度数组, 原始索引数组)。
+    """
+    v = np.asarray(values, dtype=float)
+    d = np.asarray(depth, dtype=float)
+    if v.size == 0 or d.size == 0:
+        return v, d, np.arange(v.size)
+    mask = depth_window_slice(d, top, bottom)
+    if not mask.any():
+        return v[:0], d[:0], np.arange(0)
+    idx_all = np.nonzero(mask)[0]
+    vw = v[idx_all]
+    dw = d[idx_all]
+    n_bins = int(max(min_bins, min(max_bins, pixel_height * 0.75)))
+    dv, di = envelope_decimate(vw, n_bins)
+    return dv, dw[di], idx_all[di]
+
+
+# ============================================================================
+# 【R81 合并自 logsys/logview/datasource.py】
+# ============================================================================
+
+"""交互绘图的井数据装配。
+
+【R80 交互绘图】
+把一口井的"可画的东西"装配成一个对象：
+  - 曲线表（解释曲线集 processed.csv；缺失时回退原始 LAS）
+  - 层段表（interpretation_layers.csv）
+  - 井信息（<井名>info.json，图头字段的来源）
+
+装配路径与 `logsys/rerender.py` 的最小闭环一致：
+    processed.csv + info.json → 出图
+这样交互画布与静态出图读的是同一份数据，不会出现"两套数据分叉"。
+"""
+
+
+
+DEPTH_COLUMN = 'MD'
+INFO_SUFFIX = 'info.json'
+
+
+# ==========================================================================
+# 【R82】二维测井数据（核磁 T2 谱 / 阵列声波波形 / 成像）
+# 一维曲线的容器是 DataFrame（深度 × 单值）；二维则是「深度 × 采样/bin」的
+# 强度矩阵，单独放在 WellData.arrays 里，避免污染一维目录与静态出图。
+# ==========================================================================
+
+#: 单个二维数组的元素上限（约 32MB/阵）；超限按「保峰值」降采样，避免 1.5GB 巨阵
+MAX_ARRAY_ELEMENTS = 4_000_000
+MAX_ARRAY_DEPTH = 20_000
+MAX_ARRAY_COLS = 2_000
+
+
+def _decimate_array_2d(mat, depth, axis):
+    """二维保峰值降采样：深度/列两方向按块取「绝对值最大」的整行/整列。"""
+    m = np.asarray(mat, dtype=float)
+    d = np.asarray(depth, dtype=float)
+    a = np.asarray(axis, dtype=float)
+    for _ in range(12):
+        changed = False
+        if m.shape[0] > MAX_ARRAY_DEPTH:
+            n = int(np.ceil(m.shape[0] / MAX_ARRAY_DEPTH))
+            idx = []
+            for st in range(0, m.shape[0], n):
+                en = min(st + n, m.shape[0])
+                block = m[st:en]
+                finite = np.where(np.isfinite(block), np.abs(block), -np.inf)
+                idx.append(st + int(np.nanargmax(finite)))
+            m, d = m[idx], d[idx]
+            changed = True
+        if m.shape[1] > MAX_ARRAY_COLS:
+            n = int(np.ceil(m.shape[1] / MAX_ARRAY_COLS))
+            idx = []
+            for st in range(0, m.shape[1], n):
+                en = min(st + n, m.shape[1])
+                block = m[:, st:en]
+                finite = np.where(np.isfinite(block), np.abs(block), -np.inf)
+                idx.append(st + int(np.nanargmax(np.nanmax(finite, axis=0))))
+            m, a = m[:, idx], a[idx]
+            changed = True
+        if not changed or m.size <= MAX_ARRAY_ELEMENTS:
+            break
+    return m, d, a
+
+
+#: 核磁 T2 bin 的默认起止（ms）——与 NMR20260318 的 logspace 约定一致
+NMR_T2_MIN_MS = 0.3
+NMR_T2_MAX_MS = 3000.0
+
+#: nmr_results CSV 的 7 个区间列名（区间中值作为轴）
+_NMR_BIN_RANGES = (
+    ('0.3-1ms', 0.55), ('1-10ms', 3.16), ('10-33ms', 18.2),
+    ('33-100ms', 57.4), ('100-300ms', 173.2), ('300-1000ms', 547.7),
+    ('1000-3000ms', 1732.1),
+)
+
+
+@dataclass
+class ArrayData:
+    """一个二维测井数组：depth(n) × axis(m) 的强度矩阵。"""
+    key: str                          # 唯一标识，如 'T2_DIST' / 'DWF1'
+    label: str = ''
+    data: object = None               # np.ndarray (n_depth, n_axis)
+    depth: object = None              # np.ndarray (n_depth)
+    axis: object = None               # np.ndarray (n_axis)：T2(ms)/时间/sample
+    axis_label: str = ''
+    unit: str = ''
+    kind: str = 'nmr'                 # nmr | waveform | image
+    source: str = ''                  # '解释曲线集' | 'DLIS' | 'nmr_results'
+    scale: str = 'log'                # 色标：log | linear | symmetric
+    cmap: str = 'jet'
+    note: str = ''
+
+    @property
+    def shape(self) -> tuple:
+        return tuple(self.data.shape) if self.data is not None else (0, 0)
+
+    @property
+    def valid(self) -> bool:
+        return (self.data is not None and self.depth is not None
+                and np.asarray(self.data).ndim == 2
+                and np.asarray(self.data).size > 0
+                and len(self.depth) == np.asarray(self.data).shape[0])
+
+    def window(self, top: float, bottom: float):
+        """按深度窗口切片 → (matrix, depth, axis)；无数据返回 (None, None, axis)。"""
+        if not self.valid:
+            return None, None, self.axis
+        d = np.asarray(self.depth, dtype=float)
+        lo, hi = min(top, bottom), max(top, bottom)
+        mask = (d >= lo) & (d <= hi)
+        if not mask.any():
+            mask = np.zeros(d.shape, dtype=bool)
+            mask[np.argmin(np.abs(d - (lo + hi) / 2))] = True
+        return (np.asarray(self.data, dtype=float)[mask], d[mask], self.axis)
+
+
+def arrays_from_wide_csv(df, depth, prefix: str = 'T2_DIST') -> dict[str, ArrayData]:
+    """把宽表的 `prefix[0]..prefix[n]` 折叠成一个二维 ArrayData。
+
+    processed.csv 里的核磁 T2_DIST 就是这样存的（64 列），此前被曲线目录
+    当成 64 条独立一维曲线。折叠后才是一张真正的「深度 × T2」谱。
+    """
+    out: dict[str, ArrayData] = {}
+    if df is None or depth is None or len(depth) == 0:
+        return out
+    pairs = []
+    for col in df.columns:
+        name = str(col)
+        if not (name.startswith(prefix + '[') and name.endswith(']')):
+            continue
+        try:
+            idx = int(name[len(prefix) + 1:-1])
+        except (ValueError, TypeError):
+            continue
+        pairs.append((idx, col))
+    if not pairs:
+        return out
+    pairs.sort(key=lambda x: x[0])
+    try:
+        mat = np.column_stack([df[c].to_numpy(dtype=float) for _, c in pairs])
+    except Exception:
+        return out
+    n = mat.shape[1]
+    axis = np.logspace(np.log10(NMR_T2_MIN_MS), np.log10(NMR_T2_MAX_MS), n)
+    out[prefix] = ArrayData(
+        key=prefix, label=f'核磁 T2 谱（{prefix}）', data=mat,
+        depth=np.asarray(depth, dtype=float), axis=axis,
+        axis_label='T2 (ms)', unit='%', kind='nmr', source='解释曲线集',
+        scale='log', cmap='jet', note=f'{n} 个 bin，折叠自宽表 {prefix}[0..{n-1}]')
+    return out
+
+
+def arrays_from_nmr_csv(path: str) -> dict[str, ArrayData]:
+    """读 `*_nmr_results_*.csv` 的 7 个 T2 区间 → 二维 ArrayData。"""
+    out: dict[str, ArrayData] = {}
+    if not path or not os.path.exists(path):
+        return out
+    df = _read_csv(path)
+    if df is None or df.empty or 'Depth' not in df.columns:
+        return out
+    cols = [c for c, _mid in _NMR_BIN_RANGES if c in df.columns]
+    if not cols or 'Depth' not in df.columns:
+        return out
+    try:
+        mat = df[cols].to_numpy(dtype=float)
+        depth = df['Depth'].to_numpy(dtype=float)
+    except Exception:
+        return out
+    axis = np.array([mid for c, mid in _NMR_BIN_RANGES if c in cols], dtype=float)
+    out['NMR_BINS'] = ArrayData(
+        key='NMR_BINS', label='核磁 T2 谱（区间孔隙度）', data=mat, depth=depth,
+        axis=axis, axis_label='T2 (ms)', unit='%', kind='nmr', source='nmr_results',
+        scale='linear', cmap='jet',
+        note=f'{len(cols)} 个区间：' + '、'.join(cols))
+    return out
+
+
+def arrays_from_dlis(path: str) -> dict[str, ArrayData]:
+    """从 DLIS 读 2D 通道（DWF 声波波形 / T2_DIST / T2W）→ ArrayData。
+
+    这里**不碰** dlis_tool 的一维 DataFrame 逻辑（R58 教训：多维通道曾让整帧
+    被丢弃），独立读取、容错、只读。
+    """
+    out: dict[str, ArrayData] = {}
+    if not path or not os.path.exists(path):
+        return out
+    try:
+        from logint.dlis_tool import _load_logical_files
+        pf, lfs = _load_logical_files(path)
+    except Exception:
+        return out
+    try:
+        for lf in lfs:
+            for fr in lf.frames:
+                try:
+                    cv = fr.curves(strict=False)
+                except Exception:
+                    continue
+                names = list(cv.dtype.names or [])
+                if not names:
+                    continue
+                # 深度列：优先 MD/DEPT/TDEP/DEPTH，否则取帧的第一个 1D 通道
+                dname = None
+                # 严格优先真正的深度通道名（大小写不敏感），避免把 FRAMENO 误当深度
+                up = {nm.upper(): nm for nm in names}
+                for cand in ('MD', 'DEPT', 'TDEP', 'DEPTH', 'DEPTH_MD', 'DEPTH_M',
+                             'MEASURED_DEPTH', 'TVD'):
+                    nm = up.get(cand)
+                    if nm is not None and getattr(cv[nm], 'ndim', 0) == 1:
+                        dname = nm
+                        break
+                if dname is None:
+                    # 名字里含 DEP 的也认（如 DEPTH1 / MD_CORR）
+                    for nm in names:
+                        nu = nm.upper()
+                        if 'DEP' in nu and getattr(cv[nm], 'ndim', 0) == 1:
+                            dname = nm
+                            break
+                if dname is None:
+                    for nm in names:
+                        if getattr(cv[nm], 'ndim', 0) == 1:
+                            dname = nm
+                            break
+                if dname is None:
+                    continue
+                try:
+                    depth = np.asarray(cv[dname], dtype=float)
+                except Exception:
+                    continue
+                for nm in names:
+                    arr = cv[nm]
+                    if getattr(arr, 'ndim', 0) != 2:
+                        continue
+                    try:
+                        mat = np.asarray(arr, dtype=float)
+                    except Exception:
+                        continue
+                    if mat.shape[0] != len(depth) or mat.size == 0:
+                        # 转置可救（bin × depth 的存储顺序）
+                        if mat.shape[1] == len(depth) and mat.size > 0:
+                            mat = mat.T
+                        else:
+                            continue
+                    upper = nm.upper()
+                    if any(k in upper for k in ('DWF', 'WF', 'ECHO', 'WAVE', 'SSCAN')):
+                        kind, axis_label, scale, cmap = 'waveform', 'Sample', 'symmetric', 'seismic'
+                    else:
+                        kind, axis_label, scale, cmap = 'nmr', 'T2 (ms)', 'log', 'jet'
+                    axis = (np.logspace(np.log10(NMR_T2_MIN_MS),
+                                        np.log10(NMR_T2_MAX_MS), mat.shape[1])
+                            if kind == 'nmr' else np.arange(mat.shape[1], dtype=float))
+                    # 超大阵（如 22307×8393 ≈ 1.5GB）保峰值降采样到可控尺寸
+                    if mat.size > MAX_ARRAY_ELEMENTS:
+                        mat, depth, axis = _decimate_array_2d(mat, depth, axis)
+                    out[nm] = ArrayData(
+                        key=nm, label=f'{nm}（{kind}）', data=mat, depth=depth,
+                        axis=axis, axis_label=axis_label, unit='', kind=kind,
+                        source='DLIS', scale=scale, cmap=cmap,
+                        note=f'DLIS 帧 {fr.name} 的 2D 通道 {mat.shape}')
+    finally:
+        try:
+            if pf is not None:
+                pf.close()
+        except Exception:
+            pass
+    return out
+
+
+def _align_arrays_to_depth(arrays: dict, depth) -> dict:
+    """把与主井深度无交集的二维数组按比例对齐到主井深度范围。
+
+    不同测次（如 LWD 随钻 MD 与电缆 MD）常用不同深度基准/单位，若不处理，
+    二维道落不进画布窗口而显示空白。这里按首尾线性映射到主井深度区间，
+    并在 note 里标注，便于追溯。已有交集的数组（如主井 T2_DIST）不动。
+    """
+    if depth is None or len(depth) < 2:
+        return arrays
+    main_lo, main_hi = float(depth[0]), float(depth[-1])
+    if main_hi <= main_lo:
+        return arrays
+    for arr in arrays.values():
+        d = getattr(arr, 'depth', None)
+        if d is None or len(d) < 2:
+            continue
+        a_lo, a_hi = float(d[0]), float(d[-1])
+        if a_hi < main_lo or a_lo > main_hi:
+            # 注意保持原顺序（可能降序）
+            d = np.asarray(d, dtype=float)
+            if a_lo <= a_hi:
+                mapped = main_lo + (d - a_lo) / (a_hi - a_lo) * (main_hi - main_lo)
+            else:
+                mapped = main_lo + (a_hi - d) / (a_hi - a_lo) * (main_hi - main_lo)
+            arr.depth = mapped
+            arr.note = (arr.note + '；' if arr.note else '') +                 f'深度已按比例对齐到主井 MD {main_lo:.1f}–{main_hi:.1f}'
+    return arrays
+
+
+def collect_well_arrays(out_dir: str = '', source_dir: str = '', depth=None,
+                        df=None) -> dict[str, ArrayData]:
+    """汇总一口井的二维数据：宽表折叠 + nmr_results + DLIS 2D 通道。"""
+    arrays: dict[str, ArrayData] = {}
+    # DLIS 先装（可能提供独立二维数据，即使没有一维曲线集）
+    if source_dir and os.path.isdir(source_dir):
+        try:
+            import glob as _glob
+            for p in sorted(_glob.glob(os.path.join(source_dir, '*.dlis')))[:3]:
+                arrays.update(arrays_from_dlis(p))
+        except Exception:
+            pass
+    if out_dir and os.path.isdir(out_dir):
+        try:
+            import glob as _glob
+            for p in sorted(_glob.glob(os.path.join(out_dir, '*_nmr_results_*.csv')))[:2]:
+                arrays.update(arrays_from_nmr_csv(p))
+        except Exception:
+            pass
+    # 宽表折叠最后覆盖同名 key：它的深度与一维 df 严格对齐，画布共享深度轴不打架
+    arrays.update(arrays_from_wide_csv(df, depth))
+    return _align_arrays_to_depth(arrays, depth)
+
+
+@dataclass
+class WellData:
+    """一口井的绘图数据。"""
+    well_name: str = ''
+    df: object = None                # pandas.DataFrame
+    depth: np.ndarray = field(default_factory=lambda: np.array([], dtype=float))
+    layers: object = None            # pandas.DataFrame（层段表）
+    info: dict = field(default_factory=dict)
+    depth_unit: str = 'm'
+    out_dir: str = ''                # 产物目录
+    source_dir: str = ''             # 原始资料目录
+    origin: str = ''                 # 'processed' | 'las' | ''
+    note: str = ''
+    arrays: dict[str, ArrayData] = field(default_factory=dict)   # 【R82】二维数据
+
+    @property
+    def has_data(self) -> bool:
+        if self.df is not None and len(self.df) > 0:
+            return True
+        return any(getattr(a, 'valid', False) for a in self.arrays.values())
+
+    @property
+    def columns(self) -> list[str]:
+        if self.df is None:
+            return []
+        return [str(c) for c in self.df.columns]
+
+    @property
+    def depth_range(self) -> tuple[float, float]:
+        if self.depth.size == 0:
+            for a in self.arrays.values():
+                if getattr(a, 'valid', False) and a.depth is not None and len(a.depth):
+                    return (float(a.depth[0]), float(a.depth[-1]))
+            return (0.0, 1.0)
+        return (float(self.depth[0]), float(self.depth[-1]))
+
+    def series(self, column: str):
+        """取一列的数值数组（缺列返回空数组）。"""
+        if self.df is None or column not in self.df.columns:
+            return np.array([], dtype=float)
+        return self.df[column].to_numpy(dtype=float)
+
+
+# --------------------------------------------------------------------------
+# 定位
+# --------------------------------------------------------------------------
+
+def find_output_dir(root: str, well_name: str) -> str:
+    """在项目根下定位某井的产物目录。"""
+    if not root:
+        return ''
+    cands = [
+        os.path.join(root, 'output', well_name),
+        os.path.join(root, well_name),
+    ]
+    for c in cands:
+        if os.path.isdir(c):
+            return c
+    out_root = os.path.join(root, 'output')
+    if os.path.isdir(out_root):
+        for name in sorted(os.listdir(out_root)):
+            if name.lower() == well_name.lower():
+                return os.path.join(out_root, name)
+    return ''
+
+
+def _first_existing(dirpath: str, patterns: list[str]) -> str:
+    if not dirpath or not os.path.isdir(dirpath):
+        return ''
+    for pat in patterns:
+        hits = sorted(Path(dirpath).glob(pat))
+        if hits:
+            return str(hits[0])
+    return ''
+
+
+def find_processed_csv(out_dir: str, well_name: str) -> str:
+    return _first_existing(out_dir, [f'{well_name}_processed.csv', '*_processed.csv'])
+
+
+def find_layers_csv(out_dir: str, well_name: str) -> str:
+    return _first_existing(out_dir, [
+        f'{well_name}_interpretation_layers.csv',
+        '*_interpretation_layers.csv',
+        '*_interpretation_layers_ML.csv',
+    ])
+
+
+def find_info_json(out_dir: str, well_name: str) -> str:
+    return _first_existing(out_dir, [f'{well_name}{INFO_SUFFIX}', f'*{INFO_SUFFIX}'])
+
+
+# --------------------------------------------------------------------------
+# 读取
+# --------------------------------------------------------------------------
+
+def _read_csv(path: str):
+    if not path:
+        return None
+    try:
+        import pandas as pd
+        return pd.read_csv(path, low_memory=False)
+    except Exception:
+        return None
+
+
+def _read_json(path: str) -> dict:
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, 'r', encoding='utf-8-sig') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _depth_unit_of(info: dict, df) -> str:
+    """深度单位：井信息优先；缺失按米（与 logvis._detect_depth_unit 一致，不再按数值猜）。"""
+    for key in ('depth_unit', 'unit'):
+        v = (info or {}).get(key)
+        if v:
+            s = str(v).strip().lower()
+            if s in ('m', 'ft', 'meters', 'feet'):
+                return 'ft' if s.startswith('f') else 'm'
+    return 'm'
+
+
+def load_well_data(well_name: str, out_dir: str = '', source_dir: str = '',
+                   las_file: str = '') -> WellData:
+    """装配一口井的绘图数据。
+
+    优先用解释曲线集（processed.csv）；没有则回退读原始 LAS。
+    """
+    import pandas as pd
+
+    wd = WellData(well_name=well_name, out_dir=out_dir or '', source_dir=source_dir or '')
+
+    p_csv = find_processed_csv(out_dir, well_name) if out_dir else ''
+    p_layers = find_layers_csv(out_dir, well_name) if out_dir else ''
+    p_info = find_info_json(out_dir, well_name) if out_dir else ''
+
+    wd.info = _read_json(p_info)
+    wd.layers = _read_csv(p_layers)
+
+    df = _read_csv(p_csv) if p_csv else None
+    if df is not None and df.empty:
+        df = None
+
+    if df is None and las_file and os.path.exists(las_file):
+        try:
+            import lasio
+            las = lasio.read(las_file)
+            df = las.df().reset_index()
+            wd.note = '曲线来自原始 LAS（无解释曲线集）'
+        except Exception as e:
+            wd.note = f'LAS 读取失败：{e}'
+
+    if df is None:
+        wd.note = wd.note or '未找到解释曲线集或 LAS（仅显示源资料中的二维数据）'
+        # 【R82】即使没有一维曲线集，DLIS 里的二维波形/T2 谱仍可独立显示
+        try:
+            wd.arrays = collect_well_arrays(out_dir=out_dir, source_dir=source_dir,
+                                            depth=None, df=None)
+        except Exception as e:
+            wd.note = (wd.note + '；' if wd.note else '') + f'二维数据装配失败：{e}'
+        return wd
+
+    # 深度列：优先 MD，其次常见深度列名
+    depth_col = None
+    for cand in (DEPTH_COLUMN, 'DEPT', 'DEPTH', 'MD_'):
+        if cand in df.columns:
+            depth_col = cand
+            break
+    if depth_col is None:
+        wd.note = '曲线表缺少深度列'
+        return wd
+
+    df = df.sort_values(depth_col).reset_index(drop=True)
+    wd.df = df
+    wd.depth = df[depth_col].to_numpy(dtype=float)
+    wd.depth_unit = _depth_unit_of(wd.info, df)
+    wd.origin = 'processed' if p_csv else 'las'
+    # 【R82】二维装配：宽表折叠 / nmr_results / 源 DLIS 的 2D 通道
+    try:
+        wd.arrays = collect_well_arrays(out_dir=out_dir, source_dir=source_dir,
+                                        depth=wd.depth, df=wd.df)
+    except Exception as e:
+        wd.note = (wd.note + '；' if wd.note else '') + f'二维数据装配失败：{e}'
+    return wd
+
+
+def save_info_json(path: str, info: dict) -> bool:
+    """写回井信息 JSON（保留原有键，仅覆盖传入项）。"""
+    if not path:
+        return False
+    data = _read_json(path)
+    data.update(info or {})
+    try:
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+# ============================================================================
+# 【R81 合并自 logsys/logview/catalog.py】
+# ============================================================================
+
+"""曲线目录：把井里"能画的曲线"整理成可拖拽的清单。
+
+【R80 交互绘图】
+沿用 `logsys/project_model.py` 的 Techlog 三色语义：
+  黑色 = 既有 family 又有 unit；灰色 = 缺其一；红色 = 两者皆缺。
+分类逻辑直接复用 `classify_variable`，不在本模块另立一套判定。
+
+除原始/派生曲线外，还把**快速图与综合图里的定性道**也登记进来
+（岩性、解释结论、沉积相、层号），这样交互画布里就能像 Techlog 那样
+把"结论道"当作可加可减的对象来摆布。
+"""
+
+
+
+
+#: 【R114】不再按族给色（一族多曲线会同色混淆）；
+#: 默认色由变量库中**分支变量自己的 color** 决定，见 vc.variable_color()。
+_DEFAULT_COLOR = '#1f77b4'
+_QUAL_COLOR = '#7a5aa8'
+
+
+def curve_color(spec: 'CurveSpec') -> str:
+    """【R114】曲线实际绘制色：优先曲线自身颜色，空则取变量库分支变量默认色。"""
+    col = str(getattr(spec, 'color', '') or '')
+    if col:
+        return col
+    return vc.variable_color(getattr(spec, 'column', '') or '') or _DEFAULT_COLOR
+
+
+@dataclass
+class CurveItem:
+    """目录里的一条曲线（【R87】族语义来自变量库）。"""
+    column: str
+    label: str = ''
+    family: str = ''          # 【R87】族名（深度族/电阻率族/岩性族/解释结论族…）
+    branch: str = ''          # 【R87】分支变量显示名（如 GR → 自然伽马）
+    unit: str = ''
+    scale: str = 'linear'     # linear | log | qualitative
+    kind: str = 'curve'       # curve | qualitative | nmr | waveform | image
+    is_array: bool = False    # 【R82】二维数据条目
+    array_key: str = ''       # 【R82】对应 WellData.arrays 的键
+    color: str = _DEFAULT_COLOR
+    status: str = 'ok'        # ok | warn | error（Techlog 三色）
+    source: str = '曲线集'
+    vmin: float | None = None
+    vmax: float | None = None
+    note: str = ''
+    # ---- R87：族 / 绘图方式 / 图例 ----
+    group_id: str = ''
+    draw_mode: str = 'linear'
+    legend_id: str = ''
+
+    @property
+    def display(self) -> str:
+        """列表显示文本：名 + 单位。"""
+        return f'{self.label or self.column} ({self.unit})' if self.unit else (self.label or self.column)
+
+    @property
+    def key(self) -> str:
+        return self.column
+
+
+def _color_for(family: str, scale: str, status: str) -> str:
+    if status == 'error':
+        return '#c0392b'
+    if status == 'warn':
+        return '#8a8a8a'
+    if scale == 'qualitative':
+        return _QUAL_COLOR
+    try:
+        return vc.default_variable_color(family or '')
+    except Exception:
+        return _DEFAULT_COLOR
+
+
+def build_catalog(well_data) -> list[CurveItem]:
+    """扫描井数据 → 曲线目录。"""
+    if well_data is None or not getattr(well_data, 'has_data', False):
+        return []
+
+    # 【R121】只有二维资料（DLIS/成像/核磁）的井 df=None：
+    # has_data 由 arrays 支撑，但一维目录必须按“空表”处理，不能对 None 取 .columns。
+    df = well_data.df if well_data.df is not None else pd.DataFrame()
+    items: list[CurveItem] = []
+    # 【R82】被折叠成二维矩阵的宽表列不再单独出现在曲线目录
+    folded = set()
+    for arr in (getattr(well_data, 'arrays', {}) or {}).values():
+        if arr.source == '解释曲线集' and arr.key:
+            folded.update(str(c) for c in (df.columns if df is not None else [])
+                          if str(c).startswith(arr.key + '[') and str(c).endswith(']'))
+    for col in df.columns:
+        name = str(col)
+        if name.upper() == 'MD' or name in folded:
+            continue
+        info = pm.classify_variable(name)
+        kind = info.get('kind', 'unknown')
+        if kind == 'internal':
+            continue
+        # 【R87】族语义来自变量库：目录按「族」分组，绘制按 draw_mode 分派，
+        # 岩性族 / 解释结论族带 legend_id，绘图时调用对应图例。
+        group = info.get('group') or '未分类'
+        branch = info.get('family') or name
+        unit = info.get('unit') or ''
+        scale = info.get('scale') or 'linear'
+        draw_mode = info.get('draw_mode') or 'linear'
+        legend_id = info.get('legend_id') or ''
+        status = info.get('color', 'error')
+        if status == 'muted':
+            continue
+        try:
+            vals = df[name].to_numpy(dtype=float)
+            finite = vals[np.isfinite(vals)]
+        except Exception:
+            finite = np.array([], dtype=float)
+        vmin = float(finite.min()) if finite.size else None
+        vmax = float(finite.max()) if finite.size else None
+        items.append(CurveItem(
+            column=name,
+            label=info.get('display_key') or name,
+            family=group,
+            branch=branch,
+            unit=unit,
+            scale=scale,
+            kind='qualitative' if scale in ('qualitative', 'flag') else 'curve',
+            color=info.get('var_color') or _color_for(branch, scale, status),
+            status=status,
+            source='曲线集',
+            vmin=vmin, vmax=vmax,
+            group_id=info.get('group_id') or '',
+            draw_mode=draw_mode, legend_id=legend_id,
+        ))
+    # 【R82】二维数组作为独立条目；【R87】族名取自变量库，与一维曲线同口径
+    for key, arr in (getattr(well_data, 'arrays', {}) or {}).items():
+        if not getattr(arr, 'valid', False):
+            continue
+        gid = {'nmr': 'nmr', 'waveform': 'porosity', 'image': 'image'}.get(arr.kind, 'image')
+        g = vc.group(gid) or {}
+        fam = g.get('name') or '二维数据族'
+        items.append(CurveItem(
+            column=key, label=arr.label or key, family=fam,
+            branch=arr.label or key,
+            unit=arr.axis_label, scale='matrix', kind=arr.kind,
+            is_array=True, array_key=key,
+            color=vc.variable_color(arr.label or key), status='ok', source=arr.source,
+            group_id=gid, draw_mode=g.get('draw_mode') or 'matrix',
+            note=arr.note))
+    return items
+
+
+def catalog_groups(items: list[CurveItem]) -> list[tuple[str, list[CurveItem]]]:
+    """按族分组（有族按族，无族归「未分类」），组内按名称排序。"""
+    buckets: dict[str, list[CurveItem]] = {}
+    for it in items:
+        key = it.family or '未分类'
+        buckets.setdefault(key, []).append(it)
+    out = []
+    for key in sorted(buckets, key=lambda k: (k == '未分类', k)):
+        group = sorted(buckets[key], key=lambda i: i.column.lower())
+        out.append((key, group))
+    return out
+
+
+def find_curve(items: list[CurveItem], column: str) -> CurveItem | None:
+    """按列名找曲线（大小写不敏感）。"""
+    if not column:
+        return None
+    for it in items:
+        if it.column == column:
+            return it
+    low = column.lower()
+    for it in items:
+        if it.column.lower() == low:
+            return it
+    return None
+
+
+def suggest_curve_color(items: list[CurveItem], column: str) -> str:
+    """给新加入的曲线选色：优先沿用目录中的族色，否则按列名稳定取色。"""
+    it = find_curve(items, column)
+    if it:
+        return it.color
+    palette = ['#1f77b4', '#d62728', '#2ca02c', '#ff7f0e', '#9467bd',
+               '#8c564b', '#e377c2', '#7f7f7f', '#bcbd22', '#17becf']
+    h = sum(ord(c) for c in (column or ''))
+    return palette[h % len(palette)]
+
+
+def suggest_scale(items: list[CurveItem], column: str) -> str:
+    """【R87】新加入曲线的绘图方式由变量库的族 ``draw_mode`` 分派。
+
+    * 岩性族 / 解释结论族（qualitative、flag）→ 离散代码道，调用对应图例；
+    * 电阻率族（log、单位含 ohm）→ 对数刻度；
+    * 其余数值族 → 线性刻度。
+    未登记的曲线退回按列名/单位推断（变量库里改族即刻生效）。
+    """
+    it = find_curve(items, column)
+    if it is None:
+        info = pm.classify_variable(column)
+        if info.get('draw_mode') in ('qualitative', 'flag'):
+            return 'qualitative'
+        return 'log' if (info.get('scale') == 'log'
+                         or 'ohm' in (info.get('unit') or '').lower()) else 'lin'
+    mode = it.draw_mode or ''
+    if mode in ('qualitative', 'flag') or it.scale in ('qualitative', 'flag'):
+        return 'qualitative'
+    if mode == 'log' or it.scale == 'log' or 'ohm' in (it.unit or '').lower():
+        return 'log'
+    return 'lin'
+
+
+# ============================================================================
+# 【R81 合并自 logsys/logview/header.py】
+# ============================================================================
+
+"""绘图区图头（header）的字段化读写。
+
+【R80 交互绘图】
+井信息文件 `<井名>info.json` 按**中文分组**组织，是图头文字的天然来源：
+
+    井信息/  日期/  坐标/  海拔/  钻机/  人员/  井深/
+    地质设计/  泥浆信息/  测量记录/  图表标题/  免责声明/
+
+本模块负责：
+  - 把分组井信息展平成"可编辑字段清单"（label + 取值路径）；
+  - 写回时**保持原有分组结构**，只覆盖被编辑的那个键；
+  - 提供扁平视图供画布顶部图头条实时显示。
+
+与静态出图同源：`logvis._load_well_info_json` 每次出图都重读本文件，
+所以这里改完，交互画布与后续的快速图/综合图**同时生效**。
+"""
+
+
+#: 字段键 → 中文标签（未登记的字段回退显示键名本身）
+FIELD_LABELS = {
+    # 井信息
+    'company': '业主公司', 'well_name': '井名', 'field_name': '区块',
+    'area': '区域', 'country': '国家', 'classification': '井别',
+    'service_company_name': '服务公司', 'state_or_province': '州/省',
+    'permanent_datum': '永久基准面',
+    # 日期
+    'spud_date': '开钻日期', 'td_date': '完钻日期', 'log_date': '测井日期',
+    'process_date': '处理日期',
+    # 坐标
+    'latitude': '纬度', 'longitude': '经度',
+    'x_coordinate': 'X 坐标', 'y_coordinate': 'Y 坐标',
+    # 海拔
+    'elevation_gl': '地面海拔', 'elevation_kb': '补心海拔', 'elevation_df': '海拔偏移',
+    # 钻机
+    'rig_name': '钻机名', 'logging_unit': '测井单位', 'equipment_no': '设备号',
+    # 人员
+    'processed_by': '解释工程师', 'corrected_by': '校正工程师',
+    'field_recorded_by': '记录人', 'field_witnessed_by': '见证人',
+    # 井深
+    'start_depth': '起始深度', 'stop_depth': '终止深度',
+    'total_depth_driller': '钻井总深', 'total_depth_logger': '测井总深',
+    # 地质设计
+    'target_formation': '目的层', 'well_type': '井型',
+    'designed_td': '设计井深', 'structure': '构造位置',
+    # 泥浆
+    'drilling_fluid_type': '泥浆类型', 'drilling_fluid_density': '泥浆密度',
+    'drilling_fluid_viscosity': '泥浆粘度', 'drilling_fluid_ph': '泥浆 PH',
+    'drilling_fluid_loss': '失水',
+    'rm_meas_temp': '测量温度电阻率', 'rmf_meas_temp': '滤液电阻率',
+    'rmc_meas_temp': '泥饼电阻率', 'rm_bht': '井底温度电阻率',
+    # 测量记录
+    'bit_size': '钻头尺寸', 'time_since_circulation': '循环时间',
+    'max_record_temp': '最高记录温度',
+    'casing_record': '套管记录', 'borehole_record': '井眼记录',
+    # 图表标题
+    'ql_title': '快速图标题', 'cmpt_title': '综合图标题',
+    'xplot_title': '交会图标题', 'footer_text': '页脚文字',
+    # 免责声明
+    'disclaimer': '免责声明',
+}
+
+#: 这些分组在图头编辑面板中优先展示（其余分组仍可编辑，只是排在后面）
+PRIORITY_SECTIONS = ('井信息', '日期', '井深', '图表标题', '坐标', '海拔',
+                      '钻机', '人员', '地质设计', '泥浆信息', '测量记录', '免责声明')
+
+
+class HeaderField:
+    """一个可编辑的图头字段。"""
+
+    __slots__ = ('section', 'key', 'label', 'value', 'group')
+
+    def __init__(self, section: str, key: str, label: str, value: str, group: str = ''):
+        self.section = section
+        self.key = key
+        self.label = label
+        self.value = value
+        self.group = group
+
+    @property
+    def path(self) -> str:
+        return f'{self.section}/{self.key}'
+
+    def __repr__(self) -> str:  # pragma: no cover - 调试用
+        return f'<HeaderField {self.path}={self.value!r}>'
+
+
+def flatten_info(info: dict) -> dict:
+    """分组井信息 → 扁平 dict（跳过 _ 开头的说明键与空值）。
+
+    与 `logvis._flatten_well_info_cfg` 语义一致，保证交互画布取到的值
+    与静态出图取到的值相同。
+    """
+    out: dict = {}
+    if not isinstance(info, dict):
+        return out
+    for sec, vals in info.items():
+        if sec.startswith('_') or not isinstance(vals, dict):
+            continue
+        for k, v in vals.items():
+            if k.startswith('_'):
+                continue
+            if v is None or v == '':
+                continue
+            out[k] = v
+    return out
+
+
+# ============================================================================
+# 【R122】图头块（独立于道/曲线）：Techlog 式 title block
+# ============================================================================
+@dataclass
+class HeaderSectionSpec:
+    """图头里的一张表：cells 是任意行列文本矩阵。
+
+    ``align='label_value'`` 时偶数格按标签左对齐、奇数格按值加粗左对齐；
+    ``align='grid'`` 用于表3（Size/From/To）这类规则网格。
+    """
+    title: str = ''
+    rows: list = field(default_factory=list)
+    align: str = 'label_value'
+    bold_rows: list = field(default_factory=list)
+
+    def ncols(self) -> int:
+        return max((len(r) for r in (self.rows or [])), default=0)
+
+    def to_dict(self) -> dict:
+        return {'title': self.title, 'rows': [list(r) for r in (self.rows or [])],
+                'align': self.align, 'bold_rows': list(self.bold_rows or [])}
+
+    @classmethod
+    def from_dict(cls, d) -> 'HeaderSectionSpec':
+        if not isinstance(d, dict):
+            return cls()
+        return cls(title=str(d.get('title') or ''),
+                   rows=[[str(c) if c is not None else '' for c in (r or [])]
+                         for r in (d.get('rows') or []) if isinstance(r, (list, tuple))],
+                   align=str(d.get('align') or 'label_value'),
+                   bold_rows=[int(x) for x in (d.get('bold_rows') or [])
+                              if str(x).lstrip('-').isdigit()])
+
+
+@dataclass
+class HeaderBlockSpec:
+    """整块图头：标题 + 若干张表 + 图例，完全独立于道/曲线布局。"""
+    enabled: bool = True
+    style: str = 'quicklook'          # quicklook | composite | custom
+    title: str = ''
+    subtitle: str = ''
+    well_name: str = ''
+    scale: str = ''
+    font_size: float = 6.6
+    show_border: bool = True
+    sections: list = field(default_factory=list)
+    legend_enabled: bool = True
+    legend_title: str = 'LEGEND'
+    legend_items: list = field(default_factory=list)
+    legend_image: str = ''            # 非空=用图片整体替换图例
+    legend_cols: int = 1
+    auto_info: bool = True            # True：井信息改动后自动重建默认表
+    company_logo: str = ''            # 【R125】油公司图标；空=symbol/company.png
+    contractor_logo: str = ''         # 【R125】服务商图标；空=symbol/contractor.png
+
+    def to_dict(self) -> dict:
+        return {
+            'enabled': bool(self.enabled), 'style': self.style,
+            'title': self.title, 'subtitle': self.subtitle,
+            'well_name': self.well_name, 'scale': self.scale,
+            'font_size': float(self.font_size),
+            'show_border': bool(self.show_border),
+            'sections': [s.to_dict() for s in (self.sections or [])],
+            'legend_enabled': bool(self.legend_enabled),
+            'legend_title': self.legend_title,
+            'legend_items': list(self.legend_items or []),
+            'legend_image': self.legend_image,
+            'legend_cols': int(self.legend_cols or 1),
+            'auto_info': bool(self.auto_info),
+            'company_logo': self.company_logo,
+            'contractor_logo': self.contractor_logo,
+        }
+
+    @classmethod
+    def from_dict(cls, d) -> 'HeaderBlockSpec':
+        if not isinstance(d, dict):
+            return cls()
+        obj = cls(
+            enabled=bool(d.get('enabled', True)),
+            style=str(d.get('style') or 'custom'),
+            title=str(d.get('title') or ''),
+            subtitle=str(d.get('subtitle') or ''),
+            well_name=str(d.get('well_name') or ''),
+            scale=str(d.get('scale') or ''),
+            font_size=float(d.get('font_size') or 6.6),
+            show_border=bool(d.get('show_border', True)),
+            sections=[HeaderSectionSpec.from_dict(x) for x in (d.get('sections') or [])],
+            legend_enabled=bool(d.get('legend_enabled', True)),
+            legend_title=str(d.get('legend_title') or 'LEGEND'),
+            legend_items=[str(x) for x in (d.get('legend_items') or [])],
+            legend_image=str(d.get('legend_image') or ''),
+            legend_cols=max(int(d.get('legend_cols') or 2), 1),
+            auto_info=bool(d.get('auto_info', True)),
+            company_logo=str(d.get('company_logo') or ''),
+            contractor_logo=str(d.get('contractor_logo') or ''),
+        )
+        # 【R129】旧快速图默认标题迁移；副标题为空时用比例尺（居中显示）
+        if obj.style == 'quicklook':
+            legacy = {'QUICK LOOK LOG', 'QUICKLOOK LOG', 'QUICK LOG', ''}
+            if obj.well_name and obj.title.strip().upper() in legacy:
+                obj.title = f'{obj.well_name} QUICKLOOK PLOT'
+            obj.title = obj.title.strip().upper()
+            if not obj.subtitle.strip() and obj.scale:
+                obj.subtitle = obj.scale
+        return obj
+
+
+@dataclass
+class FooterBlockSpec:
+    """【R125】底部页脚：只保留一个开关。
+
+    开启时把顶部道头区原样复制到图底；关闭时不占任何图面。
+    不存文字/对齐/字号等额外配置，避免两套页脚语义。
+    """
+    enabled: bool = False
+
+    def to_dict(self) -> dict:
+        return {'enabled': bool(self.enabled)}
+
+    @classmethod
+    def from_dict(cls, d) -> 'FooterBlockSpec':
+        if not isinstance(d, dict):
+            return cls()
+        return cls(enabled=bool(d.get('enabled', False)))
+
+
+def default_footer_block(info: dict = None, well_name: str = '') -> FooterBlockSpec:
+    """默认关闭；页脚内容完全由道头区复制，不再从井信息取文字。"""
+    return FooterBlockSpec(enabled=False)
+
+
+# ============================================================================
+# 【R135】图内网格：深度横线 + 线性道十分割 + 对数道按 decade 分割
+# ============================================================================
+@dataclass
+class GridSpec:
+    """图内网格设置（可编辑、随布局保存）。
+
+    depth_interval=0 表示按当前深度范围自动取整（约 10 格）；
+    深度道、lithology/profile/facies/interpretation 道不画任何网格；
+    enabled=False 为总开关关闭，任何网格线都不画。
+    """
+    depth_enabled: bool = True
+    depth_interval: float = 10.0      # m；测井习惯：主深度网格 10m
+    linear_enabled: bool = True
+    linear_divisions: int = 10        # 线性道等分数（10=9 条内部分割线）
+    log_enabled: bool = True
+    log_minor: bool = True            # 对数道 decade 内 2..9 小网格（0.3/0.4…）
+    enabled: bool = True              # 网格总开关；关闭时三类线全部不画
+    color: str = '#8c8c8c'
+    linewidth: float = 0.35
+
+    def to_dict(self) -> dict:
+        return {
+            'enabled': bool(self.enabled),
+            'depth_enabled': bool(self.depth_enabled),
+            'depth_interval': float(self.depth_interval),
+            'linear_enabled': bool(self.linear_enabled),
+            'linear_divisions': int(self.linear_divisions),
+            'log_enabled': bool(self.log_enabled),
+            'log_minor': bool(self.log_minor),
+            'color': str(self.color),
+            'linewidth': float(self.linewidth),
+        }
+
+    @classmethod
+    def from_dict(cls, d) -> 'GridSpec':
+        if not isinstance(d, dict):
+            return cls()
+        try:
+            div = int(d.get('linear_divisions') or 10)
+        except (TypeError, ValueError):
+            div = 10
+        try:
+            interval = float(d.get('depth_interval', 10.0))
+        except (TypeError, ValueError):
+            interval = 10.0
+        try:
+            lw = float(d.get('linewidth') or 0.35)
+        except (TypeError, ValueError):
+            lw = 0.35
+        return cls(
+            enabled=bool(d.get('enabled', True)),
+            depth_enabled=bool(d.get('depth_enabled', True)),
+            depth_interval=max(interval, 0.0),
+            linear_enabled=bool(d.get('linear_enabled', True)),
+            linear_divisions=min(max(div, 2), 50),
+            log_enabled=bool(d.get('log_enabled', True)),
+            log_minor=bool(d.get('log_minor', True)),
+            color=str(d.get('color') or '#8c8c8c'),
+            linewidth=min(max(lw, 0.1), 3.0),
+        )
+
+
+def _nice_depth_interval(span: float, target: int = 10) -> float:
+    """把深度跨度分成 ~target 格，取 1/2/5×10^n 的整齐刻度。"""
+    try:
+        span = float(span)
+    except (TypeError, ValueError):
+        return 10.0
+    if not math.isfinite(span) or span <= 0:
+        return 10.0
+    raw = span / max(int(target), 1)
+    exp = 10.0 ** math.floor(math.log10(raw))
+    for m in (1.0, 2.0, 5.0, 10.0):
+        if m * exp >= raw - 1e-9:
+            return float(m * exp)
+    return float(10.0 * exp)
+
+
+def _hfmt(v) -> str:
+    if v is None or str(v).strip() == '':
+        return ''
+    try:
+        return f'{float(v):.2f}'
+    except (ValueError, TypeError):
+        return str(v)
+
+
+def _header_legend_items(info: dict) -> list:
+    flat = flatten_info(info)
+    parts = []
+    for key, default in (('lithology_legend', 'Sandstone,Shale,Limestone,Dolomite'),
+                         ('facies_legend', 'Channel,Floodplain,Delta Front,Prodelta'),
+                         ('interpretation_legend', 'Oil,Gas,Water')):
+        vals = [s.strip() for s in str(flat.get(key) or default).split(',') if s.strip()]
+        parts.extend(vals)
+    return parts
+
+
+def default_header_block(info: dict, kind: str = 'qlpt', well_name: str = '',
+                         depth_unit: str = 'm', scale: str = '') -> HeaderBlockSpec:
+    """按井信息生成默认图头（快速图 表1-3 / 综合图 LAS 信息区）。"""
+    flat = flatten_info(info)
+    du = (depth_unit or 'm').upper()
+    well = str(flat.get('well_name') or well_name or '').strip()
+    scale_text = str(scale or ('1:200' if du == 'M' else '1:240'))
+    title = str(flat.get('ql_title' if kind == 'qlpt' else 'cmpt_title') or '')
+    if kind == 'qlpt':
+        # 【R129】默认图名 = 井名 + QUICKLOOK PLOT（全大写，可手工改）
+        if not title:
+            title = f'{well} QUICKLOOK PLOT'.strip()
+        title = title.strip().upper()
+        subtitle = scale_text          # 快速图副标题默认放比例尺，居中显示
+    else:
+        if not title:
+            title = 'COMPOSITE LOG'
+        subtitle = str(flat.get('field_name') or '')
+    block = HeaderBlockSpec(
+        style='quicklook' if kind == 'qlpt' else 'composite',
+        title=title,
+        subtitle=subtitle,
+        well_name=well,
+        scale=scale_text,
+        legend_items=_header_legend_items(info),
+        legend_cols=2,
+        auto_info=True,
+    )
+    if kind == 'cmpt':
+        fields = [
+            ('Company', flat.get('company', '')),
+            ('Country', flat.get('country', '')),
+            ('Contractor', flat.get('service_company_name', '')),
+            ('Field', flat.get('field_name', '')),
+            ('Well Name', flat.get('well_name', well_name)),
+            ('State/Prov', flat.get('state_or_province', '')),
+            ('Log Date', flat.get('log_date', '')),
+            ('Datum', flat.get('permanent_datum', '')),
+            ('TD Driller', _hfmt(flat.get('total_depth_driller', ''))),
+            ('TD Logger', _hfmt(flat.get('total_depth_logger', ''))),
+            ('Start Depth', _hfmt(flat.get('start_depth', ''))),
+            ('Stop Depth', _hfmt(flat.get('stop_depth', ''))),
+            ('Bit Size', _hfmt(flat.get('bit_size', ''))),
+            ('Casing Size', _hfmt(flat.get('current_casing_size', ''))),
+            ('Mud Type', _last_mud_type(flat.get('drilling_fluid_type', ''))),
+            ('Mud Density', _hfmt(flat.get('drilling_fluid_density', ''))),
+            ('Mud Viscosity', _hfmt(flat.get('drilling_fluid_viscosity', ''))),
+            ('Mud Loss', _hfmt(flat.get('drilling_fluid_loss', ''))),
+        ]
+        rows = []
+        for i in range(0, len(fields), 4):
+            row = []
+            for lab, val in fields[i:i + 4]:
+                row.extend([lab, val])
+            rows.append(row)
+        block.sections = [HeaderSectionSpec(
+            title='LAS INFORMATION', rows=rows, align='label_value')]
+        block.font_size = 5.8
+        block.legend_cols = 2
+        return block
+
+    # quick look：表1 井位信息（15）、表2 钻井液/参数（12）、表3 井眼/套管
+    coord = str(flat.get('well_coordinate') or '')
+    if not coord and (flat.get('x_coordinate') or flat.get('y_coordinate')):
+        coord = f"X:{flat.get('x_coordinate', '')} Y:{flat.get('y_coordinate', '')}"
+    if not coord and (flat.get('latitude') or flat.get('longitude')):
+        coord = f"Lat:{flat.get('latitude', '')} Long:{flat.get('longitude', '')}"
+    _d0 = _hfmt(flat.get('start_depth', ''))
+    _d1 = _hfmt(flat.get('stop_depth', ''))
+    _interval = ('%s-%s %s' % (_d0, _d1, du)) if (_d0 or _d1) else ''
+    t1 = [
+        ('Company', flat.get('company', '')),
+        ('Field', flat.get('field_name', '')),
+        ('Well Coordinate', coord),
+        ('Spud Date', flat.get('spud_date', '')),
+        ('TD Date', flat.get('td_date', '')),
+        ('Log Date', flat.get('log_date', '')),
+        ('Process Date', flat.get('process_date', '')),
+        ('Logged Interval', _interval),
+        ('Ele. KB', flat.get('elevation_kb', '')),
+        ('Ele. GL', flat.get('elevation_gl', '')),
+        ('Well Type', flat.get('well_type', '')),
+        ('Equip. NO.', flat.get('equipment_no', '')),
+        ('RIG Name', flat.get('rig_name', '')),
+        ('Processed By', flat.get('processed_by', '')),
+        ('Corrected BY', flat.get('corrected_by', '')),
+    ]
+    _bit = _hfmt(flat.get('bit_size', ''))
+    t2 = [
+        ('Bit Size', ('%s IN' % _bit) if _bit else ''),
+        ('Type of Fluid', _last_mud_type(flat.get('drilling_fluid_type', ''))),
+        ('Density / Viscosity',
+         '%s / %s' % (_hfmt(flat.get('drilling_fluid_density', '')),
+                      _hfmt(flat.get('drilling_fluid_viscosity', '')))),
+        ('PH / Fluid Loss',
+         '%s / %s' % (_hfmt(flat.get('drilling_fluid_ph', '')),
+                      _hfmt(flat.get('drilling_fluid_loss', '')))),
+        ('RM at Meas. Temp.', flat.get('rm_meas_temp', '')),
+        ('RMF at Meas. Temp.', flat.get('rmf_meas_temp', '')),
+        ('RMC at Meas. Temp.', flat.get('rmc_meas_temp', '')),
+        ('RM at BHT', flat.get('rm_bht', '')),
+        ('Time Since Circ.', flat.get('time_since_circulation', '')),
+        ('Max. Record Temp.', flat.get('max_record_temp', '')),
+        ('Field Recorded By', flat.get('field_recorded_by', '')),
+        ('Field Witnessed By', flat.get('field_witnessed_by', '')),
+    ]
+    def _pair_rows(items, npair=2):
+        rows = []
+        for i in range(0, len(items), npair):
+            row = []
+            for a, b in items[i:i + npair]:
+                row.extend([a, b])
+            rows.append(row)
+        return rows
+    t3 = [['BOREHOLE RECORD', '', ''], ['Size(in)', 'From', 'To']]
+    for row in _wellinfo_rec_rows(flat.get('borehole_record', '')):
+        t3.append([str(row.get('size', '')), str(row.get('from', '')),
+                   str(row.get('to', ''))])
+    t3.append(['CASING RECORD', '', ''])
+    t3.append(['Size(in)', 'From', 'To'])
+    for row in _wellinfo_rec_rows(flat.get('casing_record', '')):
+        t3.append([str(row.get('size', '')), str(row.get('from', '')),
+                   str(row.get('to', ''))])
+    block.sections = [
+        HeaderSectionSpec(title='表1  井位信息', rows=_pair_rows(t1, 2)),
+        HeaderSectionSpec(title='表2  钻井液 / 测量参数', rows=_pair_rows(t2, 2)),
+        HeaderSectionSpec(title='表3  井眼 / 套管记录', rows=t3,
+                          align='grid', bold_rows=[0, 3]),
+    ]
+    block.font_size = 5.6
+    block.legend_cols = 2
+    return block
+
+
+def load_header_fields(info: dict) -> list[HeaderField]:
+    """井信息 → 可编辑字段清单（按优先级分组排序）。"""
+    fields: list[HeaderField] = []
+    if not isinstance(info, dict):
+        return fields
+    for sec, vals in info.items():
+        if sec.startswith('_') or not isinstance(vals, dict):
+            continue
+        for k, v in vals.items():
+            if k.startswith('_'):
+                continue
+            fields.append(HeaderField(
+                section=sec, key=k,
+                label=FIELD_LABELS.get(k, k),
+                value='' if v is None else str(v),
+                group=sec))
+    order = {s: i for i, s in enumerate(PRIORITY_SECTIONS)}
+    fields.sort(key=lambda f: (order.get(f.section, 99), f.section, f.key))
+    return fields
+
+
+def save_header_field(info_path: str, section: str, key: str, value: str) -> bool:
+    """写回单个图头字段（保持分组结构，其余字段不动）。"""
+    if not info_path or not section or not key:
+        return False
+    data: dict = {}
+    if os.path.exists(info_path):
+        try:
+            with open(info_path, 'r', encoding='utf-8-sig') as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+    if not isinstance(data, dict):
+        data = {}
+    grp = data.get(section)
+    if not isinstance(grp, dict):
+        grp = {}
+    grp[key] = value
+    data[section] = grp
+    try:
+        with open(info_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+# ============================================================================
+# 【R81 合并自 logsys/logview/canvas.py】
+# ============================================================================
+
+"""多道交互测井图画布。
+
+【R80 交互绘图】
+交互约定（对齐行业通用测井图交互习惯，非任何单一厂商专有交互）：
+    滚轮        = 以光标所在深度为锚点缩放
+    左键拖拽    = 平移深度窗口
+    右键拖拽    = 框选深度区间放大
+    中键单击    = 复位到全井
+    鼠标移动    = 跨道深度游标 + 实时读值
+    双击        = 复位到全井
+
+所有道共享深度轴（sharey），保证任意缩放级别下严格深度对齐。
+曲线用**包络降采样**绘制（见 decimate.py），薄层尖峰不失真。
+"""
+
+
+
+
+#: 版面比例
+FIG_HEADER_FRAC = 0.085     # 图头条（井名/图题/深度范围/比例尺）
+HEADER_BLOCK_TITLE_H = 0.040  # 【R122】可编辑图头：标题区高度
+HEADER_BLOCK_TITLE_H_QL = 0.076  # 【R129】快速图标题行更高：主标题 + 居中比例尺
+HEADER_BLOCK_ROW_H = 0.022    # 图头表格每行高度（fig 比例）
+HEADER_BLOCK_PAD = 0.010      # 图头底部留白
+HEADER_BLOCK_MAX_FRAC = 0.36  # 图头最高占比（防止把曲线区压没）
+TRACK_HEADER_FRAC = 0.105   # 道头带（道名 + 曲线名 + 左右刻度/单位）
+HEADER_ROW_STEP = 0.030     # 【R118】道头每条曲线刻度线的固定行距（全部道统一）
+HEADER_BASE_GAP = 0.018     # 最下面一条刻度线距曲线区顶边的距离（留单位行）
+HEADER_MAX_FRAC = 0.285     # 道头最大高度（曲线特别多时封顶）
+LEFT_MARGIN = 0.012
+RIGHT_MARGIN = 0.988
+BOTTOM_MARGIN = 0.012
+# 【R134】道/曲线区框线：外框与道间分割线统一口径（颜色/线宽单一来源）
+TRACK_FRAME_COLOR = 'black'
+TRACK_FRAME_LW = 0.8         # 整图外框（左/右/上/下）
+TRACK_DIVIDER_LW = 0.6       # 道间纵向分割线（含道头带）
+
+MIN_SPAN = 2.0               # 最小可视深度跨度，防止无限放大
+CURSOR_COLOR = '#e74c3c'
+
+#: 岩性/解释道的定性列候选
+LITH_COLUMNS = ('LITHOLOGY', 'LITHOLOGY_MC', 'CORE_LITH', 'lithology_identification')
+INTERP_COLUMNS = ('INTERPRETATION', 'fluid_identification', 'LITH_MC_CONF')
+
+
+def _fluid_colors() -> dict:
+    """流体色表（合并后与静态出图同文件，直接引用）。"""
+    return dict(FLUID_COLOR)
+
+
+def _fluid_labels() -> dict:
+    return dict(FLUID_LABEL_CN)
+
+
+class TrackCanvas(FigureCanvasQTAgg):
+    """多道交互测井图画布（PyQt5 / FigureCanvasQTAgg）。
+
+    【R83】由 tkinter 迁移到 PyQt5：
+      - FigureCanvasQTAgg 本身即 QWidget，无单独的 tkcanvas 子控件；
+      - ``self.widget`` 保留为画布自身，兼容窗口/测试里的既有引用；
+      - 曲线拖入用 Qt 原生 DnD（dragEnterEvent/dropEvent），落点用 Qt 坐标；
+      - matplotlib 的 mpl_connect 事件与后端无关，绘制逻辑全部不动。
+    """
+
+    def __init__(self, parent=None, **kwargs):
+        width = kwargs.pop('width', None)
+        height = kwargs.pop('height', None)
+        self.figure = Figure(facecolor='white')
+        super().__init__(self.figure)
+        if parent is not None:
+            self.setParent(parent)
+        self.widget = self                   # Qt 下画布自身就是控件
+        self._array_axes: dict = {}          # 【R82】二维道 → (ArrayData, axis)
+        if width:
+            self.setMinimumWidth(int(width))
+        if height:
+            self.setMinimumHeight(int(height))
+        self.setMouseTracking(True)
+        self.setAcceptDrops(True)            # 允许曲线拖入
+        self.setFocusPolicy(Qt.StrongFocus)  # 滚轮/键盘（PageUp/Down、Esc）不需先点别处
+        self.well_data = None
+        self.catalog = []                    # 曲线目录（窗口每次刷新时同步过来，取单位用）
+        self.tracks: list[TrackSpec] = []
+        self.axes: list = []
+        self.top = 0.0
+        self.bottom = 1.0
+        self.hzoom = 1.0      # 横向放大倍数（>1 时可左右拖/滚）
+        self.hshift = 0.0     # 图幅横向偏移（0..span*(hzoom-1)）
+        self.full_top = 0.0
+        self.full_bottom = 1.0
+        self.header_lines: list[str] = []
+        self.header_block = None             # 【R122】可编辑图头（独立于道/曲线）
+        self.footer_block = None             # 【R125】页脚=道头区复制开关
+        self.grid_spec = GridSpec()          # 【R135】深度/线性/对数网格
+        self.scale_text = ''
+        self._drag = None
+        self._cursor_lines = []
+        self._layout_sig = None
+        self._cursor_depth = None
+        self.selected_track_id = ''          # 【R122】当前选中道（拖放/加曲线目标）
+        self._selection_artist = None
+        self._drop_hover_id = ''
+        self._drop_hover_artist = None
+        self._header_artists = []            # 【R122】图头文字/线/图例，重绘前清理
+        self._footer_artists = []             # 【R125】页脚道头副本 artist，重绘前清理
+        # 【R110】可视化标注形状（矩形 / 直线 / 多边形），坐标为 深度 + 图幅横向比例
+        self.shapes: list[dict] = []
+        self.shape_mode = ''
+        self._shape_start = None
+        self._shape_pts: list[tuple[float, float]] = []
+        self._shape_preview = None
+        self.on_shapes_changed = None    # 形状增删后回调（窗口保存布局用）
+
+        # 回调（由窗口注入）
+        self.on_cursor = None       # (depth, values:dict)
+        self.on_range = None        # (top, bottom)
+        self.on_track_click = None  # (track_id, x_data) —— 供拖放落点判定
+        self.on_header_click = None  # (track_id) —— 点道头刻度条即打开该道属性编辑
+        self.on_track_menu = None    # (track_id, index, global_pos) —— 道右键菜单
+        self.on_hzoom = None         # 横向缩放变化回调（窗口同步横向滚动条）
+        self.on_drop = None         # (column, track_id) —— Qt 拖放落点
+        # 【R94】(payload_json, track_id) —— 从项目树拖整份数据（LAS/气测…）进来
+        self.on_drop_dataset = None
+
+        self.mpl_connect('scroll_event', self._on_scroll)
+        self.mpl_connect('button_press_event', self._on_press)
+        self.mpl_connect('motion_notify_event', self._on_motion)
+        self.mpl_connect('button_release_event', self._on_release)
+        self.mpl_connect('figure_leave_event', lambda e: self._clear_cursor())
+
+    # ------------------------------------------------------------------
+    # Qt 原生拖放：曲线目录 → 画布（R83）
+    # ------------------------------------------------------------------
+    def dragEnterEvent(self, event):
+        md = event.mimeData()
+        if md is not None and (md.hasFormat('application/x-logvis-curve')
+                               or md.hasFormat('application/x-logint-dataset')):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        md = event.mimeData()
+        if md is not None and (md.hasFormat('application/x-logvis-curve')
+                               or md.hasFormat('application/x-logint-dataset')):
+            try:
+                p = event.pos()
+                self.set_drop_hover(self.track_at_pixel(p.x(), p.y()))
+            except Exception:
+                pass
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self.clear_drop_hover()
+        event.accept()
+
+    def dropEvent(self, event):
+        md = event.mimeData()
+        if md is None:
+            event.ignore()
+            return
+        pos = event.pos()               # QWidget 坐标（原点左上，像素）
+        track_id = self.track_at_pixel(pos.x(), pos.y()) or ''
+        self.clear_drop_hover()
+        if md.hasFormat('application/x-logint-dataset'):
+            # 【R94】整份数据拖入（项目树里的测井 LAS / 气测数据节点）
+            try:
+                payload = bytes(md.data('application/x-logint-dataset')).decode('utf-8')
+            except Exception:
+                payload = ''
+            if self.on_drop_dataset and payload:
+                self.on_drop_dataset(payload, track_id)
+                event.acceptProposedAction()
+                return
+        if not md.hasFormat('application/x-logvis-curve'):
+            event.ignore()
+            return
+        column = bytes(md.data('application/x-logvis-curve')).decode('utf-8')
+        if self.on_drop and column:
+            self.on_drop(column, track_id)
+        event.acceptProposedAction()
+
+    # ------------------------------------------------------------------
+    # 数据装载
+    # ------------------------------------------------------------------
+    def set_well_data(self, well_data):
+        """装载井数据并按当前道配置绘制。
+
+        【R133】首次装载默认整井全显（旧默认只给 3/4 井段且最少 300m，
+        用户反馈"深度范围太窄"）。同一份井数据被重新装载（如并入新 LAS
+        通道）时保留用户已调好的深度窗口，不再跳回初始窗口。
+        """
+        _prev = (float(self.full_top), float(self.full_bottom),
+                 float(self.top), float(self.bottom))
+        self.well_data = well_data
+        if well_data is not None and getattr(well_data, 'depth', None) is not None \
+                and len(well_data.depth) > 0:
+            self.full_top = float(well_data.depth[0])
+            self.full_bottom = float(well_data.depth[-1])
+            if self.full_bottom < self.full_top:
+                self.full_top, self.full_bottom = self.full_bottom, self.full_top
+            full = self.full_bottom - self.full_top
+            same_full = (abs(self.full_top - _prev[0]) < 1e-9
+                         and abs(self.full_bottom - _prev[1]) < 1e-9
+                         and _prev[1] > _prev[0] > -1e18)
+            keep_view = (same_full and _prev[3] > _prev[2]
+                         and _prev[2] >= self.full_top - 1e-9
+                         and _prev[3] <= self.full_bottom + 1e-9)
+            if keep_view:
+                self.top, self.bottom = _prev[2], _prev[3]
+            elif full > 0:
+                self.top, self.bottom = self.full_top, self.full_bottom
+            else:
+                self.top, self.bottom = self.full_top, self.full_top + MIN_SPAN
+        else:
+            self.full_top, self.full_bottom = 0.0, 1.0
+            self.top, self.bottom = 0.0, 1.0
+        self._clamp()
+        self.render()
+
+    def set_tracks(self, tracks: list[TrackSpec]):
+        """设置道配置（道集合/宽度变化 → 重建坐标系）。"""
+        self.tracks = list(tracks or [])
+        # 【R119】无论来自模板、旧布局还是程序构造，同道同色一律自动分开
+        for _t in self.tracks:
+            assign_distinct_curve_colors(getattr(_t, 'curves', []))
+        self.render()
+
+    def set_header(self, lines: list[str], scale_text: str = ''):
+        """设置图头条文本（井名/图题/深度范围/比例尺）。"""
+        self.header_lines = [str(x) for x in (lines or []) if str(x).strip()]
+        self.scale_text = scale_text or ''
+        self.render()
+
+    def set_header_block(self, block):
+        """【R122】设置可编辑图头块（与道/曲线完全解耦）。"""
+        self.header_block = block
+        if block is not None:
+            self.header_lines = []
+        self.render()
+
+    def set_footer_block(self, block):
+        """【R125】设置页脚开关；开启=把道头区复制到图底。"""
+        self.footer_block = block
+        self.render()
+
+    def set_grid_spec(self, spec):
+        """【R135】设置图内网格（深度/线性/对数），立即重绘。"""
+        self.grid_spec = spec if isinstance(spec, GridSpec) else GridSpec()
+        self.render()
+
+    def release_resources(self):
+        """【R121】窗口关闭时释放 matplotlib 画布与井数据引用。
+
+        FigureCanvasQTAgg 内嵌图窗不经过 pyplot 全局注册，但 axes 上的图像、
+        事件回调与绘图对象仍会持有大数组；逐个图窗销毁而不清理，反复开关
+        会累积内存并让 Qt 退出迟迟不结束。
+        """
+        try:
+            self.figure.clear()
+        except Exception:
+            pass
+        self.well_data = None
+        self.tracks = []
+        self.catalog = []
+
+    # ------------------------------------------------------------------
+    # 道与曲线的增删
+    # ------------------------------------------------------------------
+    def track_index(self, track_id: str) -> int:
+        for i, t in enumerate(self.tracks):
+            if t.id == track_id:
+                return i
+        return -1
+
+    def add_curve(self, track_id: str, column: str, color: str = '',
+                  scale: str = 'lin', xmin=None, xmax=None) -> bool:
+        """往某道加一条曲线（拖入绘图区即走这里）。
+
+        【R96】``xmin/xmax`` 来自变量库里登记的显示刻度范围；None 则绘图时
+        按分位数自动定范围（与原来的自动行为一致）。
+        """
+        idx = self.track_index(track_id)
+        if idx < 0 or not column:
+            return False
+        if any(c.column == column for c in self.tracks[idx].curves):
+            return False
+        preferred = color or vc.variable_color(column)
+        spec = CurveSpec(
+            column=column, label=vc.classify(column).get('display_key') or column,
+            color='', scale=scale, xmin=xmin, xmax=xmax)
+        # 【R119】拖入曲线时若与道内已有曲线撞色，自动换一个可区分的颜色
+        spec.color = _next_distinct_curve_color(self.tracks[idx].curves, preferred)
+        self.tracks[idx].curves.append(spec)
+        self.render()
+        return True
+
+    def set_array(self, track_id: str, array_key: str, kind: str = 'nmr') -> bool:
+        """【R82】把二维数组设到某道（拖入或双击即走这里）。
+
+        二维数组可能来自**不同测次/不同深度基准**（如 LWD 随钻 MD 与电缆 MD
+        单位不同），与画布深度窗口无交集时自动切到该数组自己的深度范围，
+        否则用户会看到空白道却不知原因。
+        """
+        idx = self.track_index(track_id)
+        wd = self.well_data
+        arr = getattr(wd, 'arrays', {}).get(array_key) if wd is not None else None
+        if idx < 0 or not array_key or arr is None or not getattr(arr, 'valid', False):
+            return False
+        t = self.tracks[idx]
+        t.kind = kind
+        t.array_key = array_key
+        t.curves = []                # 二维道不混一维曲线（轴语义不同）
+        # 深度基准不一致的二维数组在装配阶段已按比例对齐到主井深度，
+        # 这里不再改全局窗口（否则所有一维道会跟着错位/空白）。
+        self.render()
+        return True
+
+    def remove_curve(self, track_id: str, column: str) -> bool:
+        idx = self.track_index(track_id)
+        if idx < 0:
+            return False
+        curves = self.tracks[idx].curves
+        for i, c in enumerate(curves):
+            if c.column == column:
+                curves.pop(i)
+                self.render()
+                return True
+        return False
+
+    def add_track(self, track_id: str, name: str | None = None, width: float = 1.0,
+                  kind: str = 'curve') -> bool:
+        """加一道（追加到末尾）；name 传空串表示道头不显示道名。"""
+        if self.track_index(track_id) >= 0:
+            return False
+        name = track_id if name is None else name
+        if kind == 'depth' and not (name or '').strip():
+            name = TRACK_NAMES.get(track_id, track_id)
+        self.tracks.append(TrackSpec(id=track_id, name=name,
+                                     kind=kind, width=width))
+        self.render()
+        return True
+
+    def insert_track(self, index: int, track_id: str, name: str | None = None,
+                     width: float = 1.0, kind: str = 'curve') -> bool:
+        """【R117】在指定位置插入新道；name 传空串表示道头不显示道名。"""
+        if self.track_index(track_id) >= 0:
+            return False
+        index = max(0, min(int(index), len(self.tracks)))
+        name = track_id if name is None else name
+        if kind == 'depth' and not (name or '').strip():
+            name = TRACK_NAMES.get(track_id, track_id)
+        self.tracks.insert(index, TrackSpec(id=track_id, name=name,
+                                            kind=kind, width=width))
+        self.render()
+        return True
+
+    def remove_track(self, track_id: str) -> bool:
+        idx = self.track_index(track_id)
+        if idx < 0 or len(self.tracks) <= 1:
+            return False
+        self.tracks.pop(idx)
+        self.render()
+        return True
+
+    # ------------------------------------------------------------------
+    # 绘制
+    # ------------------------------------------------------------------
+    def _layout_signature(self):
+        return (round(self.hzoom, 4), round(self.hshift, 5),
+                round(self._figure_header_frac(), 4),
+                round(self._figure_footer_frac(), 4),
+                round(self._header_frac(), 4)) + \
+            tuple((t.id, round(float(t.width), 4)) for t in self.tracks)
+
+    def _header_row_h(self) -> float:
+        """图头行高随字号缩放，避免用户把字号调大后叠字。"""
+        b = getattr(self, 'header_block', None)
+        size = float(getattr(b, 'font_size', 5.6) or 5.6) if b is not None else 5.6
+        return max(0.017, min(0.045, size * 0.004))
+
+    def _header_title_h(self) -> float:
+        """【R129】标题行高度：快速图更高（主标题 + 居中比例尺），综合图沿用旧高。"""
+        b = getattr(self, 'header_block', None)
+        if b is not None and getattr(b, 'style', '') == 'quicklook':
+            return HEADER_BLOCK_TITLE_H_QL
+        return HEADER_BLOCK_TITLE_H
+
+    def _figure_header_frac(self) -> float:
+        """【R122】可编辑图头的高度：标题 + 最高表格行数 + 图例。"""
+        b = getattr(self, 'header_block', None)
+        if b is None:
+            return FIG_HEADER_FRAC
+        if not getattr(b, 'enabled', True):
+            return 0.0
+        sections = [s for s in (getattr(b, 'sections', []) or [])
+                    if s is not None and (s.rows or s.title)]
+        legend_on = bool(getattr(b, 'legend_enabled', False) and
+                         (getattr(b, 'legend_image', '') or getattr(b, 'legend_items', [])))
+        if not sections and not legend_on:
+            return 0.0
+        rows = max((len(s.rows or []) for s in sections), default=0)
+        if legend_on:
+            if getattr(b, 'legend_image', ''):
+                rows = max(rows, 4)
+            elif getattr(b, 'legend_items', []):
+                cols = max(int(getattr(b, 'legend_cols', 2) or 2), 1)
+                rows = max(rows, int((len(b.legend_items) + cols - 1) / cols) + 1)
+        h = self._header_title_h() + max(rows, 1) * self._header_row_h() + HEADER_BLOCK_PAD
+        return min(max(h, FIG_HEADER_FRAC), HEADER_BLOCK_MAX_FRAC)
+
+    def _figure_footer_frac(self) -> float:
+        """【R125】页脚=道头区副本：高度恒等于道头高度，关闭时为 0。"""
+        b = getattr(self, 'footer_block', None)
+        if b is None or not getattr(b, 'enabled', False):
+            return 0.0
+        if not getattr(self, 'tracks', None):
+            return 0.0
+        return self._header_frac()
+
+    def _axes_bottom(self) -> float:
+        """曲线区底边：有页脚时上移，给页脚留位置。"""
+        return BOTTOM_MARGIN + self._figure_footer_frac()
+
+    def _data_top(self) -> float:
+        """道头+曲线区顶边；图头关闭时仍留一点上边距，避免框线贴图边。"""
+        hf = self._figure_header_frac()
+        pad = 0.0 if hf > 0 else 0.008
+        return 1.0 - hf - self._header_frac() - pad
+
+    def _header_frac(self) -> float:
+        """【R116】道头高度随"一道内最多几条曲线"增长。
+
+        一条曲线用基础高度 0.105；每多一条曲线加 HEADER_ROW_STEP（0.030），
+        保证每条曲线都有自己的刻度线、左右刻度和曲线名，不互相压字。
+        """
+        n = 1
+        for t in self.tracks:
+            cnt = len(getattr(t, 'curves', []) or [])
+            if getattr(t, 'kind', '') in ('nmr', 'waveform', 'image') and getattr(t, 'array_key', ''):
+                cnt += 1
+            if getattr(t, 'kind', '') != 'depth':
+                n = max(n, cnt)
+        return min(TRACK_HEADER_FRAC + max(0, n - 1) * HEADER_ROW_STEP,
+                   HEADER_MAX_FRAC)
+
+    def _build_axes(self):
+        """按道宽比例横向排布，全部 sharey 到第一道。"""
+        self.figure.clear()
+        self.axes = []
+        if not self.tracks:
+            return
+        widths = [max(float(t.width), 0.05) for t in self.tracks]
+        total = sum(widths)
+        data_top = self._data_top()
+        span = RIGHT_MARGIN - LEFT_MARGIN
+        unit = span * self.hzoom / total
+        x = LEFT_MARGIN - self.hshift
+        first = None
+        for t, w in zip(self.tracks, widths):
+            frac = w * unit
+            ax = self.figure.add_axes([x, self._axes_bottom(), frac,
+                                       data_top - self._axes_bottom()])
+            if first is None:
+                first = ax
+            else:
+                try:
+                    ax.sharey(first)
+                except Exception:
+                    pass
+            ax.set_xticks([])
+            ax.tick_params(left=False, labelleft=False)
+            for sp in ax.spines.values():
+                sp.set_visible(False)
+            self.axes.append(ax)
+            x += frac
+        self._layout_sig = self._layout_signature()
+
+    def render(self):
+        """按当前道配置与深度窗口重绘。"""
+        if self._layout_signature() != self._layout_sig:
+            self._build_axes()
+        self._array_axes = {}
+        for ax in self.axes:
+            ax.clear()
+            ax.set_xticks([])
+            ax.tick_params(left=False, labelleft=False)
+            for sp in ax.spines.values():
+                sp.set_visible(False)
+        if self.well_data is not None and getattr(self.well_data, 'has_data', False) \
+                and self.axes:
+            px_h = max(int(self.figure.get_size_inches()[1] *
+                           self.figure.dpi * (1 - self._figure_header_frac() - self._header_frac())), 120)
+            for ax, t in zip(self.axes, self.tracks):
+                self._draw_track(ax, t, px_h)
+        elif self.axes:
+            self._draw_no_data()
+        self._draw_header_band()
+        self._begin_header_draw()
+        self._draw_figure_header()
+        self._end_header_draw()
+        self._begin_footer_draw()
+        self._draw_footer_block()
+        self._end_footer_draw()
+        self._draw_grid()
+        self._draw_track_frames()
+        self._draw_track_selection()
+        self._apply_ylim()
+        self._draw_shapes()
+        self.draw_idle()
+        if self.on_range:
+            try:
+                self.on_range(self.top, self.bottom)
+            except Exception:
+                pass
+
+    def _apply_ylim(self):
+        for ax in self.axes:
+            try:
+                ax.set_ylim(self.bottom, self.top)   # 深度向下递增 → 反向
+            except Exception:
+                pass
+
+    def _begin_header_draw(self):
+        """【R122】清掉上一帧的图头文字/框线/图例，防止滚动重绘时叠字。"""
+        for a in getattr(self, '_header_artists', []) or []:
+            try:
+                a.remove()
+            except Exception:
+                pass
+        self._header_artists = []
+        self._header_snapshot = (
+            {id(a) for a in self.figure.artists},
+            {id(t) for t in self.figure.texts},
+            {id(ax) for ax in self.figure.axes},
+        )
+
+    def _end_header_draw(self):
+        snap = getattr(self, '_header_snapshot', None)
+        if snap is None:
+            return
+        ids_a, ids_t, ids_ax = snap
+        self._header_artists = [
+            a for a in list(self.figure.artists) + list(self.figure.texts) + list(self.figure.axes)
+            if id(a) not in ids_a and id(a) not in ids_t and id(a) not in ids_ax
+        ]
+        self._header_snapshot = None
+
+    def _begin_footer_draw(self):
+        for a in getattr(self, '_footer_artists', []) or []:
+            try:
+                a.remove()
+            except Exception:
+                pass
+        self._footer_artists = []
+        self._footer_snapshot = (len(self.figure.texts), len(self.figure.artists))
+
+    def _end_footer_draw(self):
+        snap = getattr(self, '_footer_snapshot', None)
+        if snap is None:
+            return
+        n_text, n_art = snap
+        self._footer_artists = (list(self.figure.texts[n_text:]) +
+                                list(self.figure.artists[n_art:]))
+
+    def _draw_footer_block(self):
+        """【R125】页脚=把顶部道头区整套复制到图底；开关关闭时完全不画。"""
+        b = getattr(self, 'footer_block', None)
+        if b is None or not getattr(b, 'enabled', False):
+            return
+        if not self.axes:
+            return
+        y0 = BOTTOM_MARGIN
+        y1 = self._axes_bottom()
+        left = min(ax.get_position().x0 for ax in self.axes)
+        right = max(ax.get_position().x1 for ax in self.axes)
+        # 页脚带外框（与道头带同粗细：上 1.2 / 下 0.8）
+        self.figure.add_artist(matplotlib.lines.Line2D(
+            [left, right], [y1, y1], color=TRACK_FRAME_COLOR,
+            linewidth=TRACK_FRAME_LW,
+            transform=self.figure.transFigure, zorder=8))
+        self.figure.add_artist(matplotlib.lines.Line2D(
+            [left, right], [y0, y0], color=TRACK_FRAME_COLOR,
+            linewidth=TRACK_FRAME_LW,
+            transform=self.figure.transFigure, zorder=8))
+        # 道间竖分隔线（只画页脚带内）
+        for ax in self.axes:
+            px = ax.get_position().x0
+            self.figure.add_artist(matplotlib.lines.Line2D(
+                [px, px], [y0, y1], color=TRACK_FRAME_COLOR,
+                linewidth=TRACK_DIVIDER_LW,
+                transform=self.figure.transFigure, zorder=5))
+        self.figure.add_artist(matplotlib.lines.Line2D(
+            [right, right], [y0, y1], color=TRACK_FRAME_COLOR,
+            linewidth=TRACK_DIVIDER_LW,
+            transform=self.figure.transFigure, zorder=5))
+        # 整套道头内容平移到页脚带（base_y 是页脚底边）
+        self._draw_track_headers(base_y=y0)
+
+    def _draw_figure_header(self):
+        """图头条：兼容旧文本行；有 HeaderBlockSpec 时画完整可编辑图头。"""
+        if getattr(self, 'header_block', None) is not None:
+            self._draw_header_block()
+            return
+        if not self.header_lines:
+            return
+        y = 1.0 - FIG_HEADER_FRAC / 2
+        x = LEFT_MARGIN + 0.004
+        n = len(self.header_lines)
+        for i, line in enumerate(self.header_lines[:4]):
+            weight = 'bold' if i == 0 else 'normal'
+            size = 11 if i == 0 else 9
+            self.figure.text(x, y - (i - 0.5) * (FIG_HEADER_FRAC / max(n, 2)),
+                             line, ha='left', va='center',
+                             fontsize=size, weight=weight, color='black')
+
+    def _header_legend_color(self, item: str, i: int) -> str:
+        low = str(item).strip().lower()
+        for k, v in FLUID_COLOR.items():
+            if low == str(k).lower():
+                return v
+        c = LITH_BG_COLORS.get(low)
+        if c:
+            return c
+        return AUTO_CURVE_PALETTE[i % len(AUTO_CURVE_PALETTE)]
+
+    @staticmethod
+    def _clip_text(s: str, max_chars: int) -> str:
+        s = '' if s is None else str(s)
+        return s if len(s) <= max_chars else s[:max(1, max_chars - 1)] + '…'
+
+    @staticmethod
+    def _wrap_text(s: str, max_chars: int, max_lines: int = 2) -> str:
+        """按估算字符宽度折行；超出 max_lines 时最后一行加省略号。"""
+        s = '' if s is None else str(s)
+        max_chars = max(int(max_chars), 3)
+        words = s.split(' ')
+        lines, cur = [], ''
+        for w in words:
+            cand = w if not cur else cur + ' ' + w
+            if len(cand) <= max_chars:
+                cur = cand
+                continue
+            if cur:
+                lines.append(cur)
+                cur = ''
+            while len(w) > max_chars:
+                lines.append(w[:max_chars])
+                w = w[max_chars:]
+            cur = w
+        if cur:
+            lines.append(cur)
+        if not lines:
+            return ''
+        if len(lines) > max_lines:
+            lines = lines[:max_lines]
+            lines[-1] = lines[-1][:max(1, max_chars - 1)] + '…'
+        return '\n'.join(lines)
+
+    def _draw_header_logo(self, path: str, side: str, y_top: float,
+                          h: float = 0.024) -> float:
+        """【R125】在图头标题行左右画油公司/服务商图标，返回图宽（figure 比例）。"""
+        try:
+            from PIL import Image
+            p = Path(path) if path else (Path(SYMBOL_DIR) /
+                                         ('company.png' if side == 'left'
+                                          else 'contractor.png'))
+            if not p.exists():
+                return 0.0
+            im = Image.open(str(p)).convert('RGBA')
+            aspect = float(im.width) / max(float(im.height), 1.0)
+            fig_w, fig_h = self.figure.get_size_inches()
+            w = min(h * float(fig_h) * aspect / max(float(fig_w), 1e-6), 0.13)
+            x = (LEFT_MARGIN + 0.002 if side == 'left'
+                 else RIGHT_MARGIN - 0.002 - w)
+            ax = self.figure.add_axes([x, y_top - h, w, h])
+            ax.imshow(im)
+            ax.set_axis_off()
+            return w
+        except Exception:
+            return 0.0
+
+    def _draw_header_block(self):
+        """【R122】画标题 + 表格 + 图例；图例可用图片整体替换。"""
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Rectangle
+        b = self.header_block
+        if b is None or not getattr(b, 'enabled', True):
+            return
+        sections = [s for s in (getattr(b, 'sections', []) or [])
+                    if s is not None and (s.rows or s.title)]
+        if not sections and not getattr(b, 'legend_enabled', False):
+            return
+        hf = self._figure_header_frac()
+        x0 = LEFT_MARGIN + 0.002
+        x1 = RIGHT_MARGIN - 0.002
+        size = max(float(getattr(b, 'font_size', 6.4) or 6.4), 4.0)
+        fig_w = max(float(self.figure.get_size_inches()[0]), 6.0)
+        title_h = self._header_title_h()
+        # ---- 标题区：快速图第一页左右带油公司/服务商图标 ----
+        left_logo_w = right_logo_w = 0.0
+        is_quick = getattr(b, 'style', '') == 'quicklook'
+        if is_quick:
+            # 【R129】标题居中放在两个图标之间；井名+QUICKLOOK PLOT，全大写
+            left_logo_w = self._draw_header_logo(
+                getattr(b, 'company_logo', ''), 'left', 0.988, h=0.030)
+            right_logo_w = self._draw_header_logo(
+                getattr(b, 'contractor_logo', ''), 'right', 0.988, h=0.030)
+            tx0 = x0 + (left_logo_w + 0.008 if left_logo_w else 0.0)
+            tx1 = x1 - (right_logo_w + 0.008 if right_logo_w else 0.0)
+            cx = (tx0 + tx1) / 2.0
+            title_text = str(getattr(b, 'title', '') or '').strip().upper()
+            if title_text:
+                self.figure.text(cx, 0.972, title_text, ha='center', va='center',
+                                 fontsize=16.0, weight='bold', color='black')
+            # 副标题居中，位于图名下方；副标题为空时用比例尺，允许两者都为空
+            sub_title = str(getattr(b, 'subtitle', '') or '').strip()
+            sub_line = sub_title or str(getattr(b, 'scale', '') or '').strip()
+            if sub_line:
+                self.figure.text(cx, 0.940, sub_line, ha='center', va='center',
+                                 fontsize=8.2, weight='bold', color='#222222')
+        else:
+            tx0 = x0
+            tx1 = x1
+            self.figure.text(tx0, 0.986, str(getattr(b, 'title', '') or ''),
+                             ha='left', va='top', fontsize=11.5, weight='bold', color='black')
+            sub = str(getattr(b, 'subtitle', '') or '')
+            if sub:
+                self.figure.text(tx0, 1.0 - title_h + 0.006, sub,
+                                 ha='left', va='bottom', fontsize=7.2, color='#333333')
+            right1 = str(getattr(b, 'well_name', '') or '')
+            if right1:
+                self.figure.text(tx1, 0.986, right1, ha='right', va='top',
+                                 fontsize=9.2, weight='bold', color='black')
+            right2 = str(getattr(b, 'scale', '') or '')
+            if right2:
+                self.figure.text(tx1, 1.0 - title_h + 0.006, right2,
+                                 ha='right', va='bottom', fontsize=7.2, color='#333333')
+        # ---- 面板：所有表 + 图例横排 ----
+        panels = list(sections)
+        legend_panel = bool(getattr(b, 'legend_enabled', False) and
+                            (getattr(b, 'legend_image', '') or
+                             getattr(b, 'legend_items', [])))
+        weights = [max(int(s.ncols()), 1) for s in sections]
+        if legend_panel:
+            weights.append(2)
+        if not weights:
+            return
+        tw = sum(weights)
+        table_top = 1.0 - title_h
+        table_bottom = 1.0 - hf + 0.004
+        row_h = self._header_row_h()
+        max_rows = max([len(s.rows or []) for s in sections] or [1])
+        if legend_panel:
+            if getattr(b, 'legend_image', ''):
+                max_rows = max(max_rows, 4)
+            else:
+                lc = max(int(getattr(b, 'legend_cols', 2) or 2), 1)
+                max_rows = max(max_rows, int((len(b.legend_items) + lc - 1) / lc) + 1)
+        # 表格区实际高度：按行数算，多余高度留在标题下方，避免行被拉太高
+        table_need = max_rows * row_h + 0.022
+        table_top = min(table_top, table_bottom + table_need)
+        x = x0
+        for idx, sec in enumerate(sections):
+            w = (x1 - x0) * weights[idx] / tw
+            self._draw_header_section(sec, x, table_top, x + w, table_bottom,
+                                      max_rows, size, fig_w,
+                                      getattr(b, 'show_border', True))
+            if getattr(b, 'show_border', True):
+                self.figure.add_artist(Line2D([x, x], [table_bottom, table_top],
+                                              color='black', linewidth=0.45,
+                                              transform=self.figure.transFigure))
+            x += w
+        if legend_panel:
+            w = (x1 - x0) * weights[-1] / tw
+            self._draw_header_legend(b, x, table_top, x + w, table_bottom, hf, x1, size)
+            if getattr(b, 'show_border', True):
+                self.figure.add_artist(Line2D([x, x], [table_bottom, table_top],
+                                              color='black', linewidth=0.45,
+                                              transform=self.figure.transFigure))
+        # 外框 + 图头底线
+        if getattr(b, 'show_border', True):
+            self.figure.add_artist(Line2D([x0, x1], [table_top, table_top],
+                                          color='black', linewidth=0.5,
+                                          transform=self.figure.transFigure))
+            self.figure.add_artist(Line2D([x0, x1], [table_bottom, table_bottom],
+                                          color='black', linewidth=0.8,
+                                          transform=self.figure.transFigure))
+            self.figure.add_artist(Line2D([x1, x1], [table_bottom, table_top],
+                                          color='black', linewidth=0.45,
+                                          transform=self.figure.transFigure))
+
+    def _draw_header_section(self, sec, x0, y_top, x1, y_bottom, max_rows,
+                             size, fig_w, show_border=True):
+        from matplotlib.lines import Line2D
+        ncols = max(int(sec.ncols()), 1)
+        rows = list(sec.rows or [])
+        cell_w = max((x1 - x0) / ncols, 1e-6)
+        # 标题条
+        title_h = min(0.018, max(y_top - y_bottom, 0.001))
+        if sec.title:
+            self.figure.text(x0 + 0.002, y_top - 0.002, str(sec.title),
+                             ha='left', va='top', fontsize=size + 0.5,
+                             weight='bold', color='black')
+            if show_border:
+                self.figure.add_artist(Line2D([x0, x1], [y_top - title_h, y_top - title_h],
+                                              color='black', linewidth=0.4,
+                                              transform=self.figure.transFigure))
+        body_top = y_top - title_h
+        cell_h = (body_top - y_bottom) / max(max_rows, 1)
+        for r, row in enumerate(rows):
+            bold = r in set(getattr(sec, 'bold_rows', []) or [])
+            y = body_top - (r + 0.5) * cell_h
+            for c in range(ncols):
+                val = str(row[c]) if c < len(row) else ''
+                ha = 'left'
+                weight = 'normal'
+                if getattr(sec, 'align', 'label_value') == 'grid':
+                    ha = 'center'
+                    weight = 'bold' if bold or r == 0 else 'normal'
+                else:
+                    # 【R125】字段名靠左，字段值居中；值仍加粗
+                    ha = 'left' if c % 2 == 0 else 'center'
+                    weight = 'bold' if (c % 2 == 1 or bold) else 'normal'
+                max_chars = max(int(cell_w * fig_w * 72 / max(size * 0.53, 1.0)), 3)
+                self.figure.text(x0 + c * cell_w + (0.0015 if ha == 'left' else cell_w / 2),
+                                 y, self._wrap_text(val, max_chars, 2),
+                                 ha=ha, va='center', fontsize=size,
+                                 weight=weight, color='black', clip_on=False,
+                                 linespacing=0.92)
+            if show_border:
+                self.figure.add_artist(Line2D([x0, x1], [body_top - (r + 1) * cell_h] * 2,
+                                              color='black', linewidth=0.3,
+                                              transform=self.figure.transFigure))
+        # 竖向网格
+        if show_border:
+            for c in range(1, ncols):
+                xx = x0 + c * cell_w
+                self.figure.add_artist(Line2D([xx, xx], [y_bottom, body_top],
+                                              color='black', linewidth=0.3,
+                                              transform=self.figure.transFigure))
+
+    def _draw_header_legend(self, b, x0, y_top, x1, y_bottom, hf, x1_fig, size):
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Rectangle
+        img_path = str(getattr(b, 'legend_image', '') or '')
+        if img_path and os.path.exists(img_path):
+            try:
+                from PIL import Image
+                ax = self.figure.add_axes([x0 + 0.003, y_bottom + 0.003,
+                                           max(x1 - x0 - 0.006, 0.01),
+                                           max(y_top - y_bottom - 0.006, 0.01)])
+                ax.imshow(Image.open(img_path))
+                ax.set_axis_off()
+                return
+            except Exception:
+                pass
+        items = [str(s) for s in (getattr(b, 'legend_items', []) or []) if str(s).strip()]
+        title_h = 0.018
+        if getattr(b, 'legend_title', ''):
+            self.figure.text(x0 + 0.002, y_top - 0.002, str(b.legend_title),
+                             ha='left', va='top', fontsize=size + 0.5,
+                             weight='bold', color='black')
+            self.figure.add_artist(Line2D([x0, x1], [y_top - title_h, y_top - title_h],
+                                          color='black', linewidth=0.4,
+                                          transform=self.figure.transFigure))
+        cols = max(int(getattr(b, 'legend_cols', 2) or 2), 1)
+        rows = max(int((len(items) + cols - 1) / cols), 1)
+        body_top = y_top - title_h
+        row_h = (body_top - y_bottom) / max(rows, 1)
+        item_w = max((x1 - x0) / cols, 1e-6)
+        for i, item in enumerate(items):
+            r, c = divmod(i, cols)
+            yy = body_top - (r + 0.5) * row_h
+            sw = min(max(item_w * 0.22, 0.005), 0.014)
+            sh = min(row_h * 0.55, 0.010)
+            self.figure.add_artist(Rectangle(
+                (x0 + c * item_w + 0.002, yy - sh / 2), sw, sh,
+                transform=self.figure.transFigure,
+                facecolor=self._header_legend_color(item, i),
+                edgecolor='black', linewidth=0.25))
+            self.figure.text(x0 + c * item_w + 0.002 + sw + 0.002, yy, str(item),
+                             ha='left', va='center', fontsize=max(size - 0.3, 4.0),
+                             color='black')
+
+    def _curve_header_bounds(self, c, ax):
+        """【R116】单条曲线自己的刻度端点。
+
+        优先用曲线配置里的 xmin/xmax；没有配置就按当前深度窗口内该曲线的
+        2%–98% 分位计算（对数曲线只看正值），再退回整道坐标轴范围。
+        """
+        try:
+            xmin = getattr(c, 'xmin', None)
+            xmax = getattr(c, 'xmax', None)
+            # 【R130】允许反向刻度（左大右小）：不再要求 xmax > xmin，
+            # 只要两端都有值且不相等，就按配置原样返回；左端映射 0、右端映射 1。
+            if xmin is not None and xmax is not None and float(xmax) != float(xmin):
+                return float(xmin), float(xmax)
+            df = getattr(getattr(self, 'well_data', None), 'df', None)
+            if df is not None and c.column in df.columns:
+                vals = pd.to_numeric(df[c.column], errors='coerce').to_numpy(dtype=float)
+                top = getattr(self, 'top', None)
+                bot = getattr(self, 'bottom', None)
+                if getattr(self, 'depth_col', None) in df.columns and top is not None and bot is not None:
+                    dep = pd.to_numeric(df[self.depth_col], errors='coerce').to_numpy(dtype=float)
+                    mask = np.isfinite(dep) & (dep >= min(top, bot)) & (dep <= max(top, bot))
+                    vals = vals[mask]
+                vals = vals[np.isfinite(vals)]
+                if getattr(c, 'scale', '') == 'log':
+                    vals = vals[vals > 0]
+                if vals.size >= 8:
+                    lo, hi = np.nanpercentile(vals, [2, 98])
+                    if np.isfinite(lo) and np.isfinite(hi) and hi > lo:
+                        if getattr(c, 'scale', '') != 'log':
+                            pad = (hi - lo) * 0.04
+                            lo, hi = lo - pad, hi + pad
+                        return float(lo), float(hi)
+        except Exception:
+            pass
+        try:
+            return tuple(float(v) for v in ax.get_xlim())
+        except Exception:
+            return 0.0, 1.0
+
+    def _header_curve_rows(self, t, ax):
+        """【R116】一道内每条曲线一行：曲线名、曲线色、左/右刻度、单位。"""
+        rows = []
+        for c in getattr(t, 'curves', []) or []:
+            label = str(c.label or c.column or '')
+            color = curve_color(c) or '#444444'
+            unit = getattr(c, 'unit', '') or self._curve_unit(c.column) or ''
+            ls = getattr(c, 'linestyle', '') or 'solid'
+            if getattr(c, 'scale', '') == 'qualitative':
+                rows.append((label, color, '定性', '', unit or '图例', ls))
+                continue
+            lo, hi = self._curve_header_bounds(c, ax)
+            is_log = getattr(c, 'scale', '') == 'log'
+            left = _fmt_short(lo, is_log)
+            right = _fmt_short(hi, is_log)
+            mid = ('对数 ' if is_log else '') + unit
+            rows.append((label, color, left, right, mid.strip(), ls))
+        if getattr(t, 'kind', '') in ('nmr', 'waveform', 'image') and getattr(t, 'array_key', ''):
+            try:
+                lo, hi = ax.get_xlim()
+                left, right = _fmt_short(lo, ax.get_xscale() == 'log'), _fmt_short(hi, ax.get_xscale() == 'log')
+            except Exception:
+                left, right = '', ''
+            rows.append((f'[{t.array_key}]', '#444444', left, right, '', 'solid'))
+        return rows
+
+    def _draw_track_headers(self, base_y: float = None):
+        """道头（Techlog logview 式）：道名 + 每条曲线各自的刻度线/刻度名/左右刻度。
+
+        【R116】多曲线道不再共用一条刻度线：一条曲线占用道头里的一行，
+        行内包含曲线名（曲线色）、该曲线自己的水平刻度线（带 1/4 短刻线）、
+        左/右端点值；刻度线、曲线名、端点数字统一使用曲线颜色。
+        【R125】传入 base_y 可把整套道头平移复制到图底，作 footer。
+        """
+        hf = self._header_frac()
+        for ax, t in zip(self.axes, self.tracks):
+            pos = ax.get_position()
+            yb = pos.y1 if base_y is None else float(base_y)
+            cx = pos.x0 + pos.width / 2
+            tiny = pos.width < 0.050
+            b_title = max(3, int(pos.width * 70)) if tiny else max(3, int(pos.width * 82))
+            b_curve = max(3, int(pos.width * 68))
+            title = (t.name or '').strip()
+            if getattr(t, 'kind', '') == 'depth' and not title:
+                # 【R128】深度道必须显示道名；数据异常为空时用默认名兜底
+                title = TRACK_NAMES.get(t.id, t.id)
+            if getattr(t, 'kind', '') == 'depth' and title and '(' not in title and '（' not in title:
+                u = getattr(self.well_data, 'depth_unit', 'm') or 'm'
+                title = f'{title}({u})'
+            if getattr(t, 'kind', '') == 'depth':
+                # 深度道通常很窄：宽道一行"深度(m)"，窄道拆两行"深度"/"(m)"
+                if title:
+                    if pos.width >= 0.060 or ('(' not in title and '（' not in title):
+                        self.figure.text(cx, yb + hf * 0.84, title, ha='center', va='center',
+                                         fontsize=6.0 if pos.width >= 0.060 else 5.2,
+                                         weight='bold', color='black')
+                    else:
+                        base, _, rest = title.partition('(')
+                        base = base.rstrip('道') or base
+                        self.figure.text(cx, yb + hf * 0.86, base,
+                                         ha='center', va='center', fontsize=5.6,
+                                         weight='bold', color='black')
+                        self.figure.text(cx, yb + hf * 0.52, '(' + rest,
+                                         ha='center', va='center', fontsize=5.2,
+                                         color='#333333')
+                # 【R120】深度道比例尺（可编辑分母），贴在最底刻度线同一水平高度
+                du = (getattr(self.well_data, 'depth_unit', 'm') or 'm').lower()
+                den = float(getattr(t, 'depth_scale_den', 0) or 0)
+                if den <= 0:
+                    den = 240.0 if du in ('ft', '英尺') else 200.0
+                self.figure.text(cx, yb + HEADER_BASE_GAP, f'1:{den:g}',
+                                 ha='center', va='center', fontsize=4.7 if tiny else 5.4,
+                                 color='#333333', zorder=8,
+                                 bbox=dict(facecolor='white', edgecolor='none', pad=0.12))
+            else:
+                if title:
+                    self.figure.text(cx, yb + hf * 0.93, _truncate(title, b_title),
+                                     ha='center', va='center',
+                                     fontsize=5.2 if tiny else (6.0 if pos.width < 0.09 else 7.8),
+                                     weight='bold', color='black')
+                rows = self._header_curve_rows(t, ax)
+                if rows:
+                    n = len(rows)
+                    if tiny:
+                        fs = 3.4
+                    elif n >= 4:
+                        fs = 3.6
+                    elif n == 3:
+                        fs = 4.3
+                    elif n == 2:
+                        fs = 5.0
+                    else:
+                        fs = 5.8
+                    if not tiny and pos.width < 0.065:
+                        fs = max(3.2, min(fs - 1.2, 3.9))
+                    # 【R118】所有道共用同一条最底刻度线基准，多条等间距向上，
+                    # 保证跨道横向对齐；单曲线道永远在最下面一条。
+                    row_base = yb + HEADER_BASE_GAP
+                    for i, (label, color, left, right, mid, ls) in enumerate(rows):
+                        y_line = row_base + i * HEADER_ROW_STEP
+                        line_ls = ls if str(ls) not in ('none', 'None', '') else 'solid'
+                        # 该曲线自己的刻度线（线型跟随曲线线型）
+                        self.figure.add_artist(matplotlib.lines.Line2D(
+                            [pos.x0, pos.x1], [y_line, y_line], color=color,
+                            linewidth=0.78, linestyle=line_ls,
+                            transform=self.figure.transFigure,
+                            zorder=6, alpha=0.95))
+                        if n <= 3:
+                            for k in range(1, 4):
+                                tx = pos.x0 + pos.width * k / 4.0
+                                self.figure.add_artist(matplotlib.lines.Line2D(
+                                    [tx, tx], [y_line - 0.0060, y_line],
+                                    color=color, linewidth=0.45,
+                                    linestyle=line_ls,
+                                    transform=self.figure.transFigure, zorder=6, alpha=0.9))
+                        box = dict(facecolor='white', edgecolor='none', pad=0.12)
+                        # 【R131】曲线名放在刻度线上方，避免被刻度线/刻度值穿过；
+                        # 单位仍在刻度线下方，左/右端点仍在线上。
+                        self.figure.text(cx, y_line + 0.0062, _truncate(label, b_curve),
+                                         ha='center', va='bottom', fontsize=fs + 0.2,
+                                         color=color, weight='bold', zorder=8, bbox=box)
+                        # 左/右刻度也在刻度线上
+                        self.figure.text(pos.x0 + 0.0016, y_line,
+                                         _truncate(left, max(4 if tiny else 7,
+                                                             int(pos.width * 120))),
+                                         ha='left', va='center', fontsize=fs,
+                                         color=color, zorder=8, bbox=box)
+                        self.figure.text(pos.x1 - 0.0016, y_line,
+                                         _truncate(right, max(4 if tiny else 6,
+                                                             int(pos.width * 120))),
+                                         ha='right', va='center', fontsize=fs,
+                                         color=color, zorder=8, bbox=box)
+                        # 单位在刻度线下方，与曲线名居中对齐
+                        if mid:
+                            self.figure.text(cx, y_line - 0.0062,
+                                             _truncate(mid, max(3, int(pos.width * 60))),
+                                             ha='center', va='top',
+                                             fontsize=max(3.4, fs - 0.9), color=color, zorder=8)
+            # 道间竖分隔线（仅顶部道头带；footer 副本自己画带框）
+            if base_y is None:
+                self.figure.add_artist(matplotlib.lines.Line2D(
+                    [pos.x0, pos.x0], [self._axes_bottom(), pos.y1 + hf],
+                    color='black', linewidth=0.6, transform=self.figure.transFigure,
+                    zorder=5))
+
+    def _draw_header_band(self):
+        """重绘道头带（含道头、两条水平分隔线），并记录本轮 artist 供下次清理。"""
+        self._clear_header_artists()
+        n_text, n_art = len(self.figure.texts), len(self.figure.artists)
+        self._draw_track_headers()
+        hf = self._header_frac()
+        top = self._data_top() + hf
+        for yy in (top, top - hf):
+            self.figure.add_artist(matplotlib.lines.Line2D(
+                [LEFT_MARGIN, RIGHT_MARGIN], [yy, yy], color=TRACK_FRAME_COLOR,
+                linewidth=TRACK_FRAME_LW, transform=self.figure.transFigure,
+                zorder=8))
+        self._header_arts = list(self.figure.texts[n_text:]) + list(self.figure.artists[n_art:])
+
+    def _draw_grid(self):
+        """【R135】测井习惯图内网格。
+
+        - 深度横线：默认每 10m 一条（可改；空/0=按窗口自动取整到约 10 格）；
+        - 线性曲线道：道宽 10 等分（9 条内部分割线，可改等分数）；
+        - 对数曲线道：按十进制 decade（0.1/1/10/100…）画主竖线，并画
+          decade 内 2..9 小竖线（0.3/0.4…，可关）；
+        - 深度道、岩性/剖面/相/解释道不画任何网格（深度道连横线也不画），
+          避免切碎深度刻度、色块和岩性纹理；
+        - GridSpec.enabled=False 为总开关，关闭时全部不画。
+        网格线画在各 axes 内、zorder=3（在填充与曲线之下），不会盖住曲线。
+        """
+        spec = getattr(self, 'grid_spec', None) or GridSpec()
+        if not getattr(spec, 'enabled', True):
+            return
+        if not self.axes:
+            return
+        span = abs(float(self.bottom) - float(self.top))
+        try:
+            step = float(spec.depth_interval or 0.0)
+        except (TypeError, ValueError):
+            step = 0.0
+        if step <= 0:
+            step = _nice_depth_interval(span, 10)
+        depth_zs = []
+        if spec.depth_enabled and step > 0 and span > 0:
+            lo, hi = sorted((float(self.top), float(self.bottom)))
+            eps = max(step * 1e-6, 1e-9)
+            k = int(math.ceil((lo + eps) / step))
+            while k * step <= hi - eps:
+                depth_zs.append(k * step)
+                k += 1
+        _no_grid = {'lithology', 'profile', 'facies', 'interpretation', 'depth'}
+        for ax, t in zip(self.axes, self.tracks):
+            kind = str(getattr(t, 'kind', '') or '')
+            if kind in _no_grid:
+                continue
+            # 深度横线
+            if depth_zs:
+                for z in depth_zs:
+                    try:
+                        ax.axhline(z, color=spec.color,
+                                   linewidth=spec.linewidth, zorder=3)
+                    except Exception:
+                        pass
+            if kind == 'depth':
+                continue
+            # 纵向分割线
+            curves = list(getattr(t, 'curves', []) or [])
+            if not curves:
+                continue
+            log_curves = [c for c in curves
+                          if str(getattr(c, 'scale', '') or '') == 'log']
+            if log_curves and spec.log_enabled:
+                c0 = log_curves[0]
+                try:
+                    lo, hi = self._curve_header_bounds(c0, ax)
+                    if lo > 0 and hi > 0 and hi != lo:
+                        p_lo, p_hi = math.log10(lo), math.log10(hi)
+                        k0 = int(math.ceil(min(p_lo, p_hi)))
+                        k1 = int(math.floor(max(p_lo, p_hi)))
+                        for k in range(k0, k1 + 1):
+                            u = (k - p_lo) / (p_hi - p_lo)
+                            if 0.001 < u < 0.999:
+                                ax.axvline(u, color=spec.color,
+                                           linewidth=spec.linewidth, zorder=3)
+                        # 【R136】decade 内 2..9 小网格：0.3/0.4…0.9、3/4…9、
+                        # 30/40…90……，按对数位置摆；用细一档的线，和主 decade
+                        # 区分。用户反馈电阻率道只有 1/10/100/1000 太粗。
+                        if getattr(spec, 'log_minor', True):
+                            minor_lw = max(float(spec.linewidth) * 0.55, 0.10)
+                            kk0 = int(math.floor(min(p_lo, p_hi))) - 1
+                            kk1 = int(math.ceil(max(p_lo, p_hi)))
+                            for kk in range(kk0, kk1 + 1):
+                                base = 10.0 ** kk
+                                for m in range(2, 10):
+                                    v = m * base
+                                    u = ((math.log10(v) - p_lo) /
+                                         (p_hi - p_lo))
+                                    if 0.001 < u < 0.999:
+                                        ax.axvline(
+                                            u, color=spec.color,
+                                            linewidth=minor_lw,
+                                            alpha=0.62, zorder=3)
+                except Exception:
+                    pass
+            elif spec.linear_enabled:
+                div = max(2, min(int(spec.linear_divisions or 10), 50))
+                for i in range(1, div):
+                    try:
+                        ax.axvline(i / float(div), color=spec.color,
+                                   linewidth=spec.linewidth, zorder=3)
+                    except Exception:
+                        pass
+
+
+    def _draw_track_frames(self):
+        """【R134】道/曲线区统一框线：外框 + 道间纵向分割线（贯穿道头带）。
+
+        旧版只有道头带上下两条横线，没有道间竖线，最右侧解释道因此缺右边框；
+        第一道还叠着蓝色"选中框"，外框颜色/粗细不统一。本函数按单一常量
+        画黑框：外框 0.8、道间 0.6，颜色均为 TRACK_FRAME_COLOR；选中态只在
+        左侧道树显示，不再改画布外框。
+        """
+        for a in getattr(self, '_track_frame_artists', None) or []:
+            try:
+                a.remove()
+            except Exception:
+                pass
+        self._track_frame_artists = []
+        if not self.axes:
+            return
+        y_top = self._data_top() + self._header_frac()
+        y_bot = self._axes_bottom()
+        left, right = LEFT_MARGIN, RIGHT_MARGIN
+
+        def _line(xs, ys, lw):
+            art = matplotlib.lines.Line2D(
+                xs, ys, color=TRACK_FRAME_COLOR, linewidth=lw,
+                transform=self.figure.transFigure, zorder=9,
+                solid_capstyle='butt')
+            self.figure.add_artist(art)
+            self._track_frame_artists.append(art)
+
+        # 整图外框（横纵闭合，右边界固定 RIGHT_MARGIN）
+        _line([left, right], [y_top, y_top], TRACK_FRAME_LW)
+        _line([left, right], [y_bot, y_bot], TRACK_FRAME_LW)
+        _line([left, left], [y_bot, y_top], TRACK_FRAME_LW)
+        _line([right, right], [y_bot, y_top], TRACK_FRAME_LW)
+        # 道间纵向分割线：取每道右边界；与右边框重合/越界的跳过
+        for ax in self.axes[:-1]:
+            px = float(ax.get_position().x1)
+            if px <= left + 1e-6 or px >= right - 1e-6:
+                continue
+            _line([px, px], [y_bot, y_top], TRACK_DIVIDER_LW)
+
+
+    def _reposition_axes(self):
+        """只按当前横向偏移挪动已有 axes（不重算曲线，左右拖动才跟手）。"""
+        if not self.axes:
+            return
+        widths = [max(float(t.width), 0.05) for t in self.tracks]
+        total = max(sum(widths), 1e-9)
+        span = RIGHT_MARGIN - LEFT_MARGIN
+        unit = span * self.hzoom / total
+        data_top = self._data_top()
+        x = LEFT_MARGIN - self.hshift
+        for ax, w in zip(self.axes, widths):
+            ax.set_position([x, self._axes_bottom(), w * unit,
+                             data_top - self._axes_bottom()])
+            x += w * unit
+
+    def _clear_header_artists(self):
+        """移除上一轮道头带上的 figure 级文字/线条（防止重绘叠加、越滚越慢）。"""
+        for a in getattr(self, '_header_arts', None) or []:
+            try:
+                a.remove()
+            except Exception:
+                pass
+        self._header_arts = []
+
+    def _curve_unit(self, column: str) -> str:
+        """从曲线目录取该列单位（CurveSpec 未带单位时的兜底）。"""
+        for it in self.catalog or []:
+            if getattr(it, 'column', '') == column:
+                return str(getattr(it, 'unit', '') or '')
+        return ''
+
+    @staticmethod
+    def _fmt_scale(v, is_log: bool = False) -> str:
+        """刻度值格式化：线性 3 位有效数字，对数用科学计数/常规小数。"""
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return ''
+        if is_log or abs(fv) >= 1e5 or (fv != 0 and abs(fv) < 1e-3):
+            return f'{fv:.3g}'
+        return f'{fv:.4g}'
+
+    def _draw_no_data(self):
+        """无曲线数据时的占位提示（避免一片空白让人以为程序坏了）。"""
+        note = (getattr(self.well_data, 'note', '') or '') if self.well_data else ''
+        msg = '（该井暂无解释曲线集或 LAS，无法绘图）'
+        if note:
+            msg += f'\n{note}'
+        self.figure.text(0.5, 0.5, msg, ha='center', va='center', fontsize=11,
+                         color='#888888')
+
+    def _draw_track(self, ax, t: TrackSpec, px_h: int):
+        kind = t.kind
+        if kind == 'depth':
+            self._draw_depth_track(ax, t)
+        elif kind == 'lithology':
+            self._draw_lithology_track(ax)
+        elif kind == 'profile':
+            self._draw_profile_track(ax)
+        elif kind == 'facies':
+            self._draw_lithology_track(ax)
+        elif kind == 'interpretation':
+            self._draw_interp_track(ax)
+        elif kind == 'gas':
+            self._draw_curve_track(ax, t, px_h)
+        elif kind in ('nmr', 'waveform', 'image'):
+            self._draw_array_track(ax, t, px_h)
+        else:
+            self._draw_curve_track(ax, t, px_h)
+
+    def _draw_array_track(self, ax, t: TrackSpec, px_h: int):
+        """【R82】二维矩阵道：深度(纵) × bin/采样(横) 的伪彩图。
+
+        与一维道共享深度轴（y 反向、深度向下递增）；x 轴为该道的 bin/采样轴，
+        刻度紧凑显示在道底。无效值（NaN/Inf、核磁负值）统一掩码，避免色标溢出。
+        """
+        wd = self.well_data
+        arr = getattr(wd, 'arrays', {}).get(t.array_key)
+        if arr is None or not getattr(arr, 'valid', False):
+            ax.text(0.5, 0.5, f'（二维数据 {t.array_key or "未指定"} 不可用）',
+                    transform=ax.transAxes, ha='center', va='center',
+                    fontsize=7, color='#999999')
+            ax.set_xlim(0, 1)
+            return
+        mat, dep, axis = arr.window(self.top, self.bottom)
+        if mat is None or mat.size == 0 or dep is None or len(dep) < 2:
+            ax.text(0.5, 0.5, '（窗口内无二维数据）', transform=ax.transAxes,
+                    ha='center', va='center', fontsize=7, color='#999999')
+            ax.set_xlim(0, 1)
+            return
+        data = np.array(mat, dtype=float, copy=True)
+        invalid = ~np.isfinite(data)
+        if arr.kind == 'nmr' and arr.scale == 'log':
+            invalid |= data <= 0
+            data[invalid] = np.nan
+            vmax = np.nanpercentile(data[~np.isnan(data)], 98) if np.isfinite(data).any() else 1.0
+            if not np.isfinite(vmax) or vmax <= 0:
+                vmax = 1.0
+            norm = matplotlib.colors.LogNorm(vmin=max(vmax / 500.0, 1e-9), vmax=vmax)
+        elif arr.scale == 'symmetric':
+            data[invalid] = np.nan
+            finite = data[np.isfinite(data)]
+            lim = float(np.nanpercentile(np.abs(finite), 98)) if finite.size else 1.0
+            if not np.isfinite(lim) or lim <= 0:
+                lim = 1.0
+            norm = matplotlib.colors.Normalize(vmin=-lim, vmax=lim)
+        else:
+            data[invalid] = np.nan
+            finite = data[np.isfinite(data)]
+            vmax = float(np.nanpercentile(finite, 98)) if finite.size else 1.0
+            if not np.isfinite(vmax) or vmax <= 0:
+                vmax = 1.0
+            norm = matplotlib.colors.Normalize(vmin=0.0, vmax=vmax)
+        # 深度纵轴从 top 到 bottom（render 里 set_ylim 会反向）
+        ax.pcolormesh(np.asarray(axis, dtype=float), dep, data,
+                      cmap=arr.cmap, norm=norm, shading='auto', rasterized=True)
+        ax.set_xlim(float(np.min(axis)), float(np.max(axis)))
+        ax.set_xticks([])
+        if t.show_grid:
+            ax.grid(axis='y', ls=':', lw=0.4, color='#cccccc', alpha=0.5)
+        self._array_axes[t.id] = (arr, axis)
+
+    def _draw_array_headers(self):
+        """二维道头副标题显示轴标签（T2 ms / Sample）。"""
+        out = []
+        for t in self.tracks:
+            if t.kind in ('nmr', 'waveform', 'image') and t.array_key:
+                arr = getattr(self.well_data, 'arrays', {}).get(t.array_key)
+                if arr is not None:
+                    out.append(f'{t.id}: {arr.axis_label}')
+        return out
+
+    def _draw_qualitative_series(self, ax, series, depth, curve: CurveSpec):
+        """【R85/R87】把定性变量（岩性定名/解释结论/离散代码）画成深度色块道。
+
+        【R87】颜色与中文标签来自变量库里该族绑定的**图例**：
+        岩性族 → 岩性图例，解释结论族 → 解释结论图例，层段族 → 标志图例。
+        图例代码可在主界面「变量库」里增删改。未命中图例的类别按稳定哈希
+        取色（同名类别全井一致），空值留白；道内直接绘制本道实际用到的
+        类别图例，类似 Techlog 的定性道图例。
+        """
+        from matplotlib.patches import Patch
+        mask = depth_window_slice(depth, self.top, self.bottom)
+        dd = np.asarray(depth)[mask]
+        raw = series.iloc[mask].astype(str).str.strip() if hasattr(series, 'iloc') else series
+        vals = raw.to_numpy() if hasattr(raw, 'to_numpy') else np.asarray(raw)
+        if dd.size == 0:
+            return
+        legend_id = getattr(curve, 'legend_id', '') or vc.legend_for(curve.column)
+        codes = vc.legend_codes(legend_id) if legend_id else {}
+        fluid = _fluid_colors()
+        fluid_labels = _fluid_labels()
+        lith_palette = ['#c0392b', '#d35400', '#f39c12', '#27ae60', '#16a085',
+                        '#2980b9', '#8e44ad', '#7f8c8d', '#795548', '#607d8b']
+
+        def _color_label(v: str):
+            """→ (颜色, 中文标签, 是否参与图例)。"""
+            up = v.upper()
+            if not up or up in ('NAN', 'NONE'):
+                return '#ffffff', '', False
+            for k in (up, v, v.strip()):
+                if k in codes:
+                    label, color = codes[k]
+                    return color, label, True
+            if up in fluid:
+                return fluid[up], fluid_labels.get(up, v), True
+            h = sum(ord(ch) for ch in v)
+            return lith_palette[h % len(lith_palette)], v, True
+
+        # 游程合并：相邻同类画成一个矩形
+        cur, z0 = None, None
+        runs = []
+        for i, v in enumerate(vals):
+            v = '' if v is None else str(v)
+            if v != cur:
+                if cur is not None:
+                    runs.append((z0, float(dd[i]), cur))
+                cur, z0 = v, float(dd[i])
+        if cur is not None:
+            runs.append((z0, float(dd[-1]), cur))
+        used: dict[str, str] = {}
+        for z0, z1, v in runs:
+            c, lab, valid = _color_label(v)
+            ax.fill_betweenx([z0, z1], 0.0, 1.0, color=c, alpha=0.85, linewidth=0)
+            if valid and lab:
+                used.setdefault(lab, c)
+        ax.set_xlim(0, 1)
+        ax.set_xticks([])
+        # 【R87】调用相应图例：只列出本道实际出现的类别
+        if used:
+            handles = [Patch(facecolor=c, edgecolor='none', label=lab)
+                       for lab, c in sorted(used.items())]
+            ax.legend(handles=handles, loc='upper right', fontsize=6,
+                      framealpha=0.8, handlelength=1.0, handleheight=0.7,
+                      borderpad=0.3, labelspacing=0.25)
+
+    def _draw_curve_track(self, ax, t: TrackSpec, px_h: int):
+        # 【R121】仅有二维资料（DLIS/成像/核磁）的井 df 为 None：
+        # 空曲线道必须画“（无曲线）”，不能对 None 取 .columns。
+        df = getattr(self.well_data, 'df', None) if self.well_data is not None else None
+        depth = (getattr(self.well_data, 'depth', None) if self.well_data is not None
+                 else None)
+        if depth is None:
+            depth = np.array([], dtype=float)
+        if df is None:
+            cols = []
+        else:
+            # 注意：这里要的是**列名**，不是 CurveSpec 对象
+            cols = [c.column for c in t.curves if c.column in df.columns]
+        if not cols:
+            ax.text(0.5, 0.5, '（无曲线）', transform=ax.transAxes, ha='center',
+                    va='center', fontsize=7, color='#999999')
+            ax.set_xlim(0, 1)
+            return
+        has_qual = False
+        for c in t.curves:
+            if c.column not in df.columns:
+                continue
+            # 【R85】定性(岩性定名/解释结论/矿物类别)曲线 → 离散代码道：
+            # 字符串列 to_numpy(float) 全变 NaN 画不出东西，按深度游程画色块。
+            if c.scale == 'qualitative':
+                self._draw_qualitative_series(ax, df[c.column], depth, c)
+                has_qual = True
+                continue
+            raw = df[c.column].to_numpy(dtype=float)
+            vals, dvals, _ = decimate_for_pixels(raw, depth, self.top, self.bottom, px_h)
+            if vals.size == 0:
+                continue
+            if c.scale == 'log':
+                vals = np.where(vals <= 0, np.nan, vals)
+            # 【R123】道内每条曲线按自己的刻度映射到 0–1，再叠加到同一道：
+            # 以前所有曲线共用一条 ax.set_xlim(union) —— DEN(1.85–2.85) 和
+            # CNL(7–27) 同处一道时会被压到 0–60 的极小一段，看起来像贴左边的
+            # 直线。这里逐曲线归一化，曲线仍共用深度轴和道框。
+            lo, hi = self._curve_header_bounds(c, ax)
+            xnorm = self._curve_x_to_unit(vals, c.scale, lo, hi)
+            if xnorm is None:
+                continue
+            fill_norm = None
+            if c.fill_to is not None:
+                fill_norm = self._curve_x_to_unit(
+                    np.array([float(c.fill_to)], dtype=float), c.scale, lo, hi)
+                fill_norm = float(fill_norm[0]) if fill_norm is not None else None
+            if fill_norm is not None and np.isfinite(fill_norm):
+                ax.fill_betweenx(dvals, fill_norm, xnorm,
+                                 color=c.fill_color or curve_color(c), alpha=0.25, linewidth=0)
+            ax.plot(xnorm, dvals, color=curve_color(c), ls=c.linestyle, lw=c.linewidth)
+        if has_qual:
+            ax.set_xlim(0, 1)
+            ax.set_xticks([])
+            if t.show_grid:
+                ax.grid(axis='y', ls=':', lw=0.4, color='#cccccc', alpha=0.5)
+            return
+        # 每一条曲线的 x 已归一化到道宽 0–1，不再用多曲线并集当轴范围
+        ax.set_xlim(0, 1)
+        ax.set_xscale('linear')
+        if t.show_grid:
+            ax.grid(axis='x', ls=':', lw=0.4, color='#cccccc', alpha=0.7)
+        ax.set_xticks([])
+
+    @staticmethod
+    def _curve_x_to_unit(vals, scale: str, lo: float, hi: float):
+        """曲线值 → 道内 0–1 归一化位置；对数刻度按 log10 映射。
+
+        【R130】支持反向刻度（lo > hi）：lo 对应左端 0，hi 对应右端 1；
+        例如中子孔隙度 60→0、声波 240→40，曲线仍按道宽正常铺开。
+        """
+        try:
+            lo = float(lo)
+            hi = float(hi)
+            if not np.isfinite(lo) or not np.isfinite(hi) or hi == lo:
+                return None
+            v = np.asarray(vals, dtype=float)
+            if str(scale or '') == 'log':
+                if lo <= 0 or hi <= 0:
+                    return None
+                v = np.where(v > 0, v, np.nan)
+                return (np.log10(v) - np.log10(lo)) / (np.log10(hi) - np.log10(lo))
+            return (v - lo) / (hi - lo)
+        except Exception:
+            return None
+
+    def _set_xlim_by_curves(self, ax, t: TrackSpec, cols: list[str]):
+        lo = [c.xmin for c in t.curves if c.xmin is not None]
+        hi = [c.xmax for c in t.curves if c.xmax is not None]
+        if lo and hi:
+            ax.set_xlim(min(lo), max(hi))
+            return
+        df = self.well_data.df
+        mask = depth_window_slice(self.well_data.depth, self.top, self.bottom)
+        vals = []
+        for c in cols:
+            try:
+                v = df.loc[mask, c].to_numpy(dtype=float)
+                v = v[np.isfinite(v)]
+            except Exception:
+                v = np.array([], dtype=float)
+            if v.size:
+                vals.append(v)
+        if vals:
+            allv = np.concatenate(vals)
+            a, b = np.nanpercentile(allv, [2, 98])
+            pad = (b - a) * 0.08 or max(abs(b) * 0.05, 1e-6)
+            lo, hi = a - pad, b + pad
+            if any(c.scale == 'log' for c in t.curves):
+                try:
+                    ax.set_xscale('log')
+                    if lo <= 0:
+                        pos = allv[allv > 0]
+                        lo = float(pos.min()) if pos.size else 1e-3
+                    if hi <= lo:
+                        hi = lo * 10
+                except Exception:
+                    pass
+            ax.set_xlim(lo, hi)
+        else:
+            ax.set_xlim(0, 1)
+
+    def _draw_depth_track(self, ax, t: TrackSpec | None = None):
+        """深度道：刻度随窗口跨度自适应（也可在道属性里手改刻度间距）。"""
+        unit = getattr(self.well_data, 'depth_unit', 'm') or 'm'
+        span = abs(self.bottom - self.top)
+        custom = float(getattr(t, 'depth_step', 0) or 0) if t is not None else 0.0
+        step = custom if custom > 0 else 1.0
+        if custom <= 0:
+            for target in (1000, 500, 200, 100, 50, 20, 10, 5, 2, 1):
+                if span / target >= 4:
+                    step = float(target)
+                    break
+        lo, hi = min(self.top, self.bottom), max(self.top, self.bottom)
+        ticks = np.arange(np.ceil(lo / step) * step, hi + step, step)
+        ax.set_xlim(0, 1)
+        ax.set_xticks([])
+        for tv in ticks:
+            ax.axhline(tv, color='#999999', lw=0.5)
+            ax.text(0.5, tv, f'{tv:g}', ha='center', va='center', fontsize=6.5,
+                    color='#222222',
+                    bbox=dict(fc='white', ec='none', pad=0.8), zorder=6)
+
+    def _lith_column(self):
+        df = getattr(self.well_data, 'df', None) if self.well_data is not None else None
+        if df is None:
+            return None
+        for c in LITH_COLUMNS:
+            if c in df.columns:
+                return c
+        return None
+
+    def _draw_lithology_track(self, ax):
+        """岩性道：复用 logvis 的统一岩性符号绘制（与静态出图一致）。"""
+        df = getattr(self.well_data, 'df', None) if self.well_data is not None else None
+        depth = (getattr(self.well_data, 'depth', None) if self.well_data is not None
+                 else None)
+        if depth is None:
+            depth = np.array([], dtype=float)
+        col = self._lith_column()
+        ax.set_xlim(0, 1)
+        ax.set_xticks([])
+        if col is None or df is None:
+            ax.text(0.5, 0.5, '（无岩性列）', transform=ax.transAxes, ha='center',
+                    va='center', fontsize=7, color='#999999')
+            return
+        mask = depth_window_slice(depth, self.top, self.bottom)
+        lith = df.loc[mask, col].astype(str).to_numpy()
+        dd = depth[mask]
+        runs = []
+        cur_name, cur_z0, cur_z1 = None, None, None
+        for i, name in enumerate(lith):
+            if name != cur_name:
+                if cur_name is not None:
+                    runs.append((cur_z0, cur_z1, cur_name))
+                cur_name, cur_z0, cur_z1 = name, dd[i], dd[i]
+            else:
+                cur_z1 = dd[i]
+        if cur_name is not None:
+            runs.append((cur_z0, cur_z1, cur_name))
+        for z0, z1, name in runs:
+            if z1 <= z0:
+                continue
+            if draw_lithology_pattern is not None:
+                try:
+                    draw_lithology_pattern(ax, name, z0, z1, x0=0.0, x1=1.0)
+                    continue
+                except Exception:
+                    pass
+            ax.axhspan(z0, z1, color='#dddddd', lw=0)
+            ax.text(0.5, (z0 + z1) / 2, name, ha='center', va='center', fontsize=6)
+
+    def _draw_profile_track(self, ax):
+        """剖面道：矿物/岩性按体积比例堆叠，孔隙度在右端留白。
+
+        与岩性道明确区分：
+        - 岩性道：整道铺一种岩性符号（按 LITHOLOGY 定名逐段）；
+        - PROFILE 道：VClay/VQuartz/VCalcite/VDolomite 等矿物按体积占比横向
+          堆叠；组分与定名不符/特殊岩性时退回 LITHOLOGY 整带填充；最右侧
+          (1-Σ矿物) 为孔隙度留白。与静态出图 `_setup_profile_track` 同一口径：
+          储层矿物归一到 (1-φ)，非储层 φ=0 矿物铺满。
+        """
+        df = getattr(self.well_data, 'df', None) if self.well_data is not None else None
+        depth = (getattr(self.well_data, 'depth', None) if self.well_data is not None
+                 else None)
+        if depth is None:
+            depth = np.array([], dtype=float)
+        ax.set_xlim(0, 1)
+        ax.set_xticks([])
+        if df is None or len(depth) == 0:
+            return
+        col_of = [next((c for c in cand if c in df.columns), None)
+                  for cand, _, _, _, _ in PROFILE_MINERALS]
+        if not any(col_of):
+            ax.text(0.5, 0.5, '（无矿物比例列）', transform=ax.transAxes,
+                    ha='center', va='center', fontsize=7, color='#999999')
+            return
+        mask = depth_window_slice(depth, self.top, self.bottom)
+        md = np.asarray(depth[mask], dtype=float)
+        if len(md) < 2:
+            return
+        t = df.loc[mask]
+        # 孔隙度优先 PHI_DISP（与孔隙度道绿色曲线同源），再回退 PHI/PHIE/POR
+        phi_col = next((c for c in ('PHI_DISP', 'PHI', 'PHIE', 'POR')
+                        if c in t.columns), None)
+        phi = (np.clip(np.nan_to_num(
+            pd.to_numeric(t[phi_col], errors='coerce').to_numpy(dtype=float),
+            nan=0.0), 0.0, 1.0)
+            if phi_col else np.zeros(len(md)))
+        liths = (t['LITHOLOGY'].astype(str).str.lower().str.strip().to_numpy()
+                 if 'LITHOLOGY' in t.columns else np.array([''] * len(md)))
+        k = len(PROFILE_MINERALS)
+        mv = np.zeros((len(md), k), dtype=float)
+        for j, cc in enumerate(col_of):
+            if cc:
+                mv[:, j] = np.clip(np.nan_to_num(
+                    pd.to_numeric(t[cc], errors='coerce').to_numpy(dtype=float),
+                    nan=0.0), 0.0, 1.0)
+        # 无效曲线点整带留白（不参与比例；避免把坏点画成整条矿物）
+        valid = np.ones(len(md), dtype=bool)
+        if 'VALID_CURVES_COUNT' in t.columns:
+            valid = (pd.to_numeric(t['VALID_CURVES_COUNT'], errors='coerce')
+                     .fillna(0).to_numpy(dtype=float) >= 3)
+
+        # 次要矿物噪声剔除（<10% 体积；泥质带豁免，与静态出图同口径）
+        row_sum = mv.sum(axis=1)
+        minor = (mv > 0) & (row_sum[:, None] > 0) \
+            & (mv / np.maximum(row_sum, 1e-9)[:, None] < 0.10)
+        if k:
+            minor[:, 0] = False
+        mv[minor] = 0.0
+
+        # 特殊岩性（煤/玄武岩/盐膏等）或矿物列失效时，退回 LITHOLOGY 整带
+        _lith2cand = {item[1]: item[0] for item in PROFILE_MINERALS}
+        special = [li for li in dict.fromkeys(str(v) for v in liths)
+                   if li and li not in _lith2cand and li in LITHOLOGY_TO_SYMBOL
+                   and li != 'casing']
+        if special:
+            mv[np.isin(liths, special), :] = 0.0
+        expected = {'shale': 0, 'mudstone': 0, '泥岩': 0, '页岩': 0,
+                    'sandstone': 1, '砂岩': 1,
+                    'limestone': 2, 'carbonate': 2, '灰岩': 2, '碳酸盐岩': 2,
+                    'dolomite': 3, '白云岩': 3}
+        # bounds: [0,b1)=泥质 … [b(k-1),bk)=白云石 [bk,bk+1)=定名余量
+        #         [bk+1,1)=孔隙度留白
+        bounds = np.zeros((len(md), k + 2), dtype=float)
+        for i in range(len(md)):
+            if not valid[i]:
+                continue
+            named = liths[i]
+            if named == 'casing':
+                continue
+            p = float(phi[i])
+            s = float(mv[i].sum())
+            ej = expected.get(named)
+            bad = (named in special or s <= 1e-9
+                   or (ej is not None and mv[i, ej] < 0.15 * s))
+            if bad:
+                # 整带按 LITHOLOGY 定名填充，右侧留孔隙度
+                bounds[i, 1:k + 1] = 0.0
+                bounds[i, k + 1] = 1.0 - p
+            else:
+                total = 1.0 - p
+                scale = total / s if s > 1e-9 else 1.0
+                acc = 0.0
+                for j in range(k):
+                    acc += mv[i, j] * scale
+                    bounds[i, j + 1] = acc
+                bounds[i, k + 1] = total
+        for j in range(1, k + 2):
+            bounds[:, j] = np.maximum(bounds[:, j], bounds[:, j - 1])
+
+        step = float(np.median(np.diff(md))) if len(md) > 1 else 1.0
+        if not np.isfinite(step) or step <= 0:
+            step = 1.0
+
+        def _band(xl, xr, lname, zorder=2):
+            if lname is None or str(lname).strip() == '':
+                return
+            if float(np.nanmax(xr - xl)) < 1e-4:
+                return
+            color = _lith_bg_color(lname)
+            ax.fill_betweenx(md, xl, xr, color=color, alpha=1.0, lw=0,
+                             zorder=zorder)
+            # 与岩性道/图例共用统一符号；整段一次画，用逐点边界多边形裁切，
+            # 保证锯齿边界、符号不越进孔隙度留白，也不逐块重置相位。
+            if (draw_lithology_pattern is not None
+                    and float(np.nanmax(xr - xl)) >= 0.012):
+                try:
+                    clip = _lith_clip_path(md, xl, xr, ax)
+                    draw_lithology_pattern(
+                        ax, lname, float(md[0]), float(md[-1] + step),
+                        x0=float(np.nanmin(xl)), x1=float(np.nanmax(xr)),
+                        fill_bg=False, zorder=zorder + 1,
+                        tile_origin=float(self.top), clip_patch=clip)
+                except Exception:
+                    pass
+
+        for j, (_cand, lname, _cn, _color, _kind) in enumerate(PROFILE_MINERALS):
+            _band(bounds[:, j], bounds[:, j + 1], lname)
+        # 余量带：矿物之外剩余宽度按 LITHOLOGY 定名连续段填充；
+        # 孔隙度区（bounds[:,k+1]~1）留白。
+        xLr, xRr = bounds[:, k], bounds[:, k + 1]
+        i0 = 0
+        while i0 < len(md):
+            if (not valid[i0] or liths[i0] == 'casing'
+                    or xRr[i0] - xLr[i0] < 1e-4):
+                i0 += 1
+                continue
+            li = liths[i0]
+            i1 = i0
+            while (i1 + 1 < len(md) and valid[i1 + 1]
+                   and liths[i1 + 1] == li
+                   and xRr[i1 + 1] - xLr[i1 + 1] >= 1e-4):
+                i1 += 1
+            _band(xLr[i0:i1 + 1], xRr[i0:i1 + 1], li)
+            i0 = i1 + 1
+
+    def _draw_interp_track(self, ax):
+        """解释结论道：按流体类别着色（色值取 logvis 的 FLUID_COLOR）。"""
+        df = getattr(self.well_data, 'df', None) if self.well_data is not None else None
+        depth = (getattr(self.well_data, 'depth', None) if self.well_data is not None
+                 else None)
+        if depth is None:
+            depth = np.array([], dtype=float)
+        ax.set_xlim(0, 1)
+        ax.set_xticks([])
+        colors = _fluid_colors()
+        col = None
+        if df is not None:
+            for c in INTERP_COLUMNS:
+                if c in df.columns:
+                    col = c
+                    break
+        if col is None or df is None:
+            ax.text(0.5, 0.5, '（无解释结论列）', transform=ax.transAxes, ha='center',
+                    va='center', fontsize=7, color='#999999')
+            return
+        mask = depth_window_slice(depth, self.top, self.bottom)
+        vals = df.loc[mask, col].astype(str).to_numpy()
+        dd = depth[mask]
+        cur_name, cur_z0, cur_z1 = None, None, None
+        segs = []
+        for i, v in enumerate(vals):
+            if v != cur_name:
+                if cur_name is not None:
+                    segs.append((cur_z0, cur_z1, cur_name))
+                cur_name, cur_z0, cur_z1 = v, dd[i], dd[i]
+            else:
+                cur_z1 = dd[i]
+        if cur_name is not None:
+            segs.append((cur_z0, cur_z1, cur_name))
+        no = 0
+        for z0, z1, name in segs:
+            if z1 <= z0:
+                continue
+            # 【R132】只画真正的流体/干层结论；泥岩等 NonReservoir、空值、
+            # Undefined 等非储层段一律留白，不再用灰色铺满整个解释道。
+            key = classify_fluid(name)
+            if key == 'OTHER':
+                continue
+            # 【R136】色块只占道宽 50%（用户要求 40%–60%），左侧半幅着色，
+            # 右侧半幅留白显示层号；层号按自上而下的有效层统一编号（1、2…），
+            # 非储层留白段不参与编号、也不占号。
+            no += 1
+            ax.axhspan(z0, z1, xmin=0.0, xmax=0.5,
+                       color=colors.get(key, '#bdbdbd'), lw=0)
+            span = max(abs(float(self.bottom) - float(self.top)), 1e-9)
+            h_frac = abs(float(z1) - float(z0)) / span
+            # 全井压缩时薄层只有几个像素；层高不足窗口 0.15% 时跳过文字
+            # （编号仍保留，放大后自动显示），避免层号连成黑块。
+            if h_frac >= 0.0015:
+                ax.text(0.76, (z0 + z1) / 2.0, str(no),
+                        ha='center', va='center', fontsize=6.0,
+                        color='#222222', zorder=6, clip_on=True)
+
+    # ------------------------------------------------------------------
+    # 交互
+    # ------------------------------------------------------------------
+    def wheelEvent(self, event):
+        """【R110】滚轮 = 上下滚动（Techlog 式），Ctrl+滚轮 = 以指针为中心缩放。
+
+        Qt 后端默认不把滚轮转成"滚动"，用户反馈"滚轮不向下滚动、也没有
+        滚动条"。这里直接接管：普通滚轮平移深度窗口，Ctrl 才缩放，
+        并且把范围变化经 ``on_range`` 同步给窗口右侧滚动条。
+        """
+        try:
+            dy = event.angleDelta().y()
+        except Exception:
+            dy = 0
+        if not dy or not self.axes:
+            super().wheelEvent(event)
+            return
+        ctrl = bool((event.modifiers() | QApplication.keyboardModifiers())
+                    & Qt.ControlModifier)
+        shift = bool((event.modifiers() | QApplication.keyboardModifiers())
+                     & Qt.ShiftModifier)
+        span = self.bottom - self.top
+        if ctrl and shift:
+            # 横向缩放（道太窄时把整幅拉宽）
+            self.set_hzoom(self.hzoom * (1.15 if dy > 0 else 0.87))
+            event.accept()
+            return
+        if shift:
+            # 横向左右滚（配合横向滚动条）；整幅状态先自动拉宽一点，
+            # 不用先点「拉宽」按钮，任何时候都能左右滚。
+            if self.hzoom <= 1.0:
+                self.set_hzoom(1.25)
+            self.set_hshift(self.hshift - dy / 120.0 * 0.12)
+            event.accept()
+            return
+        if ctrl:
+            try:
+                y_px = event.position().y()
+            except Exception:
+                y_px = event.pos().y()
+            y = self.depth_at_px(y_px)
+            factor = 0.8 if dy > 0 else 1.25
+            full = self.full_bottom - self.full_top
+            new_span = max(MIN_SPAN, min(span * factor, full))
+            if y is None:
+                mid = (self.top + self.bottom) / 2.0
+                ratio = 0.5
+            else:
+                mid = y
+                ratio = (y - self.top) / max(span, 1e-9)
+            ratio = min(max(ratio, 0.0), 1.0)
+            self.top = mid - ratio * new_span
+            self.bottom = self.top + new_span
+            self._clamp()
+        else:
+            # 【R114】当前已是"整井全显"时滚动条滑块占满、滚轮无位移：
+            # 先自动收成 60% 井段（以视窗中心为锚），再按滚轮方向平移，
+            # 让用户不必先 Ctrl+滚轮缩小就能上下拉。
+            full = self.full_bottom - self.full_top
+            if full > MIN_SPAN and span >= full - 1e-6:
+                new_span = max(MIN_SPAN, full * 0.6)
+                mid = (self.top + self.bottom) / 2.0
+                self.top, self.bottom = mid - new_span / 2.0, mid + new_span / 2.0
+                self._clamp()
+                span = self.bottom - self.top
+            self.pan(-dy / 120.0 * span * 0.35)   # 下滚 → 看更深
+        self.render()
+        event.accept()
+
+    def depth_at_px(self, y_px: float):
+        """画布控件像素 y（原点左上）→ 深度值；无坐标轴时返回 None。"""
+        if not self.axes:
+            return None
+        try:
+            h = float(self.figure.bbox.height)
+            fy = 1.0 - float(y_px) / max(float(self.height()), 1.0)
+            inv = self.axes[0].transData.inverted()
+            return float(inv.transform((0.0, fy * h))[1])
+        except Exception:
+            return None
+
+    def fx_at_px(self, x_px: float) -> float:
+        """控件像素 x → 图幅横向比例（0=左边界，1=右边界）。"""
+        try:
+            return float(x_px) / max(float(self.width()), 1.0)
+        except Exception:
+            return 0.0
+
+    def hstate(self):
+        """横向状态：(放大倍数, 偏移, 可偏移上限)，供横向滚动条映射。"""
+        span = RIGHT_MARGIN - LEFT_MARGIN
+        return (self.hzoom, self.hshift, max(span * (self.hzoom - 1.0), 0.0))
+
+    def set_hzoom(self, z: float):
+        """横向放大/缩小（1=整幅铺满；>1 才可左右拖）。"""
+        span = RIGHT_MARGIN - LEFT_MARGIN
+        try:
+            z = float(z)
+        except Exception:
+            return
+        self.hzoom = min(max(z, 1.0), 6.0)
+        self.hshift = min(max(self.hshift, 0.0), max(span * (self.hzoom - 1.0), 0.0))
+        self.render()
+        if self.on_hzoom:
+            try:
+                self.on_hzoom(self.hzoom)
+            except Exception:
+                pass
+
+    def set_hshift(self, v: float):
+        """横向偏移（0=最左；向右为正=看更靠右的道）。
+
+        只挪 axes + 重画道头，不重算曲线 —— 左右拖动/滚横向时才跟手。
+        """
+        span = RIGHT_MARGIN - LEFT_MARGIN
+        self.hshift = min(max(float(v), 0.0), max(span * (self.hzoom - 1.0), 0.0))
+        self._reposition_axes()
+        self._draw_header_band()
+        self._layout_sig = self._layout_signature()
+        self.draw_idle()
+        if self.on_range:
+            try:
+                self.on_range(self.top, self.bottom)   # 同步横向滚动条位置
+            except Exception:
+                pass
+
+    def pan(self, delta: float):
+        """按深度平移窗口（正值=看更深）。"""
+        self.top += float(delta)
+        self.bottom += float(delta)
+        self._clamp()
+
+    def view_state(self) -> tuple[float, float, float, float]:
+        """(full_top, full_bottom, top, bottom)，供滚动条映射。"""
+        return (self.full_top, self.full_bottom, self.top, self.bottom)
+
+    def _depth_frac(self, depth: float) -> float:
+        """深度 → 0..1（沿视窗自顶向下）。"""
+        span = max(self.bottom - self.top, 1e-9)
+        return (float(depth) - self.top) / span
+
+    def _on_scroll(self, event):
+        if event.ydata is None or not self.axes:
+            return
+        anchor = float(event.ydata)
+        factor = 0.8 if event.button == 'up' else 1.25
+        span = (self.bottom - self.top) * factor
+        full = self.full_bottom - self.full_top
+        span = max(MIN_SPAN, min(span, full))
+        ratio = (anchor - self.top) / max(self.bottom - self.top, 1e-9)
+        self.top = anchor - ratio * span
+        self.bottom = self.top + span
+        self._clamp()
+        self.render()
+
+    def contextMenuEvent(self, event):
+        """【R117】道右键菜单：在道前/后插入道，或删除该道。"""
+        try:
+            gp = event.globalPos() if hasattr(event, 'globalPos') else event.globalPosition().toPoint()
+            px = event.pos().x() if hasattr(event, 'pos') else event.position().x()
+            fx = float(px) / max(float(self.width()), 1.0)
+            hit = -1
+            for i, ax in enumerate(self.axes):
+                pos = ax.get_position()
+                if pos.x0 <= fx <= pos.x1:
+                    hit = i
+                    break
+            if hit < 0 and self.axes:
+                # 落在道间缝里：取最近的一道，避免右键落空
+                hit = min(range(len(self.axes)),
+                          key=lambda i: abs((self.axes[i].get_position().x0
+                                             + self.axes[i].get_position().x1) / 2 - fx))
+                pos = self.axes[hit].get_position()
+                if min(abs(fx - pos.x0), abs(fx - pos.x1)) > 0.012:
+                    hit = -1
+            if hit < 0:
+                return
+            t = self.tracks[hit]
+            if self.on_track_menu:
+                self.on_track_menu(t.id, hit, gp)
+                event.accept()
+                return
+        except Exception:
+            pass
+        super().contextMenuEvent(event)
+
+    def _on_press(self, event):
+        # 点道头带（刻度条所在区域）→ 直接打开该道的曲线/道属性编辑
+        if event.button == 1 and event.ydata is None and self.on_header_click:
+            try:
+                fy = 1.0 - float(event.y) / max(float(self.height()), 1.0)
+                fx = float(event.x) / max(float(self.width()), 1.0)
+                dtop = 1.0 - self._figure_header_frac() - self._header_frac()
+                if dtop < fy <= dtop + self._header_frac():
+                    for ax, t in zip(self.axes, self.tracks):
+                        pos = ax.get_position()
+                        if pos.x0 <= fx <= pos.x1:
+                            self.on_header_click(t.id)
+                            return
+            except Exception:
+                pass
+        if event.ydata is None:
+            return
+        # 【R110】标注模式：左键画矩形/直线/多边形（双击闭合多边形）
+        if self.shape_mode and event.button == 1:
+            if event.dblclick and self.shape_mode == 'poly' and self._shape_pts:
+                self._finish_poly()
+                return
+            pt = self._shape_point(event)
+            if self.shape_mode == 'poly':
+                self._shape_pts.append(pt)
+            else:
+                self._shape_start = pt
+            return
+        if event.button == 1:
+            self._drag = ('pan', float(event.ydata), self.top, self.bottom,
+                          float(event.x), self.hshift)
+        elif event.button == 3:
+            self._drag = ('zoom', float(event.ydata), None, None)
+        elif event.button == 2:
+            self.reset_view()
+
+    def _on_motion(self, event):
+        # 悬停在道头带 → 手型光标，提示"点这里可改刻度"
+        if event.ydata is None and not self.shape_mode and not self._drag:
+            try:
+                fy = 1.0 - float(event.y) / max(float(self.height()), 1.0)
+                dtop = 1.0 - self._figure_header_frac() - self._header_frac()
+                if dtop < fy <= dtop + self._header_frac():
+                    self.setCursor(Qt.PointingHandCursor)
+                    self._hover_header = True
+                elif getattr(self, '_hover_header', False):
+                    self.unsetCursor()
+                    self._hover_header = False
+            except Exception:
+                pass
+        if event.ydata is None:
+            return
+        y = float(event.ydata)
+        if self._drag and self._drag[0] == 'pan':
+            _, y0, t0, b0, x0, h0 = self._drag
+            dy = y0 - y
+            self.top, self.bottom = t0 + dy, b0 + dy
+            self._clamp()
+            dx = float(event.x) - float(x0)
+            # 左右拖：内容跟手（向右拖=看更左边的道）。
+            # 整幅状态（hzoom=1）没有可平移余量，检测到明显横向拖动时
+            # 自动拉到 1.25 倍继续跟手，不必先点「拉宽」。
+            if self.hzoom <= 1.0 and abs(dx) > 8 and abs(dx) > abs(dy) * 0.5:
+                self.hzoom = 1.25
+            if self.hzoom > 1.0:
+                span = RIGHT_MARGIN - LEFT_MARGIN
+                self.hshift = min(max(h0 - dx / max(float(self.width()), 1.0) * span, 0.0),
+                                  max(span * (self.hzoom - 1.0), 0.0))
+            self.render()
+            return
+        self._update_cursor(y)
+
+    def _on_release(self, event):
+        # 标注：拖出矩形/直线
+        if self.shape_mode in ('rect', 'line') and self._shape_start \
+                and event.button == 1 and event.ydata is not None:
+            p0 = self._shape_start
+            p1 = self._shape_point(event)
+            self._shape_start = None
+            if abs(p1[0] - p0[0]) > MIN_SPAN / 5 and abs(p1[1] - p0[1]) > 0.005:
+                if self.shape_mode == 'rect':
+                    self.add_shape({'kind': 'rect',
+                                    'd1': min(p0[0], p1[0]), 'd2': max(p0[0], p1[0]),
+                                    'x0': min(p0[1], p1[1]), 'x1': max(p0[1], p1[1])})
+                else:
+                    self.add_shape({'kind': 'line',
+                                    'd1': p0[0], 'x0': p0[1],
+                                    'd2': p1[0], 'x1': p1[1]})
+            return
+        if self._drag and self._drag[0] == 'zoom' and event.ydata is not None:
+            y0 = self._drag[1]
+            y1 = float(event.ydata)
+            if abs(y1 - y0) > MIN_SPAN / 4:
+                self.top, self.bottom = min(y0, y1), max(y0, y1)
+                self._clamp()
+                self.render()
+        self._drag = None
+
+    # ------------------------------------------------------------------
+    # 【R110】标注形状：矩形 / 直线 / 多边形
+    # ------------------------------------------------------------------
+    def set_shape_mode(self, mode: str):
+        """切换标注模式（''=浏览；rect / line / poly）。"""
+        self.shape_mode = mode if mode in ('rect', 'line', 'poly') else ''
+        self._shape_start = None
+        self._shape_pts = []
+        if self.shape_mode:
+            self.setCursor(Qt.CrossCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
+
+    def _shape_point(self, event) -> tuple[float, float]:
+        try:
+            fx = float(event.x) / max(float(self.figure.bbox.width), 1.0)
+        except Exception:
+            fx = 0.5
+        return (float(event.ydata), min(max(fx, 0.0), 1.0))
+
+    def _finish_poly(self):
+        pts = list(self._shape_pts)
+        self._shape_pts = []
+        if len(pts) >= 3:
+            self.add_shape({'kind': 'poly', 'pts': [[d, x] for d, x in pts]})
+
+    def add_shape(self, shape: dict, redraw: bool = True):
+        self.shapes.append(dict(shape))
+        if redraw:
+            self.render()
+        if self.on_shapes_changed:
+            try:
+                self.on_shapes_changed()
+            except Exception:
+                pass
+
+    def undo_shape(self):
+        if self.shapes:
+            self.shapes.pop()
+            self.render()
+            if self.on_shapes_changed:
+                try:
+                    self.on_shapes_changed()
+                except Exception:
+                    pass
+
+    def clear_shapes(self):
+        if self.shapes:
+            self.shapes = []
+            self.render()
+            if self.on_shapes_changed:
+                try:
+                    self.on_shapes_changed()
+                except Exception:
+                    pass
+
+    def _draw_shapes(self):
+        """把标注形状画到每一道（横向比例按各道局部换算、按道裁剪）。"""
+        if not self.shapes or not self.axes:
+            return
+        span = max(self.bottom - self.top, 1e-9)
+        for ax in self.axes:
+            try:
+                pos = ax.get_position()
+            except Exception:
+                continue
+            for sh in self.shapes:
+                kind = sh.get('kind')
+                try:
+                    if kind == 'rect':
+                        d1, d2 = float(sh['d1']), float(sh['d2'])
+                        x0, x1 = float(sh['x0']), float(sh['x1'])
+                        if d2 < self.top or d1 > self.bottom:
+                            continue
+                        lx0 = (x0 - pos.x0) / max(pos.width, 1e-9)
+                        lx1 = (x1 - pos.x0) / max(pos.width, 1e-9)
+                        lx0, lx1 = max(lx0, 0.0), min(lx1, 1.0)
+                        if lx1 <= lx0:
+                            continue
+                        ax.add_patch(matplotlib.patches.Rectangle(
+                            (lx0, d1), lx1 - lx0, d2 - d1,
+                            transform=ax.get_yaxis_transform(),
+                            facecolor='#d62728', edgecolor='#b22222',
+                            alpha=0.18, lw=1.0, zorder=30))
+                    elif kind == 'line':
+                        d1, d2 = float(sh['d1']), float(sh['d2'])
+                        x0, x1 = float(sh['x0']), float(sh['x1'])
+                        if max(d1, d2) < self.top or min(d1, d2) > self.bottom:
+                            continue
+                        ax.plot([(x0 - pos.x0) / max(pos.width, 1e-9),
+                                 (x1 - pos.x0) / max(pos.width, 1e-9)], [d1, d2],
+                                transform=ax.get_yaxis_transform(),
+                                color='#1f77b4', lw=1.4, zorder=31,
+                                solid_capstyle='round')
+                    elif kind == 'poly':
+                        pts = sh.get('pts') or []
+                        if len(pts) < 3:
+                            continue
+                        ds = [float(p[0]) for p in pts]
+                        if max(ds) < self.top or min(ds) > self.bottom:
+                            continue
+                        xs = [(float(p[1]) - pos.x0) / max(pos.width, 1e-9) for p in pts]
+                        ax.add_patch(matplotlib.patches.Polygon(
+                            list(zip(xs, ds)), closed=True,
+                            transform=ax.get_yaxis_transform(),
+                            facecolor='#2ca02c', edgecolor='#1a7f1a',
+                            alpha=0.20, lw=1.0, zorder=30))
+                except Exception:
+                    continue
+        # 未闭合的多边形草稿：画出已点点位
+        if self.shape_mode == 'poly' and self._shape_pts and self.axes:
+            ax = self.axes[0]
+            pos = ax.get_position()
+            try:
+                ax.plot([(x - pos.x0) / max(pos.width, 1e-9) for _, x in self._shape_pts],
+                        [d for d, _ in self._shape_pts],
+                        transform=ax.get_yaxis_transform(),
+                        color='#2ca02c', lw=1.2, marker='o', ms=3, zorder=32)
+            except Exception:
+                pass
+
+    def keyPressEvent(self, event):
+        """键盘：Esc 取消标注/删除最后一个形状，PageUp/Down 翻页，Home 复位。"""
+        key = event.key()
+        if key == Qt.Key_Escape:
+            if self._shape_pts or self._shape_start:
+                self._shape_pts = []
+                self._shape_start = None
+                self.render()
+                return
+            if self.shape_mode:
+                self.set_shape_mode('')
+                return
+        if key in (Qt.Key_PageDown, Qt.Key_PageUp):
+            frac = 0.15 if key == Qt.Key_PageDown else -0.15
+            self.pan(frac * (self.bottom - self.top))
+            self.render()
+            return
+        if key == Qt.Key_Home:
+            self.reset_view()
+            return
+        if key == Qt.Key_Delete and self.shape_mode == '':
+            self.undo_shape()
+            return
+        super().keyPressEvent(event)
+
+    def _clamp(self):
+        """把当前深度窗口夹到全井范围内（整段平移，不改变视窗跨度）。
+
+        【R133】旧实现先夹 top 再把 bottom 推回 full_bottom、最后又改 top，
+        当用户输入的上下界都略超全井时会把整段窗口平移出界（表现为"改完
+        又跳回去"）。改为先定跨度、再夹窗口起点：跨度≥全井即整井全显。
+        """
+        ft, fb = float(self.full_top), float(self.full_bottom)
+        if not (math.isfinite(ft) and math.isfinite(fb)) or fb <= ft:
+            return
+        full = fb - ft
+        span = float(self.bottom) - float(self.top)
+        if not math.isfinite(span):
+            span = full
+        span = min(max(span, MIN_SPAN), full)
+        top = float(self.top)
+        if not math.isfinite(top):
+            top = ft
+        if span >= full - 1e-9:
+            self.top, self.bottom = ft, fb
+            return
+        top = min(max(top, ft), fb - span)
+        self.top, self.bottom = top, top + span
+
+    def reset_view(self):
+        """复位到全井。"""
+        self.top, self.bottom = self.full_top, self.full_bottom
+        self.render()
+
+    def set_depth_range(self, top: float, bottom: float):
+        """设置深度窗口（外部控件用）；上下界超出全井时夹到全井。"""
+        if bottom < top:
+            top, bottom = bottom, top
+        self.top, self.bottom = float(top), float(bottom)
+        self._clamp()
+        self.render()
+
+    def _clear_cursor(self):
+        for ln in self._cursor_lines:
+            try:
+                ln.remove()
+            except Exception:
+                pass
+        self._cursor_lines = []
+        self._cursor_depth = None
+        self.draw_idle()
+
+    def _update_cursor(self, y: float):
+        for ln in self._cursor_lines:
+            try:
+                ln.remove()
+            except Exception:
+                pass
+        self._cursor_lines = []
+        for ax in self.axes:
+            try:
+                self._cursor_lines.append(
+                    ax.axhline(y, color=CURSOR_COLOR, lw=0.9, ls='--', zorder=20))
+            except Exception:
+                pass
+        self._cursor_depth = y
+        self.draw_idle()
+        if self.on_cursor:
+            try:
+                self.on_cursor(y, self._read_values(y))
+            except Exception:
+                pass
+
+    def _read_values(self, y: float) -> dict:
+        """游标处最近邻行的全部曲线值 + 二维道峰值/均值的 bin 位置。"""
+        if self.well_data is None or not getattr(self.well_data, 'has_data', False):
+            return {}
+        wd = self.well_data
+        d = wd.depth
+        if d is None or len(d) == 0:
+            return {}
+        i = int(np.nanargmin(np.abs(d - y)))
+        out: dict[str, float] = {'深度': float(d[i])}
+        df = getattr(wd, 'df', None)
+        if df is not None and i < len(df):
+            for k, v in df.iloc[i].items():
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if fv != fv:       # NaN
+                    continue
+                out[str(k)] = fv
+        # 【R82】二维道：给出当前深度行的峰值 bin/采样位置与强度
+        for t in self.tracks:
+            if t.kind not in ('nmr', 'waveform', 'image') or not t.array_key:
+                continue
+            arr = (getattr(wd, 'arrays', {}) or {}).get(t.array_key)
+            if arr is None or not getattr(arr, 'valid', False):
+                continue
+            ad = np.asarray(arr.depth, dtype=float)
+            j = int(np.nanargmin(np.abs(ad - y)))
+            if j >= np.asarray(arr.data).shape[0]:
+                continue
+            row = np.asarray(arr.data, dtype=float)[j]
+            finite = np.where(np.isfinite(row), row, -np.inf)
+            if not np.isfinite(finite).max():
+                continue
+            peak = int(np.nanargmax(finite))
+            axis = np.asarray(arr.axis, dtype=float)
+            out[f'{t.array_key}·峰值bin'] = float(axis[peak])
+            out[f'{t.array_key}·峰值'] = float(row[peak])
+        return out
+
+    # ------------------------------------------------------------------
+    # 导出
+    # ------------------------------------------------------------------
+    def track_at_pixel(self, px: float, py: float) -> str:
+        """控件像素坐标 → 落在哪一道（拖放落点判定）。
+
+        px,py 为画布控件内坐标（原点左上）。落空返回空串。
+        【R122】按 **x 最近**判定，纵向覆盖“曲线区 + 该道道头带”：
+        窄道（岩性道）里落点稍微偏一点也不会掉到邻近电阻率道；两道的
+        接缝处取最近中心线，不再返回空串让上层回退到“第一条曲线道”。
+        """
+        if not self.axes:
+            return ''
+        try:
+            w = float(self.width())
+            h = float(self.height())
+        except Exception:
+            return ''
+        if w <= 1 or h <= 1:
+            return ''
+        fx = px / w
+        fy = 1.0 - py / h          # 控件 y 向下、图形 y 向上
+        band_top = 1.0 - self._figure_header_frac()
+        best_i, best_dx = -1, 1e9
+        for i, ax in enumerate(self.axes):
+            pos = ax.get_position()
+            if fy < pos.y0 or fy > band_top:
+                continue
+            dx = abs(fx - (pos.x0 + pos.x1) / 2.0)
+            if dx < best_dx:
+                best_i, best_dx = i, dx
+        if best_i < 0:
+            return ''
+        pos = self.axes[best_i].get_position()
+        if best_dx > max((pos.x1 - pos.x0) * 0.72, 0.014):
+            return ''
+        return self.tracks[best_i].id
+
+    def set_selected_track(self, track_id: str):
+        """【R122】高亮当前选中道：拖入曲线/加入当前道都以它为准。"""
+        self.selected_track_id = str(track_id or '')
+        self.render()
+
+    def set_drop_hover(self, track_id: str):
+        """【R122】拖拽经过时高亮将接收曲线的道。"""
+        tid = str(track_id or '')
+        if getattr(self, '_drop_hover_id', '') == tid:
+            return
+        self._drop_hover_id = tid
+        try:
+            if getattr(self, '_drop_hover_artist', None) is not None:
+                self._drop_hover_artist.remove()
+                self._drop_hover_artist = None
+            if tid:
+                t = next((x for x in self.tracks if x.id == tid), None)
+                if t is not None:
+                    idx = self.tracks.index(t)
+                    pos = self.axes[idx].get_position()
+                    from matplotlib.patches import Rectangle
+                    self._drop_hover_artist = Rectangle(
+                        (pos.x0, pos.y0), pos.x1 - pos.x0,
+                        (self._data_top() + self._header_frac() - pos.y0),
+                        transform=self.figure.transFigure, fill=True,
+                        facecolor='#1f77b4', alpha=0.10, edgecolor='#1f77b4',
+                        linewidth=1.6, zorder=30)
+                    self.figure.add_artist(self._drop_hover_artist)
+            self.draw_idle()
+        except Exception:
+            pass
+
+    def clear_drop_hover(self):
+        self.set_drop_hover('')
+
+    def _draw_track_selection(self):
+        """【R134】选中态只在左侧道树高亮，不在图上叠蓝色外框。
+
+        旧版选中框与道外框同位置、颜色不同，导出后第一道永远是蓝框，和其
+        它道框线不一致（用户反馈"左边第一道是蓝色外框"）。这里清掉历史
+        选中框并保持不画；当前目标道仍由 selected_track_id 负责拖放命中。
+        """
+        if getattr(self, '_selection_artist', None) is not None:
+            try:
+                self._selection_artist.remove()
+            except Exception:
+                pass
+            self._selection_artist = None
+
+    def export(self, path: str, dpi: int = 150) -> bool:
+        """导出当前画布为 PNG / PDF（按扩展名）。"""
+        if not path:
+            return False
+        try:
+            self.figure.savefig(path, dpi=dpi, facecolor='white')
+            return True
+        except Exception:
+            return False
+
+
+# ============================================================================
+# 【R81 合并自 logsys/logview/window.py】
+# ============================================================================
+
+"""交互式测井图窗口（logvis）。
+
+【R80 交互绘图】
+三栏布局：
+    左：曲线目录（按族分组）—— **拖拽源**，曲线拖进绘图区即自动出图；
+    中：交互画布（多道共享深度轴）；
+    右：道与曲线 / 图头编辑 / 深度读值 三个页签。
+
+交互清单：
+    - 曲线拖入绘图区 → 落到哪道就画进哪道；双击曲线 → 加到当前选中道；
+    - 道与曲线页签里可删曲线、删道、调整道序；
+    - 图头页签改字段 → 立即写回 `<井名>info.json` → 画布图头条实时刷新，
+      并且**后续的快速图 / 综合图出图也同步生效**（同一份井信息源）；
+    - 版式可一键切到「快速图版式」或「综合图版式」，与静态出图同源解析。
+
+拖放实现说明（R83 PyQt5）：使用 Qt 原生 DnD —— 目录树项携带
+``application/x-logvis-curve`` mime（列名为载荷），画布的
+dragEnterEvent/dropEvent 接收后按 Qt 像素坐标反查目标道并加入该道。
+"""
+
+
+
+LAYOUT_FILE_SUFFIX = 'logvis.json'
+
+# 【R91】交互绘图**模板库**：可复用的道布局模板（templates/logvis/<名>.json）。
+# 与井级保存布局（<井>logvis.json，跟随单井）不同——模板是跨井共享的版式，
+# 换一口井打开同一模板，曲线名相同即自动成图。随仓库四同步。
+LOGVIS_TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   'templates', 'logvis')
+
+_CURVE_MIME = 'application/x-logvis-curve'
+
+
+def logvis_template_path(name: str) -> str:
+    """模板名 → 文件路径（过滤文件名非法字符；空名返回空串）。"""
+    safe = ''.join(c for c in (name or '').strip() if c not in '\\/:*?"<>|').strip()
+    return os.path.join(LOGVIS_TEMPLATE_DIR, f'{safe}.json') if safe else ''
+
+
+def list_logvis_templates() -> list[str]:
+    """列出模板库里的全部模板名（按名称排序；目录不存在返回空）。"""
+    try:
+        return sorted(f[:-5] for f in os.listdir(LOGVIS_TEMPLATE_DIR)
+                      if f.endswith('.json'))
+    except OSError:
+        return []
+
+
+def _load_template(kind: str):
+    """读图版模板（合并后同文件，直接调用）。"""
+    try:
+        return load_plot_template(kind)
+    except Exception:
+        return None
+
+
+class _CurveEditDialog(QDialog):
+    """【R110】曲线属性：显示名 / 颜色 / 线型 / 刻度类型 / 左右刻度 / 填充。
+
+    Techlog logview 里双击道头曲线即可改刻度；这里把同样的能力做成对话框，
+    改完立即重绘并写回布局（保存模板时同样带着这些属性走）。
+    """
+
+    def __init__(self, parent=None, spec: CurveSpec | None = None):
+        super().__init__(parent)
+        spec = spec or CurveSpec(column='')
+        self.setWindowTitle(f'曲线属性：{spec.label or spec.column}')
+        self.resize(380, 300)
+        form = QFormLayout(self)
+        form.addRow('列名', QLabel(spec.column))
+        self.ed_name = QLineEdit(spec.label or spec.column)
+        form.addRow('道头显示名', self.ed_name)
+        self._color = spec.color or curve_color(spec)
+        self.btn_color = QPushButton(self._color)
+        self.btn_color.setStyleSheet(
+            'background:%s; color:%s; font-weight:bold;' %
+            (self._color, '#ffffff' if _dark_color(self._color) else '#000000'))
+        self.btn_color.clicked.connect(self._pick_color)
+        form.addRow('颜色', self.btn_color)
+        self.cmb_ls = QComboBox()
+        for text, val in (('实线', '-'), ('虚线', '--'), ('点划线', '-.'), ('点线', ':')):
+            self.cmb_ls.addItem(text, val)
+        idx = max(self.cmb_ls.findData(spec.linestyle or '-'), 0)
+        self.cmb_ls.setCurrentIndex(idx)
+        form.addRow('线型', self.cmb_ls)
+        self.cmb_scale = QComboBox()
+        for text, val in (('线性', 'lin'), ('对数', 'log'), ('定性色块', 'qualitative')):
+            self.cmb_scale.addItem(text, val)
+        self.cmb_scale.setCurrentIndex(max(self.cmb_scale.findData(spec.scale or 'lin'), 0))
+        form.addRow('刻度', self.cmb_scale)
+        self.ed_xmin = QLineEdit('' if spec.xmin is None else f'{spec.xmin:g}')
+        self.ed_xmax = QLineEdit('' if spec.xmax is None else f'{spec.xmax:g}')
+        self.ed_xmin.setPlaceholderText('留空 = 自动（2–98 百分位）')
+        self.ed_xmax.setPlaceholderText('留空 = 自动')
+        form.addRow('左刻度', self.ed_xmin)
+        form.addRow('右刻度', self.ed_xmax)
+        self.ed_fill = QLineEdit('' if spec.fill_to is None else f'{spec.fill_to:g}')
+        self.ed_fill.setPlaceholderText('留空 = 不填充；填数值则填充到该值')
+        form.addRow('填充到', self.ed_fill)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+
+    def _pick_color(self):
+        c = QColorDialog.getColor(QColor(self._color), self, '曲线颜色')
+        if c.isValid():
+            self._color = c.name()
+            dark = _dark_color(self._color)
+            self.btn_color.setText(self._color)
+            self.btn_color.setStyleSheet(
+                'background:%s; color:%s; font-weight:bold;' %
+                (self._color, '#ffffff' if dark else '#000000'))
+
+    def apply_to(self, spec: CurveSpec):
+        """把对话框取值写回 CurveSpec（空刻度 = 自动）。"""
+        spec.label = self.ed_name.text().strip()
+        spec.color = self._color
+        spec.linestyle = self.cmb_ls.currentData() or '-'
+        spec.scale = self.cmb_scale.currentData() or 'lin'
+        spec.xmin = _parse_float(self.ed_xmin.text())
+        spec.xmax = _parse_float(self.ed_xmax.text())
+        spec.fill_to = _parse_float(self.ed_fill.text())
+
+
+class _TrackEditDialog(QDialog):
+    """【R110】道属性：道名 / 宽度 / 网格。"""
+
+    def __init__(self, parent=None, track: TrackSpec | None = None):
+        super().__init__(parent)
+        track = track or TrackSpec(id='')
+        self.setWindowTitle(f'道属性：{track.name or track.id}')
+        self.resize(340, 220)
+        form = QFormLayout(self)
+        form.addRow('道 ID', QLabel(track.id))
+        self.ed_name = QLineEdit(track.name)
+        self.is_depth = getattr(track, 'kind', '') == 'depth'
+        if self.is_depth:
+            self._fallback_name = (track.name or TRACK_NAMES.get(track.id)
+                                   or track.id).strip()
+            self.ed_name.setPlaceholderText('深度道必须填写道名；留空自动恢复')
+        else:
+            self._fallback_name = ''
+            self.ed_name.setPlaceholderText('留空则不显示道名')
+        form.addRow('道名（道头显示）', self.ed_name)
+        self.ed_width = QLineEdit(f'{float(track.width or 1.0):g}')
+        self.ed_width.setPlaceholderText('相对宽度，例如 1.0 / 1.6 / 2.0')
+        form.addRow('道宽', self.ed_width)
+        self.cmb_grid = QComboBox()
+        self.cmb_grid.addItem('显示网格', True)
+        self.cmb_grid.addItem('不显示网格', False)
+        self.cmb_grid.setCurrentIndex(0 if track.show_grid else 1)
+        form.addRow('网格', self.cmb_grid)
+        # 【R120】深度道专属：比例尺分母 / 深度刻度间距，均可手改
+        self.ed_depth_scale = None
+        self.ed_depth_step = None
+        if self.is_depth:
+            self.resize(360, 300)
+            den = float(getattr(track, 'depth_scale_den', 0) or 0)
+            self.ed_depth_scale = QLineEdit('' if den <= 0 else f'{den:g}')
+            self.ed_depth_scale.setPlaceholderText('留空=自动（公制 200 / 英制 240）')
+            form.addRow('比例尺 1:', self.ed_depth_scale)
+            step = float(getattr(track, 'depth_step', 0) or 0)
+            self.ed_depth_step = QLineEdit('' if step <= 0 else f'{step:g}')
+            self.ed_depth_step.setPlaceholderText('留空=自动（按视窗跨度选 1/2/5/10…）')
+            form.addRow('深度刻度间距', self.ed_depth_step)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+
+    def apply_to(self, track: TrackSpec):
+        track.name = self.ed_name.text().strip()
+        if getattr(track, 'kind', '') == 'depth' and not track.name:
+            # 深度道必须显示道名：留空自动恢复原名/默认“深度道”
+            track.name = self._fallback_name or TRACK_NAMES.get(track.id, track.id)
+        w = _parse_float(self.ed_width.text())
+        if w and w > 0:
+            track.width = float(w)
+        track.show_grid = bool(self.cmb_grid.currentData())
+        if self.is_depth:
+            den = _parse_float(self.ed_depth_scale.text())
+            track.depth_scale_den = max(0.0, float(den or 0))
+            step = _parse_float(self.ed_depth_step.text())
+            track.depth_step = max(0.0, float(step or 0))
+
+
+def _parse_float(text: str):
+    s = str(text or '').strip().replace('，', '.').replace('\u3000', ' ')
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _truncate(text, n: int) -> str:
+    """按道宽预算截断文字（超长加省略号），避免道头互相压字。"""
+    t = str(text or '')
+    n = max(1, int(n))
+    return t if len(t) <= n else t[:n - 1] + '…'
+
+
+def _fmt_short(v, is_log: bool = False) -> str:
+    """刻度值短格式：道头空间小，控制在 5–6 个字符内。"""
+    try:
+        fv = float(v)
+    except (TypeError, ValueError):
+        return ''
+    if fv == 0:
+        return '0'
+    if abs(fv) >= 1e4 or abs(fv) < 1e-2:
+        s = f'{fv:.2g}'
+    else:
+        s = f'{fv:.3g}'
+    # 【R116】压缩指数写法：1.22e+03 → 1.22e3，窄道头少占字宽
+    return s.replace('e+0', 'e').replace('e+', 'e').replace('e-0', 'e-')
+
+
+def _dark_color(hex_color: str) -> bool:
+    """判断颜色偏暗（决定按钮文字用白还是黑）。"""
+    try:
+        c = QColor(hex_color)
+        return (c.red() * 299 + c.green() * 587 + c.blue() * 114) / 1000 < 140
+    except Exception:
+        return False
+
+
+class _CurveTreeWidget(QTreeWidget):
+    """曲线目录树：支持把曲线项以 Qt 原生拖放协议拖到画布。
+
+    每个曲线项在 Qt.UserRole 里存列名；分组项不存列名，故不可拖。
+    """
+
+    def startDrag(self, supportedActions):
+        item = self.currentItem()
+        if item is None:
+            return
+        column = item.data(0, Qt.UserRole)
+        if not column:
+            return
+        drag = QDrag(self)
+        md = QMimeData()
+        md.setData('application/x-logvis-curve', str(column).encode('utf-8'))
+        drag.setMimeData(md)
+        drag.exec_(supportedActions)
+
+
+class LogViewWindow(QMainWindow):
+    """交互式测井图窗口（PyQt5）。
+
+    【R83】由 tk.Toplevel 迁移到 QMainWindow。三栏布局：
+        左：曲线目录（按族分组）—— 拖拽源，曲线拖进绘图区即自动出图；
+        中：交互画布（多道共享深度轴）；
+        右：道与曲线 / 图头编辑 / 深度读值 三个页签。
+
+    图头改动立即写回 ``<井名>info.json`` → 画布图头条实时刷新，
+    并且后续的快速图 / 综合图出图也同步生效（同一份井信息源）。
+    """
+
+    def __init__(self, parent=None, well_name: str = '', out_dir: str = '',
+                 source_dir: str = '', las_file: str = '', kind: str = 'qlpt'):
+        super().__init__(parent)
+        self.setWindowTitle(f'交互绘图（logvis） —— {well_name}')
+        self.resize(1580, 920)
+        self.setMinimumSize(1180, 700)
+        # 【R121】关窗即销毁 Qt 对象，避免主程序退出后仍留隐藏顶层窗口
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+
+        self.well_name = well_name
+        self.out_dir = out_dir or ''
+        self.source_dir = source_dir or ''
+        self.kind = kind
+        self.tracks: list[TrackSpec] = []
+        self.catalog: list[CurveItem] = []
+        self._selected_track = ''
+        self._suspend_save = False
+        self._curve_item_map: dict = {}     # id(QTreeWidgetItem) -> CurveItem
+
+        self.data = load_well_data(well_name, out_dir=out_dir,
+                                      source_dir=source_dir, las_file=las_file)
+        self.info_path = find_info_json(self.out_dir, well_name) if self.out_dir else ''
+        # 【R122】图头独立于道布局：先按井信息生成默认块，载入布局时再覆盖
+        self.header_block = default_header_block(
+            self.data.info, kind, well_name, self.data.depth_unit or 'm')
+        # 【R125】页脚默认关闭；布局里有 footer 时再覆盖
+        self.footer_block = default_footer_block(self.data.info, well_name)
+        # 【R135】网格按测井习惯默认：10m 深度线、线性道 10 等分、对数道 decade
+        self.grid_spec = GridSpec()
+
+        self._build_ui()
+        self.canvas.footer_block = self.footer_block
+        self.canvas.grid_spec = self.grid_spec
+        self._refresh_catalog()          # 先建目录 → 族映射可用
+        self.canvas.set_well_data(self.data)
+        self._load_tracks(kind)
+        # 【R85】自动载入已保存布局——"打开即继续修改上次做好的图"。
+        # 用户定案：交互绘图是独立模块，既能拖任意曲线新作，也能重新打开
+        # 已做好的图改界面/图头/曲线。保存的 <井>logvis.json 是图的完整状态；
+        # 有则优先恢复，无则保持上面按版式生成的默认道（首次作图场景）。
+        autoload_note = self._autoload_layout()
+
+        self._sync_grid_editor()
+        self._refresh_header_panel()
+        self._update_status()
+        if autoload_note:
+            self.status.setText(self.status.text() + '｜' + autoload_note)
+
+    def closeEvent(self, event):
+        """【R121】关图窗必须真正释放画布，避免主程序退出后仍有 Qt 图窗残留。
+
+        交互绘图是工作台里的独立顶层窗口；只隐藏不销毁会让主窗口关闭后
+        QApplication 仍认为“还有可见窗口”，进程不退，再次启动就冲突。
+        """
+        try:
+            self.canvas.release_resources()
+            self.canvas.deleteLater()
+        except Exception:
+            pass
+        try:
+            self.setAttribute(Qt.WA_DeleteOnClose, True)
+        except Exception:
+            pass
+        try:
+            event.accept()
+        except Exception:
+            pass
+
+    def _autoload_layout(self) -> str:
+        """打开窗口时自动载入该井上次保存的交互图布局（静默，无弹窗）。
+
+        返回给状态栏追加的提示文字（空串=无布局/未载入）。保存的布局含完整
+        道/曲线/刻度状态，是"已经做好的图"的可编辑源；载入后可直接改图头、
+        加减曲线、调界面。布局损坏或与当前数据不匹配时不阻断，回退默认道。
+        """
+        path = self._layout_path()
+        if not path or not os.path.exists(path):
+            return ''
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            tracks = tracks_from_dicts(data.get('tracks'))
+            if not tracks:
+                return ''
+            self.tracks = tracks
+            ftr = data.get('footer')
+            if isinstance(ftr, dict):
+                self.footer_block = FooterBlockSpec.from_dict(ftr)
+            self.canvas.footer_block = self.footer_block
+            grd = data.get('grid')
+            if isinstance(grd, dict):
+                self.grid_spec = GridSpec.from_dict(grd)
+            self.canvas.grid_spec = self.grid_spec
+            self.canvas.set_tracks(tracks)
+            hdr = data.get('header')
+            if isinstance(hdr, dict):
+                self.header_block = HeaderBlockSpec.from_dict(hdr)
+                self.canvas.set_header_block(self.header_block)
+                if hasattr(self, 'cmb_header_section'):
+                    self._sync_header_editor()
+                self._sync_footer_editor()
+            self._sync_grid_editor()
+            # 【R110】恢复上次的标注形状
+            self.canvas.shapes = [dict(x) for x in (data.get('shapes') or [])
+                                  if isinstance(x, dict)]
+            self._refresh_track_tree()
+            return '已自动载入上次保存的图（%s），可继续修改' % os.path.basename(path)
+        except Exception as e:
+            return '保存的布局载入失败（已回退默认道）：%s' % e
+
+    # ------------------------------------------------------------------
+    # 界面骨架
+    # ------------------------------------------------------------------
+    def _build_ui(self):
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(6, 4, 6, 4)
+        root.setSpacing(4)
+
+        # 顶部工具条（两行）
+        top = QWidget()
+        root.addWidget(top)
+        self._build_toolbar(top)
+
+        # 中部三栏
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(True)
+        splitter.setHandleWidth(8)
+        root.addWidget(splitter, 1)
+
+        left = QWidget()
+        left.setMinimumWidth(150)
+        self._build_catalog_panel(left)
+        splitter.addWidget(left)
+
+        mid = QWidget()
+        ml = QVBoxLayout(mid)
+        ml.setContentsMargins(0, 0, 0, 0)
+        ml.setSpacing(2)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(2)
+        self.canvas = TrackCanvas(mid, width=320, height=360)
+        self.canvas.on_cursor = self._on_cursor
+        self.canvas.on_range = self._on_range
+        self.canvas.on_drop = self._on_drop
+        self.canvas.on_drop_dataset = self._on_drop_dataset
+        self.canvas.on_shapes_changed = self._on_shapes_changed
+        self.canvas.on_header_click = self._on_header_click
+        self.canvas.on_track_menu = self._on_track_menu
+        self.canvas.on_hzoom = self._on_hzoom
+        body.addWidget(self.canvas, 1)
+        # 【R110】深度滚动条（与滚轮同源）：全井 0..1000，值越大越深。
+        self.vscroll = QScrollBar(Qt.Vertical)
+        self.vscroll.setRange(0, 1000)
+        self.vscroll.setSingleStep(10)
+        self.vscroll.setPageStep(120)
+        self.vscroll.setMinimumWidth(18)
+        self.vscroll.setStyleSheet(
+            'QScrollBar:vertical{background:#efefef;width:18px;margin:0;}'
+            'QScrollBar::handle:vertical{background:#9aa7b4;min-height:28px;border-radius:3px;}'
+            'QScrollBar::add-line:vertical{height:14px;subcontrol-position:bottom;'
+            'subcontrol-origin:margin;background:#dfe3e8;}'
+            'QScrollBar::sub-line:vertical{height:14px;subcontrol-position:top;'
+            'subcontrol-origin:margin;background:#dfe3e8;}'
+            'QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:#f7f7f7;}')
+        self.vscroll.valueChanged.connect(self._on_scrollbar)
+        body.addWidget(self.vscroll)
+        ml.addLayout(body, 1)
+        # 【R112】横向滚动条：道太窄时先「拉宽」，再左右拖/滚查看
+        self.hscroll = QScrollBar(Qt.Horizontal)
+        self.hscroll.setRange(0, 0)
+        self.hscroll.setSingleStep(10)
+        self.hscroll.setMinimumHeight(16)
+        self.hscroll.setStyleSheet(
+            'QScrollBar:horizontal{background:#efefef;height:16px;margin:0;}'
+            'QScrollBar::handle:horizontal{background:#9aa7b4;min-width:28px;border-radius:3px;}'
+            'QScrollBar::add-line:horizontal{width:14px;subcontrol-position:right;'
+            'subcontrol-origin:margin;background:#dfe3e8;}'
+            'QScrollBar::sub-line:horizontal{width:14px;subcontrol-position:left;'
+            'subcontrol-origin:margin;background:#dfe3e8;}'
+            'QScrollBar::add-page:horizontal,QScrollBar::sub-page:horizontal{background:#f7f7f7;}')
+        self.hscroll.valueChanged.connect(self._on_hscroll)
+        ml.addWidget(self.hscroll)
+        # 【R110】画布下方常驻读值条：鼠标移到哪就显示深度与曲线值，不必切页签
+        self.readout = QLabel('深度 --   （鼠标移入绘图区即显示各曲线读值）')
+        self.readout.setFrameShape(QFrame.StyledPanel)
+        self.readout.setMinimumHeight(24)
+        self.readout.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.readout.setStyleSheet(
+            'background:#fafafa; border:1px solid #d0d0d0; padding:2px 6px;'
+            'font-family:Consolas,"Microsoft YaHei"; font-size:9pt;')
+        ml.addWidget(self.readout)
+        splitter.addWidget(mid)
+
+        right = QWidget()
+        right.setMinimumWidth(180)
+        self._build_right_panel(right)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 6)
+        splitter.setStretchFactor(2, 2)
+        splitter.setSizes([260, 1000, 300])
+
+        # 底部状态栏
+        self.status = QLabel('')
+        self.status.setFrameShape(QFrame.StyledPanel)
+        self.status.setMinimumHeight(22)
+        root.addWidget(self.status)
+
+    def _style(self):
+        f = QFont('Microsoft YaHei', 9)
+        QApplication.instance().setFont(f)
+
+    def _build_toolbar(self, parent):
+        rows = QVBoxLayout(parent)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(2)
+
+        # 【R91】模板行：新建 / 打开 / 保存 / 另存为 —— 模板名全部走输入框（零弹窗）
+        row0 = QHBoxLayout()
+        rows.addLayout(row0)
+        row0.addWidget(QLabel('模板：'))
+        self.cmb_template = QComboBox()
+        self.cmb_template.setEditable(True)
+        self.cmb_template.setFixedWidth(160)
+        self._refresh_template_combo()
+        row0.addWidget(self.cmb_template)
+        for text, slot in (('打开模板', self.open_template),
+                           ('新建模板', self.new_template),
+                           ('保存模板', self.save_template),
+                           ('另存为模板', self.save_template_as)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row0.addWidget(b)
+        tip_t = QLabel('（下拉=已有模板；改框内文字即新名）')
+        tip_t.setStyleSheet('color: #666;')
+        row0.addWidget(tip_t, 1)
+
+        row1 = QHBoxLayout()
+        rows.addLayout(row1)
+        row1.addWidget(QLabel('版式：'))
+        self.cmb_kind = QComboBox()
+        self.cmb_kind.addItems(['快速图版式', '综合图版式'])
+        self.cmb_kind.setCurrentIndex(0 if self.kind == 'qlpt' else 1)
+        self.cmb_kind.setFixedWidth(150)
+        self.cmb_kind.currentIndexChanged.connect(self._on_kind_changed)
+        row1.addWidget(self.cmb_kind)
+        for text, slot in (('读取保存的布局', self._load_saved_layout),
+                           ('保存当前布局', self._save_layout)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row1.addWidget(b)
+        row1.addStretch(1)
+        row1.addWidget(QLabel('横向：'))
+        for text, slot in (('拉宽', lambda: self._hzoom_step(1.25)),
+                           ('缩窄', lambda: self._hzoom_step(0.8)),
+                           ('整幅', self._hzoom_fit)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row1.addWidget(b)
+        row1.addSpacing(8)
+        row1.addWidget(QLabel('纵向：'))
+        for text, slot in (('深度放大', lambda: self._vzoom_step(0.7)),
+                           ('深度缩小', lambda: self._vzoom_step(1.4))):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row1.addWidget(b)
+        for text, slot in (('复位全井', self._reset_view),
+                           ('导出图像…', self._export_image),
+                           ('导出 PDF', self._export_pdf)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row1.addWidget(b)
+
+        row2 = QHBoxLayout()
+        rows.addLayout(row2)
+        row2.addWidget(QLabel('深度范围：'))
+        self.var_top = QLineEdit()
+        self.var_bottom = QLineEdit()
+        self.var_top.setFixedWidth(90)
+        self.var_bottom.setFixedWidth(90)
+        self.var_top.returnPressed.connect(self._apply_depth_range)
+        self.var_bottom.returnPressed.connect(self._apply_depth_range)
+        row2.addWidget(self.var_top)
+        row2.addWidget(QLabel('—'))
+        row2.addWidget(self.var_bottom)
+        b_apply = QPushButton('应用')
+        b_apply.clicked.connect(self._apply_depth_range)
+        row2.addWidget(b_apply)
+        tip = QLabel('  滚轮上下滚动 / Ctrl+滚轮缩放 / 左键拖拽平移 / 右键框选放大 / 中键复位')
+        tip.setStyleSheet('color: #666;')
+        row2.addWidget(tip, 1)
+
+        # 【R110】可视化基础功能行：加/删曲线、标注形状（矩形/直线/多边形）
+        row3 = QHBoxLayout()
+        rows.addLayout(row3)
+        row3.addWidget(QLabel('曲线：'))
+        for text, slot in (('加入当前道', self._add_selected_to_track),
+                           ('新建道并加入', self._add_selected_new_track),
+                           ('删除所选曲线', self._remove_selected_curve)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row3.addWidget(b)
+        row3.addSpacing(14)
+        row3.addWidget(QLabel('标注：'))
+        self.btn_shape_rect = QPushButton('矩形')
+        self.btn_shape_line = QPushButton('直线')
+        self.btn_shape_poly = QPushButton('多边形')
+        for b, mode in ((self.btn_shape_rect, 'rect'),
+                        (self.btn_shape_line, 'line'),
+                        (self.btn_shape_poly, 'poly')):
+            b.setCheckable(True)
+            b.clicked.connect(lambda _c=False, m=mode: self._set_shape_mode(m))
+            row3.addWidget(b)
+        for text, slot in (('删除最后一个', self._undo_shape),
+                           ('清除标注', self._clear_shapes)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row3.addWidget(b)
+        row3.addStretch(1)
+
+        # 【R135】网格行：按测井习惯默认 10m 深度线 + 线性 10 等分 + 对数 decade
+        row4 = QHBoxLayout()
+        rows.addLayout(row4)
+        row4.addWidget(QLabel('网格：'))
+        self.chk_grid_show = QCheckBox('显示网格')
+        self.chk_grid_show.setChecked(True)
+        self.chk_grid_show.setToolTip('总开关；关闭后深度线/线性等分/对数网格全部不画')
+        self.chk_grid_show.toggled.connect(self._apply_grid)
+        row4.addWidget(self.chk_grid_show)
+        self.chk_grid_depth = QCheckBox('深度线')
+        self.chk_grid_depth.setChecked(True)
+        self.chk_grid_depth.toggled.connect(self._apply_grid)
+        row4.addWidget(self.chk_grid_depth)
+        self.var_grid_interval = QLineEdit()
+        self.var_grid_interval.setFixedWidth(55)
+        self.var_grid_interval.setPlaceholderText('10')
+        self.var_grid_interval.setToolTip('深度网格间隔；空/0=按当前窗口自动取整')
+        self.var_grid_interval.editingFinished.connect(self._apply_grid)
+        row4.addWidget(self.var_grid_interval)
+        row4.addWidget(QLabel('m'))
+        self.chk_grid_linear = QCheckBox('线性十分割')
+        self.chk_grid_linear.setChecked(True)
+        self.chk_grid_linear.toggled.connect(self._apply_grid)
+        row4.addWidget(self.chk_grid_linear)
+        self.var_grid_div = QLineEdit()
+        self.var_grid_div.setFixedWidth(38)
+        self.var_grid_div.setPlaceholderText('10')
+        self.var_grid_div.setToolTip('线性道等分数（10=9 条内部分割线）')
+        self.var_grid_div.editingFinished.connect(self._apply_grid)
+        row4.addWidget(self.var_grid_div)
+        row4.addWidget(QLabel('等分'))
+        self.chk_grid_log = QCheckBox('对数 decade')
+        self.chk_grid_log.setChecked(True)
+        self.chk_grid_log.toggled.connect(self._apply_grid)
+        row4.addWidget(self.chk_grid_log)
+        self.chk_grid_log_minor = QCheckBox('对数小网格')
+        self.chk_grid_log_minor.setChecked(True)
+        self.chk_grid_log_minor.setToolTip('decade 内 2..9 细分线（0.3/0.4…0.9 等）')
+        self.chk_grid_log_minor.toggled.connect(self._apply_grid)
+        row4.addWidget(self.chk_grid_log_minor)
+        tip_grid = QLabel('  岩性/剖面/解释道不画纵向分割线')
+        tip_grid.setStyleSheet('color: #666;')
+        row4.addWidget(tip_grid, 1)
+
+    def _apply_grid(self, *_):
+        """【R135】读取网格行 → GridSpec → 画布重绘。"""
+        try:
+            interval = float((self.var_grid_interval.text() or '').strip() or 0.0)
+        except (TypeError, ValueError):
+            interval = 0.0
+        try:
+            div = int(float((self.var_grid_div.text() or '').strip() or 10))
+        except (TypeError, ValueError):
+            div = 10
+        old = getattr(self, 'grid_spec', None) or GridSpec()
+        self.grid_spec = GridSpec(
+            enabled=bool(self.chk_grid_show.isChecked()),
+            depth_enabled=bool(self.chk_grid_depth.isChecked()),
+            depth_interval=max(interval, 0.0),
+            linear_enabled=bool(self.chk_grid_linear.isChecked()),
+            linear_divisions=min(max(div, 2), 50),
+            log_enabled=bool(self.chk_grid_log.isChecked()),
+            log_minor=bool(self.chk_grid_log_minor.isChecked()),
+            color=old.color, linewidth=old.linewidth,
+        )
+        self.canvas.set_grid_spec(self.grid_spec)
+
+    def _sync_grid_editor(self):
+        """把当前 GridSpec 回填到网格行（不触发重绘）。"""
+        if not hasattr(self, 'chk_grid_depth'):
+            return
+        s = getattr(self, 'grid_spec', None) or GridSpec()
+        for w in (self.chk_grid_show, self.chk_grid_depth, self.var_grid_interval,
+                  self.chk_grid_linear, self.var_grid_div, self.chk_grid_log,
+                  self.chk_grid_log_minor):
+            w.blockSignals(True)
+        self.chk_grid_show.setChecked(bool(s.enabled))
+        self.chk_grid_depth.setChecked(bool(s.depth_enabled))
+        self.var_grid_interval.setText(
+            '' if float(s.depth_interval) <= 0 else f'{float(s.depth_interval):g}')
+        self.chk_grid_linear.setChecked(bool(s.linear_enabled))
+        self.var_grid_div.setText(str(int(s.linear_divisions or 10)))
+        self.chk_grid_log.setChecked(bool(s.log_enabled))
+        self.chk_grid_log_minor.setChecked(bool(getattr(s, 'log_minor', True)))
+        for w in (self.chk_grid_show, self.chk_grid_depth, self.var_grid_interval,
+                  self.chk_grid_linear, self.var_grid_div, self.chk_grid_log,
+                  self.chk_grid_log_minor):
+            w.blockSignals(False)
+
+    def _build_catalog_panel(self, parent):
+        lay = QVBoxLayout(parent)
+        lay.setContentsMargins(2, 4, 2, 4)
+        title = QLabel('曲线目录（拖到绘图区即出曲线）')
+        title.setStyleSheet('font-weight: bold;')
+        lay.addWidget(title)
+        self.var_filter = QLineEdit()
+        self.var_filter.setPlaceholderText('过滤曲线名 / 族 / 单位')
+        self.var_filter.textChanged.connect(self._refresh_catalog)
+        lay.addWidget(self.var_filter)
+
+        self.tree = _CurveTreeWidget()
+        self.tree.setColumnCount(2)
+        self.tree.setHeaderLabels(['名称', '单位'])
+        self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tree.setDragEnabled(True)
+        self.tree.setDefaultDropAction(Qt.CopyAction)
+        self.tree.itemDoubleClicked.connect(self._on_tree_double)
+        lay.addWidget(self.tree, 1)
+
+        btns = QHBoxLayout()
+        b1 = QPushButton('加入当前道')
+        b1.clicked.connect(self._add_selected_to_track)
+        b2 = QPushButton('新建道并加入')
+        b2.clicked.connect(self._add_selected_new_track)
+        btns.addWidget(b1)
+        btns.addWidget(b2)
+        btns.addStretch(1)
+        lay.addLayout(btns)
+
+    def _build_right_panel(self, parent):
+        lay = QVBoxLayout(parent)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.nb = QTabWidget()
+        lay.addWidget(self.nb)
+
+        # 页签1：道与曲线
+        tab_tracks = QWidget()
+        tl = QVBoxLayout(tab_tracks)
+        self.tree_tracks = QTreeWidget()
+        self.tree_tracks.setColumnCount(2)
+        self.tree_tracks.setHeaderLabels(['道 / 曲线', '类型'])
+        self.tree_tracks.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tree_tracks.itemDoubleClicked.connect(self._on_track_double)
+        # 【R122】单击选中道/曲线就切换“当前目标道”，不再等到双击
+        self.tree_tracks.currentItemChanged.connect(self._on_track_current)
+        # 【R110】Delete 键直接删掉选中的曲线（道节点被选中时则删道）
+        _del = QAction(self.tree_tracks)
+        _del.setShortcut(QKeySequence.Delete)
+        _del.triggered.connect(self._delete_selected_in_track_tree)
+        self.tree_tracks.addAction(_del)
+        tl.addWidget(self.tree_tracks, 1)
+        # 【R110】两行按钮：编辑（曲线刻度/颜色、道名/宽度）与增删排序分开，窄面板也不挤
+        row_edit = QHBoxLayout()
+        for text, slot in (('编辑曲线…', self._edit_selected_curve),
+                           ('编辑道…', self._edit_selected_track)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row_edit.addWidget(b)
+        row_edit.addStretch(1)
+        tl.addLayout(row_edit)
+        row = QHBoxLayout()
+        for text, slot in (('删曲线', self._remove_selected_curve),
+                           ('删道', self._remove_selected_track),
+                           ('上移', lambda: self._move_track(-1)),
+                           ('下移', lambda: self._move_track(1))):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        row.addStretch(1)
+        tl.addLayout(row)
+        self.nb.addTab(tab_tracks, '道与曲线')
+
+        # 页签2：图头（版式设计 + 井信息字段）
+        header_tabs = QTabWidget()
+        self.header_design = QWidget()
+        self.header_design.setLayout(QVBoxLayout())
+        self.header_design.layout().setContentsMargins(2, 4, 2, 4)
+        self._build_header_design(self.header_design)
+        hs = QScrollArea()
+        hs.setWidgetResizable(True)
+        hs.setWidget(self.header_design)
+        header_tabs.addTab(hs, '图头版式')
+
+        self.header_area = QScrollArea()
+        self.header_area.setWidgetResizable(True)
+        self.header_frame = QWidget()
+        self.header_frame.setLayout(QVBoxLayout())
+        self.header_area.setWidget(self.header_frame)
+        header_tabs.addTab(self.header_area, '井信息字段')
+        # 【R125】页脚独立子页：只保留“显示/不显示”一个开关
+        self.footer_design = QWidget()
+        self.footer_design.setLayout(QVBoxLayout())
+        self.footer_design.layout().setContentsMargins(2, 4, 2, 4)
+        self._build_footer_design(self.footer_design)
+        fs = QScrollArea()
+        fs.setWidgetResizable(True)
+        fs.setWidget(self.footer_design)
+        header_tabs.addTab(fs, '页脚 footer')
+        self.nb.addTab(header_tabs, '图头 / 页脚')
+
+        # 页签3：读值
+        tab_read = QWidget()
+        rl = QVBoxLayout(tab_read)
+        self.var_cursor = QLabel('深度游标：--')
+        self.var_cursor.setStyleSheet('font-weight: bold;')
+        rl.addWidget(self.var_cursor)
+        self.tree_read = QTreeWidget()
+        self.tree_read.setColumnCount(2)
+        self.tree_read.setHeaderLabels(['曲线', '数值'])
+        rl.addWidget(self.tree_read, 1)
+        self.nb.addTab(tab_read, '深度读值')
+
+    # ------------------------------------------------------------------
+    # 【R122】图头版式编辑器（独立于道/曲线）
+    # ------------------------------------------------------------------
+    def _build_footer_design(self, parent):
+        lay = parent.layout()
+        lay.setSpacing(3)
+        self.chk_footer = QCheckBox('显示页脚（把道头区复制到图底）')
+        self.chk_footer.setChecked(False)
+        self.chk_footer.toggled.connect(self._on_footer_enabled_toggled)
+        lay.addWidget(self.chk_footer)
+        note = QLabel('页脚不是文字：开启后把当前顶部道头区原样复制到图底；'
+                      '刻度、曲线名、道名都跟着道头走。关闭时不占任何图面。')
+        note.setWordWrap(True)
+        note.setStyleSheet('color:#666;')
+        lay.addWidget(note)
+        self._sync_footer_editor()
+
+    def _sync_footer_editor(self):
+        b = getattr(self, 'footer_block', None)
+        if b is None or not hasattr(self, 'chk_footer'):
+            return
+        self.chk_footer.blockSignals(True)
+        self.chk_footer.setChecked(bool(b.enabled))
+        self.chk_footer.blockSignals(False)
+
+    def _on_footer_enabled_toggled(self, checked: bool):
+        b = getattr(self, 'footer_block', None)
+        if b is None:
+            return
+        b.enabled = bool(checked)
+        self.canvas.set_footer_block(b)
+        self._save_layout(silent=True)
+        self._update_status('页脚已显示（道头区已复制到图底）' if checked
+                            else '页脚已隐藏')
+
+    def _build_header_design(self, parent):
+        lay = parent.layout()
+        lay.setSpacing(3)
+
+        row = QHBoxLayout()
+        self.chk_header = QCheckBox('显示图头')
+        self.chk_header.setChecked(True)
+        self.chk_header.toggled.connect(self._on_header_enabled_toggled)
+        row.addWidget(self.chk_header)
+        row.addWidget(QLabel('版式：'))
+        self.cmb_header_style = QComboBox()
+        self.cmb_header_style.addItem('快速图 表1–3', 'quicklook')
+        self.cmb_header_style.addItem('综合图 LAS 信息区', 'composite')
+        self.cmb_header_style.addItem('自定义', 'custom')
+        self.cmb_header_style.setMinimumWidth(145)
+        row.addWidget(self.cmb_header_style, 1)
+        lay.addLayout(row)
+
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(2)
+        self.ed_header_title = QLineEdit()
+        self.ed_header_subtitle = QLineEdit()
+        self.ed_header_well = QLineEdit()
+        self.ed_header_scale = QLineEdit()
+        form.addRow('图名（可改）', self.ed_header_title)
+        form.addRow('副标题（快速图居中，可空）', self.ed_header_subtitle)
+        form.addRow('井名', self.ed_header_well)
+        form.addRow('比例尺', self.ed_header_scale)
+        lay.addLayout(form)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel('字号'))
+        self.sp_header_font = QDoubleSpinBox()
+        self.sp_header_font.setRange(4.0, 12.0)
+        self.sp_header_font.setSingleStep(0.2)
+        self.sp_header_font.setDecimals(1)
+        self.sp_header_font.setFixedWidth(58)
+        row.addWidget(self.sp_header_font)
+        self.chk_header_border = QCheckBox('表格线')
+        self.chk_header_border.setChecked(True)
+        row.addWidget(self.chk_header_border)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel('编辑表：'))
+        self.cmb_header_section = QComboBox()
+        self.cmb_header_section.setMinimumWidth(145)
+        self.cmb_header_section.currentIndexChanged.connect(
+            self._on_header_section_changed)
+        row.addWidget(self.cmb_header_section, 1)
+        for text, slot in (('加表', self._add_header_section),
+                           ('删表', self._remove_header_section)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        lay.addLayout(row)
+
+        self.header_table = QTableWidget(0, 2)
+        self.header_table.setMinimumHeight(210)
+        self.header_table.setAlternatingRowColors(False)
+        lay.addWidget(self.header_table, 1)
+
+        row = QHBoxLayout()
+        for text, slot in (('+行', self._add_header_row),
+                           ('-行', self._remove_header_row),
+                           ('+列', self._add_header_col),
+                           ('-列', self._remove_header_col)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        row = QHBoxLayout()
+        b_rebuild = QPushButton('按版式从井信息重建')
+        b_rebuild.clicked.connect(self._rebuild_header_from_info)
+        b_apply = QPushButton('应用图头')
+        b_apply.clicked.connect(self._apply_header_design)
+        row.addWidget(b_rebuild, 1)
+        row.addWidget(b_apply, 1)
+        lay.addLayout(row)
+
+        box = QLabel('图例（整块可换成图片）')
+        box.setStyleSheet('font-weight:bold; color:#1f4e79;')
+        lay.addWidget(box)
+        self.chk_header_legend = QCheckBox('显示图例')
+        self.chk_header_legend.setChecked(True)
+        lay.addWidget(self.chk_header_legend)
+        form2 = QFormLayout()
+        form2.setContentsMargins(0, 0, 0, 0)
+        form2.setSpacing(2)
+        self.ed_legend_title = QLineEdit('LEGEND')
+        self.ed_legend_items = QLineEdit()
+        self.ed_legend_items.setPlaceholderText('逗号分隔，如 Sandstone,Shale,OIL,GAS')
+        self.sp_legend_cols = QSpinBox()
+        self.sp_legend_cols.setRange(1, 4)
+        self.sp_legend_cols.setFixedWidth(52)
+        form2.addRow('图例标题', self.ed_legend_title)
+        form2.addRow('图例项', self.ed_legend_items)
+        form2.addRow('分列', self.sp_legend_cols)
+        lay.addLayout(form2)
+        row = QHBoxLayout()
+        self.ed_legend_image = QLineEdit()
+        self.ed_legend_image.setPlaceholderText('留空=用色块图例；选择图片=整块替换')
+        row.addWidget(self.ed_legend_image, 1)
+        b_img = QPushButton('选择…')
+        b_img.clicked.connect(self._pick_header_legend_image)
+        row.addWidget(b_img)
+        b_clr = QPushButton('清除')
+        b_clr.clicked.connect(lambda: self.ed_legend_image.clear())
+        row.addWidget(b_clr)
+        lay.addLayout(row)
+        note = QLabel('图头与道/曲线分离：换任何模板都不动图头；应用后随布局保存。')
+        note.setWordWrap(True)
+        note.setStyleSheet('color:#666;')
+        lay.addWidget(note)
+        self._sync_header_editor()
+
+    def _on_header_enabled_toggled(self, checked: bool):
+        b = getattr(self, 'header_block', None)
+        if b is None:
+            return
+        b.enabled = bool(checked)
+        self.canvas.set_header_block(b)
+        self._save_layout(silent=True)
+        self._update_status('图头已显示' if checked else '图头已隐藏（道头/曲线不受影响）')
+
+    def _sync_header_editor(self):
+        b = getattr(self, 'header_block', None)
+        if b is None or not hasattr(self, 'chk_header'):
+            return
+        self.chk_header.blockSignals(True)
+        self.chk_header.setChecked(bool(b.enabled))
+        self.chk_header.blockSignals(False)
+        i = self.cmb_header_style.findData(str(b.style))
+        self.cmb_header_style.setCurrentIndex(max(i, 0))
+        self.ed_header_title.setText(b.title)
+        self.ed_header_subtitle.setText(b.subtitle)
+        self.ed_header_well.setText(b.well_name)
+        self.ed_header_scale.setText(b.scale)
+        self.sp_header_font.setValue(float(b.font_size or 6.6))
+        self.chk_header_border.setChecked(bool(b.show_border))
+        self.chk_header_legend.setChecked(bool(b.legend_enabled))
+        self.ed_legend_title.setText(b.legend_title)
+        self.ed_legend_items.setText(','.join(b.legend_items or []))
+        self.sp_legend_cols.setValue(max(int(b.legend_cols or 1), 1))
+        self.ed_legend_image.setText(b.legend_image)
+        self.cmb_header_section.blockSignals(True)
+        self.cmb_header_section.clear()
+        for k, s in enumerate(b.sections or []):
+            self.cmb_header_section.addItem(s.title or f'表{k + 1}', k)
+        self.cmb_header_section.blockSignals(False)
+        self._header_prev_section = -1
+        if b.sections:
+            self.cmb_header_section.setCurrentIndex(0)
+            self._load_header_section(0)
+        else:
+            self.header_table.setRowCount(0)
+            self.header_table.setColumnCount(2)
+
+    def _store_header_section(self, index=None):
+        b = getattr(self, 'header_block', None)
+        if b is None:
+            return
+        if index is None:
+            index = self.cmb_header_section.currentIndex()
+        if index < 0 or index >= len(b.sections):
+            return
+        rows = []
+        for r in range(self.header_table.rowCount()):
+            row = []
+            for c in range(self.header_table.columnCount()):
+                it = self.header_table.item(r, c)
+                row.append(it.text() if it is not None else '')
+            while row and row[-1] == '':
+                row.pop()
+            rows.append(row)
+        b.sections[index].rows = rows
+
+    def _load_header_section(self, index):
+        b = getattr(self, 'header_block', None)
+        if b is None or index < 0 or index >= len(b.sections):
+            return
+        sec = b.sections[index]
+        ncol = max(sec.ncols(), 1)
+        nrow = max(len(sec.rows), 1)
+        self.header_table.blockSignals(True)
+        self.header_table.clear()
+        self.header_table.setColumnCount(ncol)
+        self.header_table.setRowCount(nrow)
+        self.header_table.setHorizontalHeaderLabels(
+            [f'列{c + 1}' for c in range(ncol)])
+        for r in range(nrow):
+            row = sec.rows[r] if r < len(sec.rows) else []
+            for c in range(ncol):
+                self.header_table.setItem(
+                    r, c, QTableWidgetItem(str(row[c]) if c < len(row) else ''))
+        self.header_table.blockSignals(False)
+
+    def _on_header_section_changed(self, idx):
+        # 切换表前把上一张表的编辑内容存回
+        prev = getattr(self, '_header_prev_section', -1)
+        if prev >= 0 and prev != idx:
+            self._store_header_section(prev)
+        self._header_prev_section = int(idx)
+        if idx >= 0:
+            self._load_header_section(int(idx))
+
+    def _add_header_section(self):
+        b = getattr(self, 'header_block', None)
+        if b is None:
+            return
+        self._store_header_section()
+        b.sections.append(HeaderSectionSpec(
+            title=f'表{len(b.sections) + 1}', rows=[['字段', '值']]))
+        self._sync_header_editor()
+        self.cmb_header_section.setCurrentIndex(len(b.sections) - 1)
+
+    def _remove_header_section(self):
+        b = getattr(self, 'header_block', None)
+        if b is None:
+            return
+        idx = self.cmb_header_section.currentIndex()
+        if idx < 0 or idx >= len(b.sections):
+            return
+        b.sections.pop(idx)
+        self._sync_header_editor()
+
+    def _add_header_row(self):
+        ncol = max(self.header_table.columnCount(), 1)
+        r = self.header_table.rowCount()
+        self.header_table.insertRow(r)
+        for c in range(ncol):
+            self.header_table.setItem(r, c, QTableWidgetItem(''))
+
+    def _remove_header_row(self):
+        r = self.header_table.currentRow()
+        if r < 0:
+            r = self.header_table.rowCount() - 1
+        if r >= 0:
+            self.header_table.removeRow(r)
+
+    def _add_header_col(self):
+        c = self.header_table.columnCount()
+        self.header_table.insertColumn(c)
+        self.header_table.setHorizontalHeaderItem(c, QTableWidgetItem(f'列{c + 1}'))
+        for r in range(self.header_table.rowCount()):
+            if self.header_table.item(r, c) is None:
+                self.header_table.setItem(r, c, QTableWidgetItem(''))
+
+    def _remove_header_col(self):
+        c = self.header_table.currentColumn()
+        if c < 0:
+            c = self.header_table.columnCount() - 1
+        if c >= 0:
+            self.header_table.removeColumn(c)
+
+    def _pick_header_legend_image(self):
+        p, _ = QFileDialog.getOpenFileName(
+            self, '选择图例图片', '', '图片 (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)')
+        if p:
+            self.ed_legend_image.setText(p)
+
+    def _rebuild_header_from_info(self):
+        style = self.cmb_header_style.currentData() or 'quicklook'
+        kind = 'qlpt' if style == 'quicklook' else ('cmpt' if style == 'composite' else self.kind)
+        self.header_block = default_header_block(
+            self.data.info, kind, self.well_name,
+            self.data.depth_unit or 'm',
+            scale=self.ed_header_scale.text().strip() or '1:200')
+        self.header_block.style = style
+        self.canvas.set_header_block(self.header_block)
+        self._sync_header_editor()
+        self._save_layout(silent=True)
+        self._update_status('已按井信息重建图头')
+
+    def _apply_header_design(self):
+        b = getattr(self, 'header_block', None)
+        if b is None:
+            b = HeaderBlockSpec()
+            self.header_block = b
+        self._store_header_section()
+        b.enabled = self.chk_header.isChecked()
+        b.style = self.cmb_header_style.currentData() or 'custom'
+        b.title = self.ed_header_title.text().strip()
+        if b.style == 'quicklook':
+            b.title = b.title.upper()
+            self.ed_header_title.setText(b.title)
+        b.subtitle = self.ed_header_subtitle.text().strip()
+        b.subtitle = self.ed_header_subtitle.text().strip()
+        b.well_name = self.ed_header_well.text().strip()
+        b.scale = self.ed_header_scale.text().strip()
+        b.font_size = float(self.sp_header_font.value())
+        b.show_border = self.chk_header_border.isChecked()
+        b.legend_enabled = self.chk_header_legend.isChecked()
+        b.legend_title = self.ed_legend_title.text().strip()
+        b.legend_items = [s.strip() for s in self.ed_legend_items.text().split(',') if s.strip()]
+        b.legend_cols = int(self.sp_legend_cols.value())
+        b.legend_image = self.ed_legend_image.text().strip()
+        b.auto_info = False                  # 手工版式优先，不再被 info 自动覆盖
+        self.canvas.set_header_block(b)
+        self._save_layout(silent=True)
+        self._update_status('图头已应用并保存（独立于道/曲线，换模板不改）')
+
+    # ------------------------------------------------------------------
+    # 道配置
+    # ------------------------------------------------------------------
+    def _load_tracks(self, kind: str):
+        """按模板解析道布局（与静态出图同源）。"""
+        self.kind = kind
+        tpl = _load_template(kind)
+        df = self.data.df
+        cols = list(df.columns) if df is not None else []
+        flags = {
+            'has_res_trad': bool(_any_col(cols, ['RT', 'LLD', 'MSFL', 'RTD', 'ILD'])),
+            'has_res_array': bool(_any_col(cols, ['AT10', 'AT20', 'AT30', 'AT60', 'AT90',
+                                                  'M2R1', 'AF10'])),
+            'has_gas': bool(_any_col(cols, ['TG', 'C1TG', 'GAS', 'TOTAL_GAS'])),
+        }
+        fam_map = {it.column: it.family for it in self.catalog}
+        if tpl:
+            tracks = build_tracks(tpl, kind, flags, gas_track_width=1.0,
+                                  available_columns=cols, column_family=fam_map)
+        else:
+            tracks = (default_quicklook_tracks(cols) if kind == 'qlpt'
+                      else default_composite_tracks(cols))
+        self.tracks = tracks
+        self.canvas.set_tracks(self.tracks)
+        self._refresh_track_tree()
+        self._refresh_canvas_header()
+
+    def _on_kind_changed(self, _idx=None):
+        kind = 'qlpt' if self.cmb_kind.currentText() == '快速图版式' else 'cmpt'
+        self._load_tracks(kind)
+        self._update_status()
+
+    def _refresh_track_tree(self):
+        self.tree_tracks.blockSignals(True)
+        self.tree_tracks.clear()
+        target_item = None
+        for t in self.tracks:
+            # 道头可留空；深度道例外必须有名。左侧树用 ID 兜底保证可选中
+            if t.name:
+                label = t.name
+            elif getattr(t, 'kind', '') == 'depth':
+                label = TRACK_NAMES.get(t.id, t.id)
+            else:
+                label = f'（未命名）{t.id}'
+            ti = QTreeWidgetItem([label, t.kind])
+            ti.setData(0, Qt.UserRole, t.id)
+            ti.setFlags(ti.flags() | Qt.ItemIsEnabled)
+            for c in t.curves:
+                ci = QTreeWidgetItem([c.label or c.column, c.scale])
+                ci.setData(0, Qt.UserRole, c.column)
+                ti.addChild(ci)
+            ti.setExpanded(True)
+            self.tree_tracks.addTopLevelItem(ti)
+            if t.id == self._selected_track:
+                target_item = ti
+        # 没有有效选中道 → 默认第一条“曲线/气测”道，绝不默认岩性/深度道
+        valid_ids = {t.id for t in self.tracks}
+        if self._selected_track not in valid_ids:
+            pick = next((t for t in self.tracks if t.kind in ('curve', 'gas')), None)
+            self._selected_track = pick.id if pick is not None else (
+                self.tracks[0].id if self.tracks else '')
+        if target_item is None and self._selected_track:
+            for i, t in enumerate(self.tracks):
+                if t.id == self._selected_track:
+                    target_item = self.tree_tracks.topLevelItem(i)
+                    break
+        if target_item is not None:
+            self.tree_tracks.setCurrentItem(target_item)
+        self.tree_tracks.blockSignals(False)
+        if self.tracks:
+            self.canvas.set_selected_track(self._selected_track)
+
+    def _refresh_canvas_header(self):
+        """图头 = 独立 HeaderBlockSpec（不跟道/曲线绑定）。"""
+        unit = self.data.depth_unit or 'm'
+        if getattr(self, 'header_block', None) is None:
+            self.header_block = default_header_block(
+                self.data.info, self.kind, self.well_name, unit)
+        elif getattr(self.header_block, 'auto_info', True):
+            # 井信息改过 → 重生成默认表；手工版式（auto_info=False）保持不动
+            self.header_block = default_header_block(
+                self.data.info, self.kind, self.well_name, unit,
+                scale=getattr(self.header_block, 'scale', ''))
+        self.canvas.footer_block = self.footer_block
+        self.canvas.set_header_block(self.header_block)
+        if hasattr(self, 'cmb_header_section'):
+            self._sync_header_editor()
+        self._sync_footer_editor()
+
+    # ------------------------------------------------------------------
+    # 曲线目录
+    # ------------------------------------------------------------------
+    def _refresh_catalog(self):
+        self.catalog = build_catalog(self.data)
+        if getattr(self, 'canvas', None) is not None:
+            self.canvas.catalog = self.catalog      # 道头取单位用
+        keyword = (self.var_filter.text() or '').strip().lower()
+        groups = catalog_groups(self.catalog)
+        self.tree.clear()
+        self._curve_item_map.clear()
+        for gname, items in groups:
+            shown = [i for i in items
+                     if not keyword or keyword in i.column.lower()
+                     or keyword in (i.family or '').lower()
+                     or keyword in i.display.lower()]
+            if not shown:
+                continue
+            gi = QTreeWidgetItem([gname, ''])
+            gi.setFlags(gi.flags() & ~Qt.ItemIsDragEnabled)
+            for it in shown:
+                ci = QTreeWidgetItem([it.column, it.unit])
+                ci.setData(0, Qt.UserRole, it.column)
+                self._curve_item_map[id(ci)] = it
+                gi.addChild(ci)
+            gi.setExpanded(True)
+            self.tree.addTopLevelItem(gi)
+
+    def _current_curve_item(self):
+        cur = self.tree.currentItem()
+        if cur is None:
+            return None
+        return self._curve_item_map.get(id(cur))
+
+    def _curve_item_by_column(self, column: str):
+        for it in self.catalog:
+            if it.column == column:
+                return it
+        # 【R91】项目树拖入的折叠列（T2_DIST[3] 等宽表 bin 列）→ 命中对应二维条目
+        m = re.match(r'^(.+)\[\d+\]$', column)
+        if m:
+            for it in self.catalog:
+                if it.is_array and it.array_key == m.group(1):
+                    return it
+        return None
+
+    def _current_track_id(self) -> str:
+        if self._selected_track:
+            return self._selected_track
+        for t in self.tracks:
+            if t.kind == 'curve':
+                return t.id
+        return self.tracks[0].id if self.tracks else ''
+
+    # ------------------------------------------------------------------
+    # 拖放（Qt 原生 DnD）：曲线目录 → 画布
+    # ------------------------------------------------------------------
+    def _on_drop(self, column: str, track_id: str):
+        """画布 dropEvent 回调：把拖入的曲线加入落点所在道。"""
+        item = self._curve_item_by_column(column)
+        if item is None:
+            # 【R91】目录未收录的列（如项目树拖入、库中被 muted 过滤）按变量库
+            # 语义现场构造条目，保证"拖进来就能成图"，不静默丢弃。
+            item = _ad_hoc_curve_item(column)
+        if item is None:
+            return
+        tid = track_id or self._current_track_id()
+        if not tid:
+            return
+        t = next((x for x in self.tracks if x.id == tid), None)
+        if t is not None:
+            kind = getattr(t, 'kind', 'curve')
+            if not item.is_array and kind in ('lithology', 'interpretation', 'profile', 'depth'):
+                self._update_status(
+                    f'「{t.name}」是{({"lithology": "岩性", "interpretation": "解释结论", "profile": "剖面", "depth": "深度"}).get(kind, kind)}道，'
+                    '不接收普通曲线；请选中曲线道，或右键在该道前后插入曲线道')
+                return
+            if item.is_array and kind in ('lithology', 'interpretation', 'profile', 'depth'):
+                self._update_status(
+                    f'「{t.name}」是{({"lithology": "岩性", "interpretation": "解释结论", "profile": "剖面", "depth": "深度"}).get(kind, kind)}道，'
+                    '不接收二维数据；请右键插入二维数据道')
+                return
+            if item.is_array and kind == 'gas':
+                self._update_status(f'「{t.name}」是气测道，不接收二维数据；请右键插入二维数据道')
+                return
+            if not item.is_array and kind in ('nmr', 'waveform', 'image'):
+                self._update_status(f'「{t.name}」是二维数据道，一维曲线请选中曲线道')
+                return
+        self._add_curve_to_track(item, tid)
+
+    def _on_drop_dataset(self, payload: str, track_id: str = ''):
+        """【R94】把项目树里整份数据（测井 LAS / 气测 LAS…）拖进绘图区。
+
+        缺的通道先按深度插值合并到当前井数据，再逐条加进道 —— 不用先跑解释
+        就能把井数据拖成图。合并只针对**拖进来的这一份文件**，不改变该井
+        测井/气测的唯一数据源，避免多源冲突。
+        """
+        import json as _json
+        try:
+            info = _json.loads(payload or '{}')
+        except Exception:
+            return
+        path = str(info.get('path') or '')
+        if not path or not os.path.exists(path):
+            self.status.setText('拖入的数据文件不存在：%s' % path)
+            return
+        cols = [str(c) for c in (info.get('columns') or [])]
+        if not cols:
+            cols = self._source_las_columns(path)
+        if not cols:
+            return
+        missing = [c for c in cols if c not in self.data.columns]
+        if missing:
+            if not self._merge_las_columns(path, missing):
+                return
+        tid = track_id or self._current_track_id()
+        # 整份数据可能带几十上百条曲线，一股脑塞进一个道没法看：
+        # 默认只放前 8 条，其余请从树里按族/单曲线拖。
+        if len(cols) > 8:
+            self.status.setText('该数据有 %d 条曲线，先放入前 8 条（其余可单独拖入）'
+                                % len(cols))
+            cols = cols[:8]
+        for c in cols:
+            if c not in self.data.columns:
+                continue
+            # 非数值列（'#DIV/0!'、'-' 之类）先转数字，否则画图会抛 ValueError
+            try:
+                import pandas as pd
+                if str(self.data.df[c].dtype) == 'object':
+                    self.data.df[c] = pd.to_numeric(self.data.df[c], errors='coerce')
+            except Exception:
+                pass
+            self._on_drop(c, tid)
+
+    _DEPTH_NAMES = ('DEPT', 'DEPTH', 'MD', 'INDEX', 'TVD', 'TVDSS')
+
+    def _source_las_columns(self, path: str) -> list[str]:
+        """读一份 LAS 的曲线名（去掉深度列）。"""
+        if os.path.splitext(path)[1].lower() not in ('.las', '.las2'):
+            self.status.setText('该文件不是 LAS：%s（表格请走气测解释页读取）'
+                                % os.path.basename(path))
+            return []
+        try:
+            import lasio
+            las = lasio.read(path)
+        except Exception as e:
+            self.status.setText('LAS 读取失败：%s（%s）' % (os.path.basename(path), e))
+            return []
+        return [str(c) for c in las.keys()
+                if str(c).upper() not in self._DEPTH_NAMES]
+
+    def _merge_las_columns(self, path: str, need: list[str]) -> bool:
+        """把 LAS 里缺的曲线按深度插值并入当前数据（返回是否成功）。"""
+        import numpy as np
+        try:
+            import pandas as pd
+            import lasio
+            las = lasio.read(path)
+            df = las.df().reset_index()
+        except Exception as e:
+            self.status.setText('LAS 读取失败：%s（%s）' % (os.path.basename(path), e))
+            return False
+        if df is None or len(df) == 0:
+            return False
+        dcol = next((c for c in df.columns
+                     if str(c).upper() in self._DEPTH_NAMES), None)
+        if dcol is None:
+            self.status.setText('LAS 里找不到深度列，无法对齐：%s' % os.path.basename(path))
+            return False
+        # 气测 LAS 里常见 '#DIV/0!' / '-' 之类的非数值，先统一转数字（非法置 NaN），
+        # 否则画图时 to_numpy(float) 会直接抛 ValueError。
+        for c in df.columns:
+            if c == dcol:
+                continue
+            df[c] = pd.to_numeric(df[c], errors='coerce')
+        if self.data.df is None or len(getattr(self.data, 'depth', [])) == 0:
+            # 当前窗口本来没有数据：直接用这份 LAS
+            self.data.df = df
+            self.data.depth = np.asarray(pd.to_numeric(df[dcol], errors='coerce'),
+                                         dtype=float)
+            self.data.note = '数据来自拖入的 %s' % os.path.basename(path)
+            self._refresh_catalog()
+            self.canvas.set_well_data(self.data)
+            return True
+        src_d = np.asarray(pd.to_numeric(df[dcol], errors='coerce'), dtype=float)
+        order = np.argsort(src_d)
+        src_d = src_d[order]
+        tgt = np.asarray(self.data.depth, dtype=float)
+        added = 0
+        for c in need:
+            if c not in df.columns:
+                continue
+            vals = np.asarray(pd.to_numeric(df[c], errors='coerce'), dtype=float)[order]
+            good = np.isfinite(vals) & np.isfinite(src_d)
+            if good.sum() < 2:
+                continue
+            self.data.df[c] = np.interp(tgt, src_d[good], vals[good])
+            added += 1
+        if not added:
+            self.status.setText('拖入的 %s 没有可用的新通道' % os.path.basename(path))
+            return False
+        self._refresh_catalog()
+        self.canvas.set_well_data(self.data)
+        self.status.setText('已并入 %d 条通道：%s' % (added, os.path.basename(path)))
+        return True
+
+    def _on_tree_double(self, item=None, column=0):
+        ci = self._curve_item_map.get(id(item)) if item is not None else self._current_curve_item()
+        if ci is not None:
+            self._add_curve_to_track(ci, self._current_track_id())
+
+    def _add_selected_to_track(self):
+        item = self._current_curve_item()
+        if item is None:
+            _qg.info('提示', '请先在左侧选中一条曲线', self)
+            return
+        self._add_curve_to_track(item, self._current_track_id())
+
+    def _add_selected_new_track(self):
+        item = self._current_curve_item()
+        if item is None:
+            _qg.info('提示', '请先在左侧选中一条曲线', self)
+            return
+        tid = f'CUSTOM_{len(self.tracks) + 1}'
+        is2d = bool(item and getattr(item, 'is_array', False))
+        self.canvas.add_track(tid, name=(item.label if item and is2d else
+                                         f'自定义道 {len(self.tracks) + 1}'),
+                              width=1.6 if is2d else 1.0,
+                              kind=(item.kind if item and is2d else 'curve'))
+        self.tracks = self.canvas.tracks
+        self._add_curve_to_track(item, tid)
+        self._refresh_track_tree()
+
+    def _add_curve_to_track(self, item: CurveItem, track_id: str):
+        if getattr(item, 'is_array', False):
+            kind = item.kind if item.kind in ('nmr', 'waveform', 'image') else 'nmr'
+            ok = self.canvas.set_array(track_id, item.array_key or item.column, kind=kind)
+            self.tracks = self.canvas.tracks
+            if ok:
+                self._refresh_track_tree()
+                self._update_status(f'已把二维数据「{item.column}」加入 {track_id}')
+            else:
+                self._update_status(f'二维数据「{item.column}」加入失败')
+            return
+        color = suggest_curve_color(self.catalog, item.column)
+        scale = suggest_scale(self.catalog, item.column)
+        # 【R96】变量库里登记的刻度范围 → 直接作为该曲线显示范围（未登记则自动）
+        try:
+            xmin, xmax = vc.variable_range(item.column)
+        except Exception:
+            xmin, xmax = None, None
+        ok = self.canvas.add_curve(track_id, item.column, color=color, scale=scale,
+                                   xmin=xmin, xmax=xmax)
+        self.tracks = self.canvas.tracks
+        if ok:
+            self._refresh_track_tree()
+            self._update_status(f'已把曲线「{item.column}」加入 {track_id}')
+        else:
+            self._update_status(f'曲线「{item.column}」已在 {track_id} 中')
+
+    # ------------------------------------------------------------------
+    # 道与曲线增删
+    # ------------------------------------------------------------------
+    def _remove_selected_curve(self):
+        cur = self.tree_tracks.currentItem()
+        if cur is None:
+            return
+        parent = cur.parent()
+        if parent is None:
+            return
+        track_id = self._track_id_by_tree_item(parent)
+        # 【R110】曲线节点第 0 列存的是**列名**（UserRole），显示名可能带标签，
+        # 删曲线必须按列名删，否则"点了没反应"。
+        column = str(cur.data(0, Qt.UserRole) or '') or cur.text(0)
+        if track_id and self.canvas.remove_curve(track_id, column):
+            self.tracks = self.canvas.tracks
+            self._refresh_track_tree()
+            self._update_status(f'已删除曲线「{column}」')
+
+    def _delete_selected_in_track_tree(self):
+        """Delete 键：选中曲线→删曲线，选中道→删道。"""
+        cur = self.tree_tracks.currentItem()
+        if cur is None:
+            self._update_status('请先在「道与曲线」里选中要删除的曲线或道')
+            return
+        if cur.parent() is None:
+            self._remove_selected_track()
+        else:
+            self._remove_selected_curve()
+
+    def _remove_selected_track(self):
+        cur = self.tree_tracks.currentItem()
+        if cur is None:
+            return
+        if cur.parent() is not None:
+            self._remove_selected_curve()
+            return
+        track_id = self._track_id_by_tree_item(cur)
+        if track_id and self.canvas.remove_track(track_id):
+            self.tracks = self.canvas.tracks
+            self._refresh_track_tree()
+
+    def _edit_selected_curve(self):
+        """【R110】编辑选中曲线：显示名/颜色/线型/刻度类型/左右刻度/填充。"""
+        cur = self.tree_tracks.currentItem()
+        if cur is None or cur.parent() is None:
+            _qg.info('提示', '请先在「道与曲线」里选中一条曲线', self)
+            return
+        track_id = self._track_id_by_tree_item(cur.parent())
+        column = str(cur.data(0, Qt.UserRole) or '') or cur.text(0)
+        self._edit_curve_dialog(track_id, column)
+
+    def _on_header_click(self, track_id: str):
+        """点道头带 → 直接打开该道属性编辑（有曲线先编辑第一条曲线的刻度）。"""
+        t = next((x for x in self.tracks if x.id == track_id), None)
+        if t is None:
+            return
+        # 【R122】点道头即选中该道：随后拖曲线进来不会落到邻近道
+        self._selected_track = track_id
+        self.canvas.set_selected_track(track_id)
+        self._update_status(f'当前目标道：{t.name}')
+        if t.curves:
+            self._edit_curve_dialog(track_id, t.curves[0].column)
+        else:
+            self._edit_track_dialog(track_id)
+
+    # ------------------------------------------------------------------
+    # 【R117】道右键菜单：之前/之后插入道、删除道
+    # ------------------------------------------------------------------
+    _TRACK_MENU_TYPES = (
+        ('常规曲线道', 'curve', 1.0),
+        ('岩性道', 'lithology', 1.2),
+        ('二维数据道（NMR/阵列）', 'nmr', 1.4),
+        ('二维图像道（FMI/成像）', 'image', 1.4),
+        ('气测道', 'gas', 1.0),
+        ('剖面道', 'profile', 1.0),
+        ('解释结论道', 'interpretation', 0.8),
+    )
+
+    def _next_track_id(self) -> str:
+        ids = {t.id for t in self.canvas.tracks}
+        i = 1
+        while f'NEW{i}' in ids:
+            i += 1
+        return f'NEW{i}'
+
+    def _insert_track_at(self, index: int, mode: str, kind: str, label: str,
+                         width: float = 1.0):
+        """在右键道之前/之后插入一条空道（随后可把曲线拖进去）。"""
+        idx = int(index) + (1 if mode == 'after' else 0)
+        tid = self._next_track_id()
+        self.canvas.insert_track(idx, tid, name=label, width=width, kind=kind)
+        # 画布里的 tracks 是插入后的真源；窗口侧同步同一列表
+        self.tracks = self.canvas.tracks
+        self._refresh_track_tree()
+        self._save_layout(silent=True)
+        self._update_status(f'已在第 {idx + 1} 道位置插入「{label}」，可拖曲线进去')
+
+    def _on_track_menu(self, track_id: str, index: int, global_pos):
+        t = next((x for x in self.canvas.tracks if x.id == track_id), None)
+        if t is None:
+            return
+        menu = QMenu(self)
+        for mode, title in (('before', '在此道之前插入道'),
+                            ('after', '在此道之后插入道')):
+            sub = menu.addMenu(title)
+            for label, kind, width in self._TRACK_MENU_TYPES:
+                act = sub.addAction(label)
+                act.triggered.connect(
+                    lambda checked=False, m=mode, k=kind, lb=label, w=width, ix=index:
+                    self._insert_track_at(ix, m, k, lb, w))
+        menu.addSeparator()
+        act_edit = menu.addAction('道属性…（含深度比例尺）' if t.kind == 'depth' else '道属性…')
+        act_edit.triggered.connect(lambda checked=False: self._edit_track_dialog(track_id))
+        menu.addSeparator()
+        act_del = menu.addAction(f'删除此道：{t.name or t.id}')
+        act_del.setEnabled(len(self.canvas.tracks) > 1 and t.kind != 'depth')
+        if t.kind == 'depth':
+            act_del.setText('删除此道（深度道不可删除）')
+        act_del.triggered.connect(lambda checked=False: self._delete_track_by_id(track_id))
+        menu.exec_(global_pos)
+
+    def _delete_track_by_id(self, track_id: str) -> bool:
+        t = next((x for x in self.canvas.tracks if x.id == track_id), None)
+        if t is None:
+            return False
+        if t.kind == 'depth':
+            _qg.info('提示', '深度道用于显示深度刻度，不能删除。', self)
+            return False
+        if len(self.canvas.tracks) <= 1:
+            _qg.info('提示', '至少要保留一道。', self)
+            return False
+        if t.curves and not _qg.yes_no('删除道',
+                                       f'「{t.name or t.id}」里有 {len(t.curves)} 条曲线，'
+                                       '确定整道删除？', self):
+            return False
+        self.canvas.remove_track(track_id)
+        self.tracks = self.canvas.tracks
+        self._refresh_track_tree()
+        self._save_layout(silent=True)
+        self._update_status(f'已删除道「{t.name or t.id}」')
+        return True
+
+    def _edit_curve_dialog(self, track_id: str, column: str) -> bool:
+        t = next((x for x in self.tracks if x.id == track_id), None)
+        if t is None:
+            return False
+        spec = next((c for c in t.curves if c.column == column), None)
+        if spec is None:
+            return False
+        dlg = _CurveEditDialog(self, spec)
+        if dlg.exec_() != QDialog.Accepted:
+            return False
+        dlg.apply_to(spec)
+        self.canvas.set_tracks(self.tracks)
+        self._refresh_track_tree()
+        self._refresh_canvas_header()
+        self._save_layout(silent=True)
+        self._update_status('已更新曲线属性：%s（刻度 %s–%s）'
+                            % (spec.label or spec.column,
+                               '自动' if spec.xmin is None else f'{spec.xmin:g}',
+                               '自动' if spec.xmax is None else f'{spec.xmax:g}'))
+        return True
+
+    def _edit_selected_track(self):
+        """【R110】编辑选中道：道名/宽度/网格。"""
+        cur = self.tree_tracks.currentItem()
+        if cur is None:
+            _qg.info('提示', '请先在「道与曲线」里选中一条道', self)
+            return
+        self._edit_track_dialog(self._track_id_by_tree_item(cur.parent() or cur))
+
+    def _edit_track_dialog(self, track_id: str):
+        """按 track_id 打开道属性（道头单击/树双击/深度道标题都走这里）。"""
+        t = next((x for x in self.tracks if x.id == track_id), None)
+        if t is None:
+            return
+        dlg = _TrackEditDialog(self, t)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        dlg.apply_to(t)
+        self.canvas.set_tracks(self.tracks)
+        self._refresh_track_tree()
+        self._save_layout(silent=True)
+        if t.kind == 'depth':
+            du = (getattr(self.data, 'depth_unit', 'm') or 'm').lower()
+            den = float(getattr(t, 'depth_scale_den', 0) or 0) or (240 if du in ('ft', '英尺') else 200)
+            step = float(getattr(t, 'depth_step', 0) or 0)
+            self._update_status('已更新深度道属性：%s｜1:%g｜刻度间距 %s'
+                                % (t.name, den, f'{step:g}' if step > 0 else '自动'))
+        else:
+            self._update_status('已更新道属性：%s（宽度 %g）' % (t.name, t.width))
+
+    def _move_track(self, delta: int):
+        cur = self.tree_tracks.currentItem()
+        if cur is None or cur.parent() is not None:
+            return
+        track_id = self._track_id_by_tree_item(cur)
+        idx = next((i for i, t in enumerate(self.tracks) if t.id == track_id), -1)
+        j = idx + delta
+        if idx < 0 or j < 0 or j >= len(self.tracks):
+            return
+        self.tracks[idx], self.tracks[j] = self.tracks[j], self.tracks[idx]
+        self.canvas.set_tracks(self.tracks)
+        self._refresh_track_tree()
+
+    def _on_track_current(self, cur, _prev=None):
+        """【R122】单击道/曲线 → 立即把它所在道设为当前目标道。"""
+        if cur is None:
+            return
+        track_id = self._track_id_by_tree_item(cur)
+        if not track_id:
+            return
+        if track_id == self._selected_track:
+            self.canvas.set_selected_track(track_id)
+            return
+        self._selected_track = track_id
+        t = next((x for x in self.tracks if x.id == track_id), None)
+        self.canvas.set_selected_track(track_id)
+        if t is not None:
+            self._update_status(f'当前目标道：{t.name}（拖入曲线/加入当前道都进这一道）')
+
+    def _on_track_double(self, item=None, column=0):
+        """双击道名 → 选为当前目标道；双击曲线 → 【R110】直接编辑其刻度/颜色。"""
+        cur = item if item is not None else self.tree_tracks.currentItem()
+        if cur is None:
+            return
+        if cur.parent() is not None:
+            track_id = self._track_id_by_tree_item(cur.parent())
+            col = str(cur.data(0, Qt.UserRole) or '') or cur.text(0)
+            self._edit_curve_dialog(track_id, col)
+            return
+        self._selected_track = self._track_id_by_tree_item(cur)
+        self.canvas.set_selected_track(self._selected_track)
+        self._on_track_current(cur)
+
+    def _track_id_by_tree_item(self, item) -> str:
+        if item is None:
+            return ''
+        tid = item.data(0, Qt.UserRole)
+        if tid:
+            return str(tid)
+        parent = item.parent()
+        if parent is not None:
+            return str(parent.data(0, Qt.UserRole) or '')
+        return ''
+
+    # ------------------------------------------------------------------
+    # 图头编辑
+    # ------------------------------------------------------------------
+    def _clear_header_panel(self):
+        lay = self.header_frame.layout()
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _refresh_header_panel(self):
+        self._clear_header_panel()
+        lay = self.header_frame.layout()
+        fields = load_header_fields(self.data.info)
+        if not fields:
+            lay.addWidget(QLabel('（未找到井信息文件）'))
+            return
+        last_section = None
+        for f in fields:
+            if f.section != last_section:
+                last_section = f.section
+                sec = QLabel(f.section)
+                sec.setStyleSheet('font-weight: bold; color: #1f4e79;')
+                lay.addWidget(sec)
+            row = QHBoxLayout()
+            lab = QLabel(f.label)
+            lab.setFixedWidth(110)
+            ed = QLineEdit(str(f.value))
+            ed.editingFinished.connect(
+                lambda ed=ed, fld=f: self._on_header_edit(fld, ed))
+            row.addWidget(lab)
+            row.addWidget(ed, 1)
+            lay.addLayout(row)
+        lay.addStretch(1)
+
+    def _on_header_edit(self, field: HeaderField, edit: QLineEdit):
+        if self._suspend_save:
+            return
+        value = edit.text()
+        if value == field.value:
+            return
+        field.value = value
+        if self.info_path and save_header_field(self.info_path, field.section,
+                                                     field.key, value):
+            self.data.info = flatten_info(self.data.info)
+            self.data.info = _reload_info(self.info_path) or self.data.info
+            self._refresh_canvas_header()
+            self._update_status(f'图头已更新：{field.label}')
+
+    # ------------------------------------------------------------------
+    # 读值 / 状态
+    # ------------------------------------------------------------------
+    def _on_cursor(self, depth: float, values: dict):
+        unit = self.data.depth_unit or 'm'
+        self.var_cursor.setText(f'深度游标：{depth:.2f} {unit}')
+        self.tree_read.clear()
+        for k, v in sorted(values.items()):
+            if k == '深度':
+                continue
+            it = QTreeWidgetItem([k, f'{v:.4g}' if isinstance(v, float) else str(v)])
+            self.tree_read.addTopLevelItem(it)
+        # 【R110】画布下方常驻读值条：只显示当前道/目录里实际画着的曲线，紧凑一行
+        shown_cols = []
+        for t in self.tracks:
+            shown_cols.extend(c.column for c in t.curves)
+        parts = [f'深度 {depth:.2f} {unit}']
+        for k in sorted(values):
+            if k == '深度' or k not in shown_cols:
+                continue
+            v = values[k]
+            parts.append(f'{k}={v:.4g}' if isinstance(v, float) else f'{k}={v}')
+        if len(parts) == 1:
+            parts.append('（无曲线）')
+        self.readout.setText('   '.join(parts))
+
+    def _on_range(self, top: float, bottom: float):
+        self.var_top.setText(f'{top:.1f}')
+        self.var_bottom.setText(f'{bottom:.1f}')
+        self._sync_hscroll()
+        # 【R110】同步右侧滚动条（值 0=井顶、1000=井底；滑块长度=视窗占比）
+        try:
+            ft, fb, _t, _b = self.canvas.view_state()
+            full = max(fb - ft, 1e-9)
+            span = max(bottom - top, 1e-9)
+            self.vscroll.blockSignals(True)
+            page = max(int(1000 * min(span / full, 1.0)), 1)
+            self.vscroll.setPageStep(page)
+            maxv = max(1000 - page, 0)
+            self.vscroll.setRange(0, maxv)
+            slid = max(full - span, 1e-9)
+            pos = int(maxv * min(max((top - ft) / slid, 0.0), 1.0))
+            self.vscroll.setValue(min(pos, maxv))
+            self.vscroll.blockSignals(False)
+        except Exception:
+            pass
+
+    def _sync_hscroll(self):
+        """横向滚动条 ↔ 画布横向偏移（放大倍数=1 时禁用）。"""
+        try:
+            z, hs, maxs = self.canvas.hstate()
+            self.hscroll.blockSignals(True)
+            page = max(int(1000.0 / max(z, 1e-9)), 1)
+            maxv = max(1000 - page, 0)
+            self.hscroll.setPageStep(page)
+            self.hscroll.setRange(0, maxv)
+            if maxs > 1e-9 and maxv > 0:
+                self.hscroll.setValue(int(maxv * min(max(hs / maxs, 0.0), 1.0)))
+            else:
+                self.hscroll.setValue(0)
+            self.hscroll.blockSignals(False)
+        except Exception:
+            pass
+
+    def _on_hscroll(self, value: int):
+        """横向滚动条 → 画布横向偏移（与 Shift+滚轮、左右拖同源）。"""
+        try:
+            z, hs, maxs = self.canvas.hstate()
+            maxv = max(self.hscroll.maximum(), 1)
+            self.canvas.set_hshift(maxs * (value / float(maxv)) if maxv else 0.0)
+        except Exception:
+            pass
+
+    def _on_hzoom(self, z: float):
+        self._sync_hscroll()
+        self._update_status(f'横向显示：{z:g} 倍（>1 可左右拖/Shift+滚轮）')
+
+    def _hzoom_step(self, factor: float):
+        self.canvas.set_hzoom(self.canvas.hzoom * float(factor))
+
+    def _vzoom_step(self, factor: float):
+        """【R114】纵向缩放（以当前视窗中心为锚）：<1 放大、>1 缩小。"""
+        c = self.canvas
+        ft, fb, top, bottom = c.view_state()
+        full = max(fb - ft, 1e-9)
+        span = max(bottom - top, 1e-9)
+        new_span = max(MIN_SPAN, min(span * float(factor), full))
+        mid = (top + bottom) / 2.0
+        c.set_depth_range(mid - new_span / 2.0, mid + new_span / 2.0)
+        self._refresh_canvas_header()
+
+    def _hzoom_fit(self):
+        self.canvas.hshift = 0.0
+        self.canvas.set_hzoom(1.0)
+
+    def _on_scrollbar(self, value: int):
+        """滚动条位置 → 深度窗口（与滚轮完全同源，拖动即滚动）。"""
+        try:
+            ft, fb, top, bottom = self.canvas.view_state()
+            span = max(bottom - top, 1e-9)
+            full = max(fb - ft, 1e-9)
+            maxv = max(self.vscroll.maximum(), 1)
+            top_new = ft + max(full - span, 0.0) * (value / float(maxv))
+            top_new = min(max(top_new, ft), max(fb - span, ft))
+            self.canvas.set_depth_range(top_new, top_new + span)
+            self._refresh_canvas_header()
+        except Exception:
+            pass
+
+    def _set_shape_mode(self, mode: str):
+        """标注模式互斥切换（再点一次同一按钮=退出标注）。"""
+        cur = self.canvas.shape_mode
+        new_mode = '' if cur == mode else mode
+        self.canvas.set_shape_mode(new_mode)
+        for b, m in ((self.btn_shape_rect, 'rect'),
+                     (self.btn_shape_line, 'line'),
+                     (self.btn_shape_poly, 'poly')):
+            b.setChecked(bool(new_mode == m))
+        tips = {'rect': '矩形：在图上按住左键拖出矩形',
+                'line': '直线：在图上按住左键拖出一条线',
+                'poly': '多边形：逐点单击，双击闭合'}
+        self._update_status(tips.get(new_mode, '标注已退出（浏览模式）'))
+
+    def _undo_shape(self):
+        self.canvas.undo_shape()
+        self._update_status('已删除最后一个标注')
+
+    def _clear_shapes(self):
+        self.canvas.clear_shapes()
+        self._update_status('已清除全部标注')
+
+    def _on_shapes_changed(self):
+        """形状变化后自动保存布局（有产物目录时），避免下次打开丢标注。"""
+        try:
+            if self._suspend_save:
+                return
+            self._save_layout(silent=True)
+        except Exception:
+            pass
+
+    def _update_status(self, msg: str = ''):
+        if msg:
+            self.status.setText(msg)
+            return
+        n_curve = sum(len(t.curves) for t in self.tracks)
+        rows = len(self.data.depth) if self.data.depth is not None else 0
+        self.status.setText(
+            f'井：{self.well_name}｜道 {len(self.tracks)} 条 / 曲线 {n_curve} 条｜'
+            f'数据 {rows} 行｜曲线目录 {len(self.catalog)} 条｜'
+            f'数据源 {self.data.origin or "无"}'
+            + (f'｜{self.data.note}' if self.data.note else ''))
+
+    # ------------------------------------------------------------------
+    # 视图控制 / 导出 / 布局持久化
+    # ------------------------------------------------------------------
+    def _apply_depth_range(self):
+        try:
+            top = float(self.var_top.text())
+            bottom = float(self.var_bottom.text())
+        except (TypeError, ValueError):
+            return
+        self.canvas.set_depth_range(top, bottom)
+        self._refresh_canvas_header()
+
+    def _reset_view(self):
+        self.canvas.reset_view()
+        self._refresh_canvas_header()
+
+    def _export_image(self):
+        """【R110】按扩展名导出多种格式：PNG / PDF / SVG / JPEG / TIFF / EPS。
+
+        SVG 是矢量可再编辑；PDF 适合归档打印；TIFF 供排版；PNG/JPEG 供汇报。
+        保存目录默认井产物目录（与快速图/综合图同一处）。
+        """
+        filters = ('图像 (*.png *.pdf *.svg *.jpg *.jpeg *.tif *.tiff *.eps);;'
+                   'PNG (*.png);;PDF (*.pdf);;SVG 矢量 (*.svg);;'
+                   'JPEG (*.jpg *.jpeg);;TIFF (*.tif *.tiff);;EPS (*.eps)')
+        init = os.path.join(self.out_dir or '',
+                            f'{self.well_name}_logvis.png') if self.out_dir else ''
+        path, chosen = QFileDialog.getSaveFileName(
+            self, '导出图像（按扩展名决定格式）', init, filters)
+        if not path:
+            return
+        ext = os.path.splitext(path)[1].lower()
+        if not ext:
+            # 用户没写扩展名 → 按所选过滤器补一个
+            guess = {'PDF': '.pdf', 'SVG': '.svg', 'JPEG': '.jpg',
+                     'TIFF': '.tif', 'EPS': '.eps'}.get(
+                         (chosen or '').split(' ')[0].upper(), '.png')
+            path += guess
+        if self.canvas.export(path, dpi=220):
+            self._update_status(f'已导出：{path}')
+        else:
+            self._update_status(f'导出失败（格式可能不支持）：{path}')
+
+    def _export_png(self):
+        path = _qg.save_file(title='导出 PNG', defaultextension='.png',
+                             initialfile=f'{self.well_name}_logvis.png', parent=self)
+        if path and self.canvas.export(path):
+            self._update_status(f'已导出：{path}')
+
+    def _export_pdf(self):
+        path = _qg.save_file(title='导出 PDF', defaultextension='.pdf',
+                             initialfile=f'{self.well_name}_logvis.pdf', parent=self)
+        if path and self.canvas.export(path):
+            self._update_status(f'已导出：{path}')
+
+    def _layout_path(self) -> str:
+        if not self.out_dir:
+            return ''
+        return os.path.join(self.out_dir, f'{self.well_name}{LAYOUT_FILE_SUFFIX}')
+
+    # ------------------------------------------------------------------
+    # 【R91】模板库：新建 / 打开 / 保存 / 另存为（跨井可复用的道布局）
+    # ------------------------------------------------------------------
+    def _refresh_template_combo(self, keep: str = ''):
+        """模板下拉刷新为库里现有模板；keep 优先选中。"""
+        self.cmb_template.blockSignals(True)
+        self.cmb_template.clear()
+        self.cmb_template.addItems(list_logvis_templates())
+        if keep:
+            self.cmb_template.setCurrentText(keep)
+        self.cmb_template.blockSignals(False)
+
+    def _template_name(self) -> str:
+        return (self.cmb_template.currentText() or '').strip()
+
+    def new_template(self):
+        """新建空白模板：清成单条空道，拖入曲线开始布局。"""
+        self.canvas.set_tracks([])
+        tid = 'CUSTOM_1'
+        self.canvas.add_track(tid, name='道 1', width=1.0, kind='curve')
+        self.tracks = self.canvas.tracks
+        self._refresh_track_tree()
+        self.cmb_template.setCurrentText('')
+        self._update_status('已新建空白模板：拖入曲线 / 双击目录曲线开始布局，'
+                            '在「模板」框输入名字后保存')
+
+    def open_template(self):
+        """载入「模板」框选中的模板（无弹窗，名字取输入框）。"""
+        name = self._template_name()
+        if not name:
+            self._update_status('请先在「模板」下拉选择或输入模板名')
+            return False
+        path = logvis_template_path(name)
+        if not path or not os.path.exists(path):
+            self._update_status(f'模板不存在：{name}（下拉里是已有模板）')
+            return False
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            tracks = tracks_from_dicts(data.get('tracks'))
+        except Exception as e:
+            self._update_status(f'模板载入失败：{e}')
+            return False
+        if not tracks:
+            self._update_status(f'模板「{name}」没有道定义')
+            return False
+        self.tracks = tracks
+        self.canvas.set_tracks(tracks)
+        self._refresh_track_tree()
+        self._update_status(f'已载入模板「{name}」（{len(tracks)} 道）——'
+                            '曲线名与当前井数据匹配的道会自动成图')
+        return True
+
+    def _save_template_to(self, name: str) -> bool:
+        """把当前道布局写入模板库（覆盖式）。"""
+        name = (name or '').strip()
+        if not name:
+            self._update_status('请先在「模板」框输入模板名再保存')
+            return False
+        if not self.tracks or not any(t.curves for t in self.tracks):
+            self._update_status('当前图没有任何曲线，先拖入曲线再保存模板')
+            return False
+        path = logvis_template_path(name)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump({'name': name, 'kind': self.kind,
+                           'tracks': [t.to_dict() for t in self.tracks]},
+                          f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            self._update_status(f'模板保存失败：{e}')
+            return False
+        self._refresh_template_combo(keep=name)
+        self._update_status(f'模板已保存：{name}（{len(self.tracks)} 道，'
+                            '任意井打开交互绘图后可从下拉载入）')
+        return True
+
+    def save_template(self, name: str = '') -> bool:
+        """保存模板：写入指定名字（空 = 「模板」框当前名字，已有则覆盖）。"""
+        return self._save_template_to(name or self._template_name())
+
+    def save_template_as(self):
+        """另存为模板：必须是一个**新**名字（已存在则提示用保存覆盖）。"""
+        name = self._template_name()
+        if not name:
+            self._update_status('请在「模板」框输入新模板名再另存')
+            return
+        if os.path.exists(logvis_template_path(name)):
+            self._update_status(f'模板「{name}」已存在——直接点「保存模板」覆盖，'
+                                '另存请换一个名字')
+            return
+        self._save_template_to(name)
+
+    def export_to(self, path: str) -> bool:
+        """保存图形到指定路径（供主界面功能页「保存图形」直接落盘，无对话框）。"""
+        try:
+            ok = self.canvas.export(path)
+        except Exception as e:
+            self._update_status(f'导出失败：{e}')
+            return False
+        if ok:
+            self._update_status(f'已保存图形：{path}')
+        return ok
+
+    def add_column(self, column: str, track_id: str = '') -> bool:
+        """外部拖入 / 双击入口：把列加入指定道（空 = 当前道），按族自动选绘图方式。"""
+        self._on_drop(column, track_id)
+        return True
+
+    def _save_layout(self, silent: bool = False):
+        path = self._layout_path()
+        if not path:
+            if not silent:
+                _qg.info('提示', '该井没有产物目录，无法保存布局', self)
+            return
+        data = {
+            'well_name': self.well_name,
+            'kind': self.kind,
+            'tracks': [t.to_dict() for t in self.tracks],
+            # 【R122】独立图头随布局保存；换模板/道布局不覆盖它
+            'header': (self.header_block.to_dict()
+                       if getattr(self, 'header_block', None) is not None else {}),
+            # 【R125】页脚=道头区复制，只存开关
+            'footer': (self.footer_block.to_dict()
+                       if getattr(self, 'footer_block', None) is not None else {}),
+            # 【R135】网格设置随布局保存（深度间隔/等分数/开关）
+            'grid': (self.grid_spec.to_dict()
+                     if getattr(self, 'grid_spec', None) is not None else {}),
+            # 【R110】标注形状随布局保存：重新打开仍是同一张"做过标记的图"
+            'shapes': [dict(s) for s in (self.canvas.shapes or [])],
+        }
+        try:
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            if not silent:
+                self._update_status(f'布局已保存：{path}')
+        except Exception as e:
+            if not silent:
+                _qg.error('保存失败', str(e), self)
+
+    def _load_saved_layout(self):
+        path = self._layout_path()
+        if not path or not os.path.exists(path):
+            _qg.info('提示', '没有找到保存的布局', self)
+            return
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except Exception as e:
+            _qg.error('读取失败', str(e), self)
+            return
+        tracks = tracks_from_dicts(data.get('tracks'))
+        if tracks:
+            self.tracks = tracks
+            ftr = data.get('footer')
+            if isinstance(ftr, dict):
+                self.footer_block = FooterBlockSpec.from_dict(ftr)
+            self.canvas.footer_block = self.footer_block
+            grd = data.get('grid')
+            if isinstance(grd, dict):
+                self.grid_spec = GridSpec.from_dict(grd)
+            self.canvas.grid_spec = self.grid_spec
+            self.canvas.set_tracks(tracks)
+            hdr = data.get('header')
+            if isinstance(hdr, dict):
+                self.header_block = HeaderBlockSpec.from_dict(hdr)
+                self.canvas.set_header_block(self.header_block)
+                self._sync_header_editor()
+            self._sync_footer_editor()
+            self._sync_grid_editor()
+            self.canvas.shapes = [dict(x) for x in (data.get('shapes') or [])
+                                  if isinstance(x, dict)]
+            self._refresh_track_tree()
+            self._update_status('已载入保存的布局')
+
+
+# --------------------------------------------------------------------------
+# 辅助
+# --------------------------------------------------------------------------
+
+def _any_col(cols: list[str], names: list[str]) -> bool:
+    upper = {str(c).upper() for c in cols}
+    return any(n.upper() in upper for n in names)
+
+
+def _ad_hoc_curve_item(column: str) -> CurveItem | None:
+    """【R91】目录未收录的列 → 按变量库语义现场构造目录条目。
+
+    项目树 / 外部拖入的列名不保证已进目录（如被 muted 过滤的辅助列），
+    这里按 classify 结果兜底构造，保证拖入即按族自动成图；内部列返回 None。
+    """
+    if not column:
+        return None
+    info = pm.classify_variable(str(column))
+    if info.get('kind') == 'internal' or info.get('color') == 'muted':
+        return None
+    # 深度轴不是曲线（与 build_catalog 跳过 MD 同口径）
+    if info.get('group_id') == 'DEPTH' or str(column).upper() in ('MD', 'DEPTH'):
+        return None
+    scale = info.get('scale') or 'linear'
+    return CurveItem(
+        column=str(column), label=str(column),
+        family=info.get('group') or '未分类',
+        branch=info.get('family') or str(column),
+        unit=info.get('unit') or '',
+        scale=scale,
+        kind='qualitative' if scale in ('qualitative', 'flag') else 'curve',
+        draw_mode=info.get('draw_mode') or 'linear',
+        legend_id=info.get('legend_id') or '',
+        status='ok', source='项目树')
+
+
+def _reload_info(path: str):
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, 'r', encoding='utf-8-sig') as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def open_logview(master, well_name: str, out_dir: str = '', source_dir: str = '',
+                 las_file: str = '', kind: str = 'qlpt') -> LogViewWindow:
+    """从项目工作台调起交互绘图窗口。
+
+    【R83】Qt 窗口需显式 show()（tkinter 的 Toplevel 创建即可见）。
+    """
+    win = LogViewWindow(master, well_name, out_dir=out_dir, source_dir=source_dir,
+                        las_file=las_file, kind=kind)
+    win.show()
+    win.raise_()
+    win.activateWindow()
+    return win
+
+
+
+
+
+
+

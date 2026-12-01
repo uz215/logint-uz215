@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
-"""项目浏览器 GUI：Project → Well → Dataset → Variable 四层树。
+"""项目工作台 GUI（唯一入口）：Project → Well → Dataset → Variable 四层树。
 
-借鉴 Techlog 2019.2 的 Project Browser 交互范式（官方帮助
-"Project browser" / "Techlog windows" / "Properties window"），
-在 logInt 的 tkinter 技术栈上落地：
+借鉴 Techlog 的窗口分区范式，R86 起整理为：
 
+  顶部功能区             —— 数据功能（加载/清洗/质检/导入/导出）、
+                             解释处理（快速/综合/气测/核磁/电成像/交互绘图）、项目级批量
   左侧 Project browser   —— 四层树 + 过滤 + 分组 + 搜索
-  右侧 Properties window —— 选中对象的属性（分页签式分区）
-  底部 Output window     —— 操作消息与错误（对应 Techlog Output window）
+  右侧 Properties/功能   —— 属性页（选中对象）+ 功能页（各功能独立面板与输入行）
+  底部 Output window     —— 作业日志、数据操作结果与错误
+
+所有处理作业的输入都在「功能」页内完成（下拉来自数据加载扫描，或直接粘贴路径），
+不再弹文件对话框；气测/核磁/电成像走独立子进程 CLI，见 logsys/process_cli.py。
 
 Techlog 语义对齐：
   - 数据集图标区分类型（连续曲线集/层段表/成果LAS/图件/元信息）；
@@ -33,15 +36,40 @@ import argparse
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+import time
 
+# 【R92】进程最早处预导入 PyMuPDF：必须在 PyQt5 / matplotlib 之前加载，
+# 否则 onnxruntime C 扩展与 Qt DLL 冲突会 access violation（见 fitz_safe）。
+# logInt.py 入口已预加载，这里再兜一层，保证 `python -m logsys.project_browser`
+# 直接启动也不会崩。
+try:
+    from logsys.fitz_safe import preload as _fitz_preload  # noqa: E402
+    _fitz_preload()
+except Exception:
+    pass
+
+from PyQt5.QtCore import Qt, QTimer, QMimeData
+from PyQt5.QtGui import QColor, QCursor, QFont, QKeySequence, QDrag
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton,
+    QLineEdit, QComboBox, QCheckBox, QVBoxLayout, QHBoxLayout,
+    QMenu, QAction, QListWidget, QListWidgetItem, QAbstractItemView,
+    QTextEdit, QShortcut, QTabWidget, QSizePolicy, QToolButton,
+    QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView,
+    QDialog, QMessageBox, QColorDialog, QInputDialog,
+)
+
+from logsys import qtgui as _qg
+from logsys import qtcompat as _qc
 from logsys import project_config as pcfg
 from logsys import project_job as pjob
 from logsys import project_model as pm
+from logsys import data_ops as dop
+from logsys import variable_catalog as vc
 
 # 配色（与 logInt 现有界面一致：主色 #1a5c9e）
 C_BG = '#f5f6f8'
@@ -69,11 +97,21 @@ ICON_MAP = {
     'point':    '▪',   # 点数据集
     'log':      '▦',   # 成果 LAS
     'source':   '⊞',   # 原始测井 LAS（源）
+    'gas':      '◈',   # 气测原始数据（GasAv / GasConv / 气测表）
+    'masterlog': '☷',  # 录井图（唯一）
+    'test':     '⚑',   # 测试 / 试油数据（唯一）
+    'nmr':      '≋',   # 核磁数据
+    'fmi':      '▩',   # 电成像
+    'config':   '⚙',   # 出图配置
+    'doc':      '📄',  # 基础资料（可多条）
     'table':    '▥',   # 层段表
     'meta':     '☰',   # 元信息
     'image':    '▣',   # 图件
     'report':   '✎',   # 报告
 }
+
+#: 「曲线」汇总节点最多列出的变量条数（超出只提示，不逐条插入，防刷新卡顿）
+BASKET_CAP = 400
 
 #: 井状态图标（Techlog 用图标区分井状态）
 STATUS_ICON = {'complete': '✓', 'partial': '◐', 'pending': '◔', 'empty': '○'}
@@ -83,6 +121,315 @@ NO_SOURCE_MARK = ' ⚠'
 
 #: 状态 → 树节点标签色（浅色主题）
 STATUS_TAG = {'ok': '#1d7a3e', 'warn': '#b8860b', 'error': '#b00020', 'muted': '#8a8f98'}
+
+
+class _StreamToLog:
+    """【R90】Python 级 stdout/stderr → 界面输出区。
+
+    项目工作台是唯一界面：主进程内一切执行信息（print、logging 控制台流、
+    库警告）都改道这里，经作业队列交给 GUI 线程写入 Output window，
+    控制台不再出现执行信息。任意线程可安全调用 write()。
+    """
+
+    #: 测试/冒烟需要看控制台时置 True（把内容同时镜像回原控制台流）
+    mirror_console = False
+
+    def __init__(self, browser: 'ProjectBrowser', stream=None):
+        self._browser = browser
+        self._stream = stream          # 原流，仅用于 flush 透传 / 恢复 / 镜像
+        self._buf = ''
+        self._guard = False
+
+    def write(self, text):
+        if not text:
+            return 0
+        if self._guard:
+            # 输出区自身触发打印（理论上不该发生）时直接丢弃，防递归
+            return len(text)
+        self._buf += text
+        lines = self._split_lines()   # 完整行弹出，不完整行留在缓冲区
+        if self._stream is not None and _StreamToLog.mirror_console:
+            try:
+                self._stream.write(text)
+            except Exception:
+                pass
+        for ln in lines:
+            ln = ln.strip()
+            if ln:
+                self._browser.post_log(ln)
+        return len(text)
+
+    def _split_lines(self):
+        """弹出缓冲区里的完整行，返回行列表；不完整行留在缓冲区。"""
+        out = []
+        while '\n' in self._buf:
+            ln, self._buf = self._buf.split('\n', 1)
+            out.append(ln)
+        return out
+
+    def flush(self):
+        try:
+            if self._stream is not None:
+                self._stream.flush()
+        except Exception:
+            pass
+
+    def isatty(self):
+        return False
+
+    # 供 print 的 file= 参数与个别库探测兼容的最小属性集
+    @property
+    def encoding(self):
+        return getattr(self._stream, 'encoding', 'utf-8')
+
+    @property
+    def name(self):
+        return '<gui-output>'
+
+    def fileno(self):
+        raise IOError('GUI 输出流没有底层文件描述符')
+
+
+def _fmt_num(v) -> str:
+    """数值 → 表格显示串（0.5 → '0.5'，100 → '100'）。"""
+    try:
+        return '%g' % float(v)
+    except (TypeError, ValueError):
+        return str(v if v is not None else '')
+
+
+def _num_or_none(s):
+    """表格串 → 数值或 None（空 / 非法一律 None）。"""
+    t = str(s or '').strip().replace('，', ',')
+    if not t:
+        return None
+    try:
+        f = float(t)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and f not in (float('inf'), float('-inf')) else None
+
+
+class _EditInfoDialog(QDialog):
+    """【R97】井信息编辑器：直接改 ``<井名>info.json``（图头/井信息同一份源）。
+
+    表格三列 = 分组 / 字段 / 值，对应 json 的 ``{分组: {字段: 值}}``。
+    `_meta` 段不参与编辑（保留原样）；值能解析成数字/布尔/数组就按原类型写回。
+    """
+
+    def __init__(self, parent, path: str, well: str, template: str = ''):
+        super().__init__(parent)
+        self.setWindowTitle('编辑井信息 —— %s' % well)
+        self.resize(760, 560)
+        self.path = path
+        self.well = well
+        self._raw: dict = {}
+
+        lay = QVBoxLayout(self)
+        tip = QLabel('文件：%s' % (path or '（未定）'))
+        tip.setStyleSheet('color: #666; font-size: 9pt;')
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+        lay.addWidget(QLabel('分组 / 字段 / 值 —— 保存后即写回该井 info.json，图头与井信息页同步生效'))
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(['分组（如 井信息 / 图表标题）', '字段', '值'])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        lay.addWidget(self.table, 1)
+
+        row = QHBoxLayout()
+        for label, slot in (('新增行', self.add_row), ('删除选中行', self.del_row)):
+            b = QPushButton(label)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        row.addStretch(1)
+        b_ok = QPushButton('保存并写回')
+        b_ok.clicked.connect(self._save)
+        b_cancel = QPushButton('取消')
+        b_cancel.clicked.connect(self.reject)
+        row.addWidget(b_ok)
+        row.addWidget(b_cancel)
+        lay.addLayout(row)
+
+        self._load(template)
+
+    def _load(self, template: str):
+        src = self.path if self.path and os.path.isfile(self.path) else template
+        self._from_template = bool(src) and src != self.path
+        if src and os.path.isfile(src):
+            try:
+                self._raw = json.load(open(src, encoding='utf-8'))
+            except Exception as e:
+                self._raw = {}
+                print('井信息读取失败：%s' % e)
+        if not isinstance(self._raw, dict):
+            self._raw = {}
+        self._raw.setdefault('_meta', {'well': self.well})
+        for section, val in list(self._raw.items()):
+            if section.startswith('_') or not isinstance(val, dict):
+                continue
+            for k, v in val.items():
+                self._append(section, k, v)
+
+    def _append(self, section: str, key: str, value):
+        r = self.table.rowCount()
+        self.table.insertRow(r)
+        self.table.setItem(r, 0, QTableWidgetItem(str(section)))
+        self.table.setItem(r, 1, QTableWidgetItem(str(key)))
+        if isinstance(value, str):
+            text = value
+        else:
+            text = json.dumps(value, ensure_ascii=False)
+        self.table.setItem(r, 2, QTableWidgetItem(text))
+
+    def add_row(self):
+        r = self.table.rowCount()
+        self.table.insertRow(r)
+        for c in range(3):
+            self.table.setItem(r, c, QTableWidgetItem(''))
+        self.table.setCurrentCell(r, 0)
+
+    def del_row(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
+        for r in rows:
+            self.table.removeRow(r)
+
+    @staticmethod
+    def _coerce(text: str):
+        """值字符串 → 尽量还原原始类型。"""
+        t = str(text or '').strip()
+        if not t:
+            return ''
+        try:
+            return json.loads(t)
+        except Exception:
+            return str(text)
+
+    def _save(self):
+        if not self.path:
+            QMessageBox.warning(self, '保存失败', '该井没有产物目录，无法写回 info.json')
+            return
+        raw = dict(self._raw)
+        for section in [s for s in raw if not s.startswith('_')]:
+            raw.pop(section, None)
+        meta = raw.get('_meta')
+        if not isinstance(meta, dict):
+            meta = {}
+        meta.setdefault('well', self.well)
+        meta['well'] = self.well    # 井名以本井节点为准（模板/复制来的文件也能纠正）
+        raw['_meta'] = meta
+        for r in range(self.table.rowCount()):
+            section = (self.table.item(r, 0).text() if self.table.item(r, 0) else '').strip()
+            key = (self.table.item(r, 1).text() if self.table.item(r, 1) else '').strip()
+            if not section or not key:
+                continue
+            raw.setdefault(section, {})
+            if not isinstance(raw[section], dict):
+                raw[section] = {}
+            raw[section][key] = self._coerce(
+                self.table.item(r, 2).text() if self.table.item(r, 2) else '')
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        if os.path.isfile(self.path):
+            try:
+                stamp = time.strftime('%Y%m%d_%H%M%S')
+                shutil.copy2(self.path, self.path + '.bak-%s' % stamp)
+            except Exception as e:
+                print('井信息备份失败（继续保存）：%s' % e)
+        try:
+            with open(self.path, 'w', encoding='utf-8') as f:
+                json.dump(raw, f, ensure_ascii=False, indent=2)
+                f.write('\n')
+        except Exception as e:
+            QMessageBox.critical(self, '保存失败', str(e))
+            return
+        self.accept()
+
+
+#: 【R91】曲线节点在树项里的 UserRole 槽位（存列名，供拖拽 / 双击取用）
+TREE_COLUMN_ROLE = Qt.UserRole + 200
+#: 【R94】数据集节点槽位（存 JSON：{well, path, dtype, columns}，供整份数据拖入绘图）
+TREE_DATASET_ROLE = Qt.UserRole + 201
+
+
+class _ProjectTree(_qc.TreeViewCompat):
+    """项目树：支持把「曲线」节点以 logvis 协议拖进交互绘图窗口（R91）。
+
+    只有挂了 TREE_COLUMN_ROLE（列名）的节点可拖；mime 载荷与
+    logvis._CurveTreeWidget / TrackCanvas 的约定完全一致
+    （``application/x-logvis-curve`` = 列名 utf-8），因此拖进
+    交互绘图画布即自动按族成图（数值曲线 / 岩性色块道 / 二维谱）。
+
+    【R94】**数据集节点**（测井 LAS / 气测 / 录井图…）也可拖：
+    载荷 ``application/x-logint-dataset`` = JSON，画布收到后若该文件通道
+    不在已载入数据里，会自动读该文件并按深度插值合并，再逐条加入道。
+    """
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.setDragEnabled(True)
+        self.setDragDropMode(QAbstractItemView.DragOnly)
+        self.setDefaultDropAction(Qt.CopyAction)
+
+    def startDrag(self, supportedActions):
+        item = self.currentItem()
+        if item is None:
+            return
+        col = item.data(0, TREE_COLUMN_ROLE)
+        ds_json = item.data(0, TREE_DATASET_ROLE)
+        if col:
+            md = QMimeData()
+            md.setData('application/x-logvis-curve', str(col).encode('utf-8'))
+            drag = QDrag(self)
+            drag.setMimeData(md)
+            drag.exec(Qt.CopyAction)
+            return
+        if ds_json:
+            md = QMimeData()
+            md.setText(str(ds_json))
+            md.setData('application/x-logint-dataset', str(ds_json).encode('utf-8'))
+            drag = QDrag(self)
+            drag.setMimeData(md)
+            drag.exec(Qt.CopyAction)
+
+
+class _ColorCell(QPushButton):
+    """【R114】变量库颜色单元格：点开系统色板（QColorDialog）选色，不写代码。"""
+
+    def __init__(self, color: str = '#1f77b4', parent=None):
+        super().__init__(parent)
+        self._color = str(color or '#1f77b4')
+        self.setFixedHeight(24)
+        self.setCursor(Qt.PointingHandCursor)
+        self.clicked.connect(self._pick)
+        self._apply()
+
+    def _apply(self):
+        c = self._color
+        try:
+            q = QColor(c)
+            lum = (q.red() * 299 + q.green() * 587 + q.blue() * 114) / 1000.0
+            fg = '#111111' if lum > 145 else '#ffffff'
+        except Exception:
+            fg = '#111111'
+        self.setText(c)
+        self.setStyleSheet('QPushButton{background:%s;color:%s;border:1px solid #b9c2cc;'
+                           'border-radius:3px;font-family:Consolas;font-size:8.5pt;}'
+                           'QPushButton:hover{border:1px solid #1a5c9e;}' % (c, fg))
+        self.setToolTip('单击打开色板选择颜色')
+
+    def color(self) -> str:
+        return self._color
+
+    def set_color(self, color: str):
+        if color:
+            self._color = str(color)
+            self._apply()
+
+    def _pick(self):
+        c = QColorDialog.getColor(QColor(self._color), self, '选择分支变量颜色')
+        if c.isValid():
+            self._color = c.name()
+            self._apply()
 
 
 class ProjectBrowser:
@@ -96,36 +443,87 @@ class ProjectBrowser:
         self.root_dir = os.path.abspath(root_dir)
         self.source_root = source_root or ''
         self.on_open_well = on_open_well
-        self.project = pm.scan_project(self.root_dir, self.source_root)
+        self.project = pm.scan_project(self.root_dir, self.source_root,
+                                       file_map=pcfg.wells_with_files(self.root_dir))
         self._wells_by_iid: dict[str, pm.Well] = {}
         self._ds_by_iid: dict[str, pm.Dataset] = {}
         self._root_iid = ''
-        self._filter_after = None
+        self._filter_timer = None
         self._job_queue: queue.Queue = queue.Queue()
         self._job_running = False
         self._job_runner: pjob.JobRunner | None = None
         self._batch_queue: list = []
         self._batch_job: str = ''
+        self._open_logview_windows: list = []   # R85: 保持交互绘图窗口引用，防 Qt GC
+        self._last_source_dir = ''              # 【R92】浏览到的数据源目录（井目录）
+        self._shutting_down = False             # 【R121】防止 closeEvent 重入
 
-        self.win = tk.Toplevel(parent) if parent else tk.Tk()
-        self.win.title('智能测井解释系统 —— 项目工作台')
-        self.win.geometry('1280x780')
-        self.win.configure(bg=C_BG)
-        self.win.minsize(1024, 620)
+        # Qt 要求先有 QApplication 才能创建任何 QWidget
+        _qg.get_app()
+        self.win = QMainWindow(parent)
+        # 【R92】产品名只出现一次（页头大标题）；标题栏只显示项目名，避免重复。
+        self.win.setWindowTitle('智能测井解释系统 · 项目工作台')
+        self.win.resize(1280, 780)
+        self.win.setMinimumSize(1024, 620)
+        self.win.setStyleSheet('QWidget { background: %s; color: %s; }' % (C_BG, C_TEXT))
 
         self._init_style()
         self._build_header()
         self._build_body()
         self._build_output()
+        # 【R90】启动静默直出界面：主进程 stdout/stderr/logging 全部改道
+        # 界面输出区，执行信息不再出现在控制台。必须在 refresh 之前装，
+        # 这样刷新等动作产生的 print 也能进输出区。
+        self._stdout_orig = sys.stdout
+        self._stderr_orig = sys.stderr
+        self._install_output_redirect()
         self.refresh()
         self._bind_keys()
         self._poll_job_queue()
+        # 【R89】多项目支持：菜单栏 + 窗口标题带项目名 + 记录最近项目
+        self._build_menubar()
+        self._update_title()
+        self._recent_record(self.root_dir)
+        # 【R121】主窗口关闭 = 整个程序收尾：关掉所有交互绘图图窗、终止作业子进程
+        self.win.closeEvent = self._on_window_close
 
     # ---------------- 作业（QuickLook / 综合解释） ----------------
 
     def _on_job_log(self, msg: str):
         """来自作业线程的日志 → 排队（GUI 线程统一消费，线程安全）。"""
         self._job_queue.put(('log', msg))
+
+    def post_log(self, msg: str):
+        """【R90】任意线程把一行执行信息送进输出区（stdout 重定向入口）。"""
+        self._job_queue.put(('log', msg))
+
+    def _install_output_redirect(self):
+        """接管主进程 stdout/stderr 与 logging 控制台流 → 界面输出区。"""
+        self._out_stream = _StreamToLog(self, self._stdout_orig)
+        self._err_stream = _StreamToLog(self, self._stderr_orig)
+        sys.stdout = self._out_stream
+        sys.stderr = self._err_stream
+        # logging 的控制台 handler 在本模块导入前就已绑定真 stdout 对象，
+        # 这里一并改道，logger.info 等也进输出区（文件日志不受影响）。
+        try:
+            import logging
+            for h in logging.getLogger().handlers:
+                if isinstance(h, logging.StreamHandler) \
+                        and not isinstance(h, logging.FileHandler):
+                    h.stream = self._out_stream
+        except Exception:
+            pass
+
+    def restore_streams(self):
+        """恢复原 stdout/stderr（GUI 退出后控制台恢复正常，错误可见）。"""
+        try:
+            if self._out_stream is not None and self._out_stream._buf:
+                self._out_stream._browser.post_log(self._out_stream._buf.strip())
+                self._out_stream._buf = ''
+        except Exception:
+            pass
+        sys.stdout = self._stdout_orig
+        sys.stderr = self._stderr_orig
 
     def _on_job_done(self, code: int, label: str):
         self._job_queue.put(('done', (code, label)))
@@ -148,243 +546,418 @@ class ProjectBrowser:
         except queue.Empty:
             pass
         try:
-            self.win.after(200, self._poll_job_queue)
+            QTimer.singleShot(200, self._poll_job_queue)
         except Exception:
             pass
 
     # ---------------- 界面骨架 ----------------
 
+    # ---------------- 界面骨架 ----------------
+
     def _init_style(self):
-        st = ttk.Style()
-        try:
-            st.theme_use('clam')
-        except Exception:
-            pass
-        st.configure('Treeview', font=F_MAIN, rowheight=22, background=C_PANEL,
-                     fieldbackground=C_PANEL, borderwidth=0)
-        st.configure('Treeview.Heading', font=F_BOLD, background='#e9ecf1',
-                     foreground=C_TEXT, relief='flat')
-        st.map('Treeview', background=[('selected', '#d6e4f5')],
-               foreground=[('selected', C_TEXT)])
-        st.configure('TNotebook', background=C_BG, borderwidth=0)
-        st.configure('TNotebook.Tab', font=F_MAIN, padding=(10, 4))
-        st.configure('TLabelframe', font=F_BOLD, background=C_BG)
-        st.configure('TFrame', background=C_BG)
+        # Qt 下用样式表统一配色（tkinter 的 ttk.Style 概念不再需要）
+        self.win.setStyleSheet("""
+            QTreeWidget { background: %s; border: 1px solid %s; }
+            QTreeWidget::item { height: 22px; }
+            QTreeWidget::item:selected { background: #d6e4f5; color: %s; }
+            QHeaderView::section { background: #e9ecf1; color: %s;
+                                  border: none; padding: 3px; }
+            QTabWidget::pane { border: 1px solid %s; background: %s; }
+            QPushButton { padding: 3px 8px; }
+            QLabel { background: transparent; }
+        """ % (C_PANEL, C_LINE, C_TEXT, C_TEXT, C_LINE, C_PANEL))
+
+    def _mk_button(self, parent, text, slot):
+        b = QPushButton(text)
+        b.clicked.connect(slot)
+        return b
+
+    def _mk_label(self, text, bold=False, small=False, muted=False, parent=None):
+        lab = QLabel(text)
+        if bold:
+            lab.setStyleSheet('font-weight: bold;')
+        if small or muted:
+            lab.setStyleSheet('color: %s; font-size: 8pt;' % C_MUTED)
+        return lab
+
+    def _mk_tile(self, text, tip, slot):
+        """功能区按钮（Techlog ribbon 风格：短标签 + 悬浮说明）。"""
+        b = QPushButton(text)
+        b.setFixedSize(88, 32)
+        b.setToolTip(tip)
+        b.setStyleSheet(
+            'QPushButton { background: #eef3f9; border: 1px solid %s; '
+            'border-radius: 3px; color: %s; font-size: 9pt; }'
+            'QPushButton:hover { background: #dce9f7; }' % (C_LINE, C_ACCENT))
+        b.clicked.connect(slot)
+        if text == '交互绘图':
+            # 兼容 R85 冒烟/脚本对按钮的引用
+            self.btn_logview = b
+        return b
+
+    def _ribbon_group(self, title, tiles):
+        """一个功能分组：标题 + 一行按钮。"""
+        frame = QFrame()
+        frame.setStyleSheet('background: transparent;')
+        vl = QVBoxLayout(frame)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(1)
+        cap = self._mk_label(title, bold=True, small=True)
+        cap.setStyleSheet('color: %s; font-size: 8pt; font-weight: bold;' % C_MUTED)
+        vl.addWidget(cap)
+        hl = QHBoxLayout()
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(3)
+        for text, tip, slot in tiles:
+            hl.addWidget(self._mk_tile(text, tip, slot))
+        vl.addLayout(hl)
+        return frame
 
     def _build_header(self):
-        hdr = tk.Frame(self.win, bg=C_PANEL)
-        hdr.pack(fill='x')
-        tk.Label(hdr, text='智能测井解释系统', font=F_TITLE, bg=C_PANEL,
-                 fg=C_ACCENT).pack(side='left', padx=(14, 6), pady=8)
-        tk.Label(hdr, text='项目工作台', font=F_BOLD, bg=C_PANEL,
-                 fg=C_TEXT).pack(side='left', pady=8)
-        self.path_var = tk.StringVar()
-        tk.Label(hdr, textvariable=self.path_var, font=F_SUB, bg=C_PANEL,
-                 fg=C_MUTED).pack(side='left', padx=10, pady=8)
+        central = QWidget()
+        self.win.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(2)
 
-        right = tk.Frame(hdr, bg=C_PANEL)
-        right.pack(side='right', padx=10)
-        ttk.Button(right, text='打开项目根…', command=self._pick_root).pack(side='left', padx=3)
-        ttk.Button(right, text='刷新', command=self.refresh).pack(side='left', padx=3)
+        # 顶栏
+        hdr = QFrame()
+        hdr.setStyleSheet('background: %s;' % C_PANEL)
+        hl = QHBoxLayout(hdr)
+        hl.setContentsMargins(10, 6, 10, 6)
 
-        # 项目级工具条（作业在项目里做：批量执行 / 源根管理）
-        bar = tk.Frame(self.win, bg=C_PANEL)
-        bar.pack(fill='x', padx=10, pady=(6, 0))
-        tk.Label(bar, text='项目作业', font=F_BOLD, bg=C_PANEL,
-                 fg=C_TEXT).pack(side='left', padx=(0, 8))
-        # 【2026-11-11】把井添加到项目 —— 项目成员是显式动作，
-        # 而非"目录里有什么"。新井进来后即可在项目里对它跑作业。
-        ttk.Button(bar, text='添加井到项目…',
-                   command=self._menu_add_well).pack(side='left', padx=3)
-        ttk.Button(bar, text='批量添加井…',
-                   command=self._menu_add_wells_batch).pack(side='left', padx=3)
-        ttk.Separator(bar, orient='vertical').pack(side='left', fill='y', padx=8)
-        ttk.Button(bar, text='批量快速解释图（待解释井）',
-                   command=lambda: self._run_batch('quicklook')).pack(side='left', padx=3)
-        ttk.Button(bar, text='批量综合解释（待解释井）',
-                   command=lambda: self._run_batch('comprehensive')).pack(side='left', padx=3)
-        ttk.Separator(bar, orient='vertical').pack(side='left', fill='y', padx=8)
-        tk.Label(bar, text='候选源根', font=F_SUB, bg=C_PANEL,
-                 fg=C_MUTED).pack(side='left')
-        self.roots_var = tk.StringVar()
-        tk.Label(bar, textvariable=self.roots_var, font=F_SUB, bg=C_PANEL,
-                 fg=C_MUTED).pack(side='left', padx=(4, 8))
-        ttk.Button(bar, text='添加源根…', command=self._menu_add_root).pack(side='left', padx=3)
-        ttk.Button(bar, text='管理源根…', command=self._menu_manage_roots).pack(side='left', padx=3)
+        # 【R95】品牌名与「项目工作台」都只在窗口标题栏显示，界面内不再重复。
+        # 顶栏只放当前项目路径与刷新按钮。
+        # 顶栏不再显示「项目工作台」文字（已并入窗口标题）
+        self.path_var = _qc.Var()
+        self.lbl_path = self._mk_label('', small=True, muted=True)
+        self.path_var.bind_label(self.lbl_path)
+        hl.addWidget(self.lbl_path, 1)
+        # 【R92】主界面不再提供「项目根设置」：项目根由 project.json /
+        # 最近项目清单（文件里已记录）决定，界面只读展示当前项目。
+        hl.addWidget(self._mk_button(hdr, '刷新', self.refresh))
+        root.addWidget(hdr)
 
-        # 过滤条（Techlog: Filter tab，实时生效）
-        flt = tk.Frame(self.win, bg=C_BG)
-        flt.pack(fill='x', padx=10, pady=(8, 4))
-        tk.Label(flt, text='过滤', font=F_BOLD, bg=C_BG, fg=C_TEXT).pack(side='left')
-        self.search_var = tk.StringVar()
-        ent = tk.Entry(flt, textvariable=self.search_var, font=F_MAIN, width=26,
-                       relief='solid', bd=1)
-        ent.pack(side='left', padx=(6, 10))
-        # 实时过滤（Techlog: Apply filter dynamically），250ms 防抖避免逐字符全量重扫
-        self._filter_after = None
+        # 【R95】原来的"功能区"（数据功能/解释处理/项目级 三组按钮）已改为
+        # 菜单栏同级菜单：文件 | 数据 | 解释处理 | 项目 —— 入口唯一、层级一致，
+        # 界面上不再有一排重复的按钮。
+
+        # 过滤条（实时生效 + 防抖）
+        flt = QWidget()
+        fl = QHBoxLayout(flt)
+        fl.setContentsMargins(10, 4, 10, 2)
+        fl.addWidget(self._mk_label('过滤', bold=True))
+        self.search_var = _qc.Var()
+        self.le_search = QLineEdit()
+        self.le_search.setFixedWidth(220)
+        self.le_search.textChanged.connect(lambda t: self.search_var.set(t))
         self.search_var.trace_add('write', lambda *a: self._schedule_filter())
+        fl.addWidget(self.le_search)
 
-        tk.Label(flt, text='状态', font=F_SUB, bg=C_BG, fg=C_MUTED).pack(side='left')
-        self.status_var = tk.StringVar(value='全部')
-        cb = ttk.Combobox(flt, textvariable=self.status_var, width=11, state='readonly',
-                          values=['全部'] + [v[0] for v in pm.WELL_STATUS.values()])
-        cb.pack(side='left', padx=(4, 10))
-        cb.bind('<<ComboboxSelected>>', lambda e: self.refresh())
+        fl.addWidget(self._mk_label('状态', small=True, muted=True))
+        self.status_var = _qc.Var('全部')
+        self.cmb_status = QComboBox()
+        self.cmb_status.setFixedWidth(110)
+        self.cmb_status.addItems(['全部'] + [v[0] for v in pm.WELL_STATUS.values()])
+        self.cmb_status.currentTextChanged.connect(lambda t: (self.status_var.set(t), self.refresh()))
+        fl.addWidget(self.cmb_status)
 
-        tk.Label(flt, text='分组', font=F_SUB, bg=C_BG, fg=C_MUTED).pack(side='left')
-        self.group_var = tk.StringVar(value='不分组')
-        cb2 = ttk.Combobox(flt, textvariable=self.group_var, width=11, state='readonly',
-                           values=['不分组', '按状态', '按国别', '按区块'])
-        cb2.pack(side='left', padx=(4, 10))
-        cb2.bind('<<ComboboxSelected>>', lambda e: self.refresh())
+        fl.addWidget(self._mk_label('分组', small=True, muted=True))
+        self.group_var = _qc.Var('不分组')
+        self.cmb_group = QComboBox()
+        self.cmb_group.setFixedWidth(110)
+        self.cmb_group.addItems(['不分组', '按状态', '按国别', '按区块'])
+        self.cmb_group.currentTextChanged.connect(lambda t: (self.group_var.set(t), self.refresh()))
+        fl.addWidget(self.cmb_group)
 
-        self.show_vars = tk.BooleanVar(value=False)
-        ttk.Checkbutton(flt, text='展开全部变量', variable=self.show_vars,
-                        command=self.refresh).pack(side='left', padx=4)
+        self.show_vars = _qc.Var(False)
+        self.chk_expand = QCheckBox('展开全部变量')
+        self.chk_expand.stateChanged.connect(
+            lambda s: (self.show_vars.set(s == Qt.Checked), self.refresh()))
+        fl.addWidget(self.chk_expand)
 
-        self.stat_var = tk.StringVar()
-        tk.Label(flt, textvariable=self.stat_var, font=F_SUB, bg=C_BG,
-                 fg=C_MUTED).pack(side='right')
-        self._member_var = tk.StringVar(value='成员 0（已登记 0）')
-        tk.Label(flt, textvariable=self._member_var, font=F_SUB, bg=C_BG,
-                 fg=C_MUTED).pack(side='right', padx=(0, 12))
+        fl.addWidget(self._vline())
+        fl.addWidget(self._mk_label('数据源', small=True, muted=True))
+        self.src_var = _qc.Var('（未选择数据源目录）')
+        self.lbl_src = self._mk_label('', small=True, muted=True)
+        self.src_var.bind_label(self.lbl_src)
+        self.lbl_src.setMaximumWidth(320)
+        fl.addWidget(self.lbl_src)
+        # 【R94/R95/R110】数据源显示：该井已加载的资料文件（同类可多份，按数据集名区分）；
+        # 加载入口只在「数据」菜单里，过滤条不再放重复按钮。
+
+        fl.addStretch(1)
+        self._member_var = _qc.Var('成员 0（已登记 0）')
+        self.lbl_member = self._mk_label('', small=True, muted=True)
+        self._member_var.bind_label(self.lbl_member)
+        fl.addWidget(self.lbl_member)
+        self.stat_var = _qc.Var()
+        self.lbl_stat = self._mk_label('', small=True, muted=True)
+        self.stat_var.bind_label(self.lbl_stat)
+        fl.addWidget(self.lbl_stat)
+        root.addWidget(flt)
+
+        # 主体区（树 + 属性）由 _build_body 追加到 root
+        self._root_layout = root
+
+    def _vline(self):
+        ln = QFrame()
+        ln.setFrameShape(QFrame.VLine)
+        ln.setFrameShadow(QFrame.Sunken)
+        return ln
 
     def _build_body(self):
-        body = tk.Frame(self.win, bg=C_BG)
-        body.pack(fill='both', expand=True, padx=10, pady=(0, 6))
+        body = QWidget()
+        bl = QHBoxLayout(body)
+        bl.setContentsMargins(10, 4, 10, 4)
 
-        # ---- 左：Project browser ----
-        left = tk.LabelFrame(body, text='项目浏览器', font=F_BOLD, bg=C_BG)
-        left.pack(side='left', fill='both', expand=True)
-        tree_wrap = tk.Frame(left, bg=C_PANEL)
-        tree_wrap.pack(fill='both', expand=True, padx=4, pady=4)
+        # ---- 左：项目浏览器 ----
+        left = QFrame()
+        left.setFrameShape(QFrame.StyledPanel)
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(4, 4, 4, 4)
+        cap = self._mk_label('项目浏览器', bold=True)
+        ll.addWidget(cap)
+        tag_colors = dict(COLOR_MAP)
+        tag_colors.update(STATUS_TAG)
+        self.tree = _ProjectTree(left, columns=('type', 'detail'),
+                                 tag_colors=tag_colors)
+        self.tree.setAlternatingRowColors(False)
+        ll.addWidget(self.tree, 1)
+        bl.addWidget(left, 3)
 
-        self.tree = ttk.Treeview(tree_wrap, columns=('type', 'detail'),
-                                 show='tree headings', selectmode='browse')
-        self.tree.heading('#0', text='名称', anchor='w')
-        self.tree.heading('type', text='类型', anchor='w')
-        self.tree.heading('detail', text='摘要', anchor='w')
-        self.tree.column('#0', width=300, minwidth=160, stretch=True)
-        self.tree.column('type', width=110, minwidth=70, stretch=False)
-        self.tree.column('detail', width=320, minwidth=120, stretch=True)
+        # 右键菜单（作业入口挂在井节点上）
+        self.menu = QMenu(self.win)
+        for label, slot in (
+                ('快速解释图（Quick Look）', self._menu_quicklook),
+                ('综合解释', self._menu_comprehensive),
+                ('气测解释', self._menu_gas),
+                ('核磁处理', self._menu_nmr),
+                ('电成像处理', self._menu_fmi),
+                ('交互绘图（logvis）…', self._menu_logview),
+                (None, None),
+                ('数据加载（浏览文件）', self._show_func_load),
+                ('数据导入（浏览文件）', self._show_func_import),
+                ('清除资料指定', self._menu_clear_inputs),
+                (None, None),
+                ('打开该井解释', self._menu_open_well),
+                ('打开产物目录', self._menu_open_dir),
+                ('打开源资料目录', self._menu_open_source),
+                ('编辑井信息（info.json）…', self._menu_edit_info),
+                ('复制路径', self._menu_copy_path),
+                (None, None),
+                ('追加资料文件（不复制）', self._menu_bind_source),
+                ('重命名井…', self._menu_rename_well),
+                ('从项目移除', self._menu_remove_well),
+                ('按此条件选择变量…', self._menu_conditional)):
+            if label is None:
+                self.menu.addSeparator()
+            else:
+                act = QAction(label, self.win)
+                act.triggered.connect(slot)
+                self.menu.addAction(act)
+        self.menu_project = QMenu(self.win)
+        for label, slot in (
+                ('添加井到项目…（浏览文件夹）', self._menu_add_well),
+                ('批量添加井…（浏览文件夹）', self._menu_add_wells_batch),
+                (None, None),
+                ('批量快速解释图（待解释井）', lambda: self._run_batch('quicklook')),
+                ('批量综合解释（待解释井）', lambda: self._run_batch('comprehensive')),
+                (None, None),
+                ('气测解释（选中井）', self._menu_gas),
+                ('核磁处理（选中井）', self._menu_nmr),
+                ('电成像处理（选中井）', self._menu_fmi),
+                (None, None),
+                ('刷新', self.refresh)):
+            if label is None:
+                self.menu_project.addSeparator()
+            else:
+                act = QAction(label, self.win)
+                act.triggered.connect(slot)
+                self.menu_project.addAction(act)
 
-        vsb = ttk.Scrollbar(tree_wrap, orient='vertical', command=self.tree.yview)
-        hsb = ttk.Scrollbar(tree_wrap, orient='horizontal', command=self.tree.xview)
-        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        self.tree.grid(row=0, column=0, sticky='nsew')
-        vsb.grid(row=0, column=1, sticky='ns')
-        hsb.grid(row=1, column=0, sticky='ew')
-        tree_wrap.grid_rowconfigure(0, weight=1)
-        tree_wrap.grid_columnconfigure(0, weight=1)
+        # ---- 右：属性 / 功能（Techlog Properties window + Process panel） ----
+        right = QFrame()
+        right.setFrameShape(QFrame.StyledPanel)
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(4, 3, 4, 3)
+        self.right_nb = QTabWidget()
+        rl.addWidget(self.right_nb, 1)
 
-        # 右键菜单
-        # 【2026-11-11 项目在前】作业入口挂在**井节点**上（而不是顶层任务）：
-        #   快速解释图 / 综合解释 —— 在项目里对这口井跑作业
-        # 【2026-11-11 界面整合】原启动界面的"手动校正测井数据 / 气测 / 出图格式"
-        #   随界面整合一并下沉到井级，不再需要先过一个对话框。
-        self.menu = tk.Menu(self.win, tearoff=0)
-        self.menu.add_command(label='快速解释图（Quick Look）', command=self._menu_quicklook)
-        self.menu.add_command(label='综合解释', command=self._menu_comprehensive)
-        self.menu.add_separator()
-        self.menu.add_command(label='指定主 LAS…', command=self._menu_set_las)
-        self.menu.add_command(label='指定气测文件…', command=self._menu_set_gas)
-        self.menu.add_command(label='选择甲方出图格式…', command=self._menu_set_format)
-        self.menu.add_command(label='清除资料指定', command=self._menu_clear_inputs)
-        self.menu.add_separator()
-        self.menu.add_command(label='打开该井解释', command=self._menu_open_well)
-        self.menu.add_command(label='打开产物目录', command=self._menu_open_dir)
-        self.menu.add_command(label='打开源资料目录', command=self._menu_open_source)
-        self.menu.add_command(label='复制路径', command=self._menu_copy_path)
-        self.menu.add_separator()
-        self.menu.add_command(label='关联原始资料目录…', command=self._menu_bind_source)
-        self.menu.add_command(label='重命名井…', command=self._menu_rename_well)
-        self.menu.add_command(label='从项目移除', command=self._menu_remove_well)
-        self.menu.add_command(label='按此条件选择变量…', command=self._menu_conditional)
-
-        # 项目根节点的右键菜单：项目成员管理入口
-        self.menu_project = tk.Menu(self.win, tearoff=0)
-        self.menu_project.add_command(label='添加井到项目…',
-                                      command=self._menu_add_well)
-        self.menu_project.add_command(label='批量添加井…',
-                                      command=self._menu_add_wells_batch)
-        self.menu_project.add_separator()
-        self.menu_project.add_command(label='批量快速解释图（待解释井）',
-                                      command=lambda: self._run_batch('quicklook'))
-        self.menu_project.add_command(label='批量综合解释（待解释井）',
-                                      command=lambda: self._run_batch('comprehensive'))
-        self.menu_project.add_separator()
-        self.menu_project.add_command(label='打开项目根…', command=self._pick_root)
-        self.menu_project.add_command(label='管理源根…', command=self._menu_manage_roots)
-        self.menu_project.add_command(label='刷新', command=self.refresh)
-        self.tree.bind('<Button-3>', self._popup_menu)
-
-        # ---- 右：Properties window ----
-        right = tk.LabelFrame(body, text='属性', font=F_BOLD, bg=C_BG)
-        right.pack(side='left', fill='both', expand=True, padx=(8, 0))
-
-        self.prop_title = tk.Label(right, text='（未选择对象）', font=F_BOLD,
-                                   bg=C_BG, fg=C_ACCENT, anchor='w')
-        self.prop_title.pack(fill='x', padx=10, pady=(8, 2))
-        self.prop_type = tk.Label(right, text='', font=F_SUB, bg=C_BG,
-                                   fg=C_MUTED, anchor='w')
-        self.prop_type.pack(fill='x', padx=10)
-
-        self.nb = ttk.Notebook(right)
-        self.nb.pack(fill='both', expand=True, padx=8, pady=6)
-        self._tabs: dict[str, tk.Text] = {}
+        # 属性页（原 Properties window，保持原有六个分页）
+        prop_page = QWidget()
+        pl = QVBoxLayout(prop_page)
+        pl.setContentsMargins(4, 2, 4, 2)
+        self.prop_title = self._mk_label('（未选择对象）', bold=True)
+        self.prop_title.setStyleSheet('color: %s; font-weight: bold;' % C_ACCENT)
+        pl.addWidget(self.prop_title)
+        self.prop_type = self._mk_label('', small=True, muted=True)
+        pl.addWidget(self.prop_type)
+        # 【R97】属性页里的井信息编辑入口：选中井才出现，与右键「编辑井信息」同一动作
+        self.row_edit_info = QWidget()
+        rh = QHBoxLayout(self.row_edit_info)
+        rh.setContentsMargins(0, 0, 0, 0)
+        self.btn_edit_info = QPushButton('编辑井信息（info.json）…')
+        self.btn_edit_info.setToolTip('直接改 <井名>info.json：图头、井信息页与出图文字同源')
+        self.btn_edit_info.clicked.connect(lambda: self._menu_edit_info())
+        rh.addWidget(self.btn_edit_info)
+        rh.addStretch(1)
+        self.row_edit_info.setVisible(False)
+        pl.addWidget(self.row_edit_info)
+        self.nb = QTabWidget()
+        pl.addWidget(self.nb, 1)
+        self._tabs: dict = {}
         for key in ('概览', '井信息', '数据集', '变量', '资料', '原始'):
-            f = tk.Frame(self.nb, bg=C_PANEL)
-            txt = tk.Text(f, font=F_MONO, wrap='none', bg=C_PANEL, fg=C_TEXT,
-                          relief='flat', borderwidth=0, padx=8, pady=6)
-            sb = ttk.Scrollbar(f, orient='vertical', command=txt.yview)
-            txt.configure(yscrollcommand=sb.set)
-            txt.pack(side='left', fill='both', expand=True)
-            sb.pack(side='right', fill='y')
-            self.nb.add(f, text=key)
+            txt = _qc.TextCompat(prop_page)
+            txt.setStyleSheet('font-family: Consolas; font-size: 9pt;')
+            self.nb.addTab(txt, key)
             self._tabs[key] = txt
+        self.right_nb.addTab(prop_page, '属性')
 
-        self.tree.bind('<<TreeviewSelect>>', self._on_select)
-        self.tree.bind('<Double-1>', self._on_double_click)
+        # 功能页（每个功能区按钮各自一套说明 + 动作）
+        func_page = QWidget()
+        fl2 = QVBoxLayout(func_page)
+        fl2.setContentsMargins(4, 4, 4, 4)
+        self.func_title = self._mk_label('（未选择功能）', bold=True)
+        self.func_title.setStyleSheet('color: %s; font-weight: bold; font-size: 11pt;' % C_ACCENT)
+        fl2.addWidget(self.func_title)
+        self.func_text = _qc.TextCompat(func_page)
+        self.func_text.setReadOnly(True)
+        self.func_text.setStyleSheet('font-family: Consolas; font-size: 9pt;')
+        # 【R87】功能页两页：普通功能说明 / 变量字典库编辑器（表格增删改）
+        self.func_stack = QStackedWidget()
+        self.func_stack.addWidget(self.func_text)                 # index 0
+        self.catalog_page = self._build_catalog_page()            # index 1
+        self.func_stack.addWidget(self.catalog_page)
+        self.conditional_page = self._build_conditional_page()    # index 2
+        self.func_stack.addWidget(self.conditional_page)
+        # 【R92】「候选源根管理」页取消（源目录改为添加井/数据加载时按文件夹绑定）
+        self.batch_page = self._build_batch_add_page()            # index 3
+        self.func_stack.addWidget(self.batch_page)
+        # 【R89】项目管理（新建 / 打开 / 保存 / 最近项目）
+        self.project_page = self._build_project_page()            # index 4
+        self.func_stack.addWidget(self.project_page)
+        fl2.addWidget(self.func_stack, 1)
+        # 输入行：与「数据加载」共用扫描结果，下拉可选/可直接粘贴路径，无文件对话框
+        self.func_input_row = QHBoxLayout()
+        self.func_input_row.setContentsMargins(0, 2, 0, 2)
+        self.func_input_lab = self._mk_label('输入数据', small=True, muted=True)
+        self.func_input_type = QComboBox()
+        for k in pcfg.WELL_OPTIONS:
+            self.func_input_type.addItem(pcfg.WELL_OPTION_LABELS.get(k, k), k)
+        self.func_input_type.addItem('原始资料目录', 'source_dir')
+        self.func_input_type.setFixedWidth(120)
+        self.func_input_type.currentIndexChanged.connect(
+            lambda: self._fill_func_input(getattr(self, '_func_input_kind', '')))
+        self.func_input_combo = QComboBox()
+        self.func_input_combo.setEditable(True)
+        self.func_input_combo.setMinimumWidth(360)
+        self.func_input_apply = QPushButton('应用输入')
+        self.func_input_apply.clicked.connect(self._apply_func_input)
+        self.func_input_row.addWidget(self.func_input_lab)
+        self.func_input_row.addWidget(self.func_input_type)
+        self.func_input_row.addWidget(self.func_input_combo, 1)
+        self.func_input_row.addWidget(self.func_input_apply)
+        fl2.addLayout(self.func_input_row)
+        self.func_actions = QHBoxLayout()
+        self.func_actions.setContentsMargins(0, 2, 0, 0)
+        fl2.addLayout(self.func_actions)
+        self.right_nb.addTab(func_page, '功能')
+
+        bl.addWidget(right, 2)
+        self._root_layout.addWidget(body, 1)
 
     def _build_output(self):
-        out = tk.LabelFrame(self.win, text='输出', font=F_BOLD, bg=C_BG)
-        out.pack(fill='x', padx=10, pady=(0, 8))
-        self.out_txt = tk.Text(out, height=4, font=F_MONO, bg=C_PANEL, fg=C_TEXT,
-                               relief='solid', bd=1, state='disabled')
-        self.out_txt.pack(fill='x', padx=4, pady=4)
+        out = QFrame()
+        out.setFrameShape(QFrame.StyledPanel)
+        ol = QVBoxLayout(out)
+        ol.setContentsMargins(4, 4, 4, 4)
+        cap = self._mk_label('输出', bold=True)
+        ol.addWidget(cap)
+        self.out_txt = _qc.TextCompat(out)
+        self.out_txt.setMaximumHeight(160)   # 【R90】执行信息都在这里，调大便于查看
+        self.out_txt.setStyleSheet('font-family: Consolas; font-size: 9pt;')
+        ol.addWidget(self.out_txt)
+        self._root_layout.addWidget(out)
 
     def _bind_keys(self):
-        self.win.bind('<F5>', lambda e: self.refresh())
-        self.win.bind('<Escape>', lambda e: self.win.destroy())
-        self.win.bind('<Control-f>', lambda e: self.focus_search())
-        self.win.protocol('WM_DELETE_WINDOW', self._close)
+        QShortcut(QKeySequence('F5'), self.win, activated=self.refresh)
+        QShortcut(QKeySequence('Escape'), self.win, activated=self._close)
+        QShortcut(QKeySequence('Ctrl+F'), self.win, activated=self.focus_search)
+        # 【R85】双击井节点 = 直接打开交互绘图（选中态由 QTreeWidget 自身处理）
+        self.tree.bind('<Double-1>', self._on_tree_double)
+
+    def _on_tree_double(self, _evt=None):
+        """双击处理：井节点 = 打开该井交互绘图；曲线节点 = 加入绘图当前道（R91）。"""
+        sel = self.tree.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        w = self._wells_by_iid.get(iid)
+        if w is not None:
+            self._menu_logview()
+            return
+        # 【R91】双击「曲线」节点 → 加入该井交互绘图窗口当前道（窗口没开则先开）
+        col = self._tree_column(iid)
+        if col:
+            w2 = self._well_of_curve_node(iid)
+            if w2 is None:
+                return
+            win = self._ensure_logview_window(w2)
+            if win is not None:
+                win.add_column(col)
+                self._log(f'已把「{col}」加入 {w2.name} 的交互绘图当前道')
+
+    def _tree_column(self, iid: str) -> str:
+        """树节点存的曲线列名（TREE_COLUMN_ROLE；非曲线节点返回空）。"""
+        it = self.tree.qt_item(iid)
+        return str(it.data(0, TREE_COLUMN_ROLE) or '') if it is not None else ''
+
+    def _well_of_curve_node(self, iid: str) -> pm.Well | None:
+        """曲线节点 → 所属井（沿父链回溯，分组树同样适用）。"""
+        cur = iid
+        for _ in range(6):
+            cur = self.tree.parent(cur)
+            if not cur:
+                return None
+            w = self._wells_by_iid.get(cur)
+            if w is not None:
+                return w
+        return None
 
     def focus_search(self):
-        for c in self.win.winfo_children():
-            pass
-        # 定位搜索框
         try:
-            self.win.focus_set()
+            self.le_search.setFocus()
+            self.le_search.selectAll()
         except Exception:
             pass
-
-    # ---------------- 数据装载 ----------------
 
     def _schedule_filter(self):
         """过滤防抖：连续输入只在停顿后触发一次重扫。"""
-        if self._filter_after is not None:
+        if self._filter_timer is not None:
             try:
-                self.win.after_cancel(self._filter_after)
+                self._filter_timer.stop()
             except Exception:
                 pass
-        self._filter_after = self.win.after(250, self._do_filter)
+        self._filter_timer = QTimer.singleShot(250, self._do_filter)
 
     def _do_filter(self):
-        self._filter_after = None
+        self._filter_timer = None
         self.refresh()
 
     def refresh(self):
         """重建树（过滤/分组实时生效）。"""
+        # 重建前记住选中井：界面内应用输入/作业完成后刷新不应丢掉当前井，
+        # 否则紧接着的「对选中井执行」会变成"请先选择一口井"。
+        prev_sel = self.tree.selection()
+        prev_well = ''
+        if prev_sel and prev_sel[0] in self._wells_by_iid:
+            prev_well = self._wells_by_iid[prev_sel[0]].name
+        elif prev_sel and prev_sel[0] in self._ds_by_iid:
+            for w in self.project.wells:
+                if any(ds is self._ds_by_iid[prev_sel[0]] for ds in w.datasets + w.source_datasets):
+                    prev_well = w.name
+                    break
         # 项目成员 = 已登记的井 ∪ 产物目录子目录。
         # source_map 传 None 时自动取全部成员，确保"刚添加进项目、尚无产物"
         # 的井也能拿到源目录（否则它永远进不了项目树）。
@@ -398,7 +971,8 @@ class ProjectBrowser:
         _reg = {k: str(v.get('source_dir') or '')
                 for k, v in pcfg.registered_wells(self.root_dir).items()}
         self.project = pm.scan_project(self.root_dir, self.source_root,
-                                       source_map=_smap, registered=_reg)
+                                       source_map=_smap, registered=_reg,
+                                       file_map=pcfg.wells_with_files(self.root_dir))
         self.path_var.set(self.root_dir)
         st_label = self.status_var.get()
         status = '' if st_label == '全部' else st_label
@@ -430,29 +1004,61 @@ class ProjectBrowser:
             for w in wells:
                 self._insert_well(root_iid, w)
 
+        if prev_well:
+            for iid, w in self._wells_by_iid.items():
+                if w.name == prev_well:
+                    self.tree.selection_set(iid)
+                    break
+
         s = pm.summarize(self.project)
         self.stat_var.set('项目 %s ｜ 井 %d ｜ 数据集 %d ｜ 源 %d ｜ 变量 %d ｜ 层 %d ｜ 已关联源 %d ｜ 当前筛选 %d' % (
             s['project'], s['wells'], s['datasets'], s['source_datasets'],
             s['variables'], s['layers'], s['ready'], len(wells)))
         self._member_var.set('成员 %d（已登记 %d）' % (s['wells'], len(_reg)))
-        # 候选源根显示
+        # 【R92】数据源显示：只显示当前井绑定的数据源目录（源根管理已取消）
         try:
-            # 源根路径若在传递途中被损坏（如 ":\<数字>" 片段被吞），
-            # 该源根下的井会永远探测不到 —— 刷新时顺手修复并提示。
-            fixed = pcfg.repair_source_roots(self.root_dir)
-            for old in fixed:
-                self._log('已修复损坏的候选源根：%s → %s' % (old, pcfg.normalize_source_root(old)))
-            _roots = pcfg.source_roots(self.root_dir)
-            self.roots_var.set('（%d 个）%s' % (len(_roots), '；'.join(_roots[:2])))
-            _bad = pcfg.invalid_source_roots(self.root_dir)
-            if _bad:
-                self._log('无效候选源根（目录不存在，井将探测不到）：%s' % '；'.join(_bad))
+            _w = self._selected_well()
+            if _w is not None and getattr(_w, 'source_dir', ''):
+                self.src_var.set(_w.source_dir)
+            elif getattr(self, '_last_source_dir', ''):
+                self.src_var.set(self._last_source_dir)
+            else:
+                self.src_var.set('（未选择数据源目录）')
         except Exception:
-            self.roots_var.set('')
+            try:
+                self.src_var.set('')
+            except Exception:
+                pass
         # 输出区只保留最近一条刷新摘要（连续刷新不刷屏）
         self._log('刷新：%d 口井（筛选后 %d）｜ 数据集 %d ｜ 源 %d ｜ 变量 %d ｜ 层 %d ｜ 已关联源 %d' % (
             s['wells'], len(wells), s['datasets'], s['source_datasets'],
             s['variables'], s['layers'], s['ready']))
+        self._refresh_func_panel()
+
+    def _refresh_func_panel(self):
+        """刷新后同步功能面板（作业完成即可看到新产物计数）。"""
+        try:
+            if getattr(self, 'right_nb', None) is None or self.right_nb.currentIndex() != 1:
+                return
+            title = self.func_title.text()
+            table = {'数据加载': self._show_func_load, '数据清洗': self._show_func_clean,
+                     '数据质检': self._show_func_qc, '数据导入': self._show_func_import,
+                     '数据导出': self._show_func_export,
+                     '快速解释图': lambda: self._show_func_job('quicklook'),
+                     '综合解释': lambda: self._show_func_job('comprehensive'),
+                     '气测解释': lambda: self._show_func_job('gas'),
+                     '核磁处理': lambda: self._show_func_job('nmr'),
+                     '电成像处理': lambda: self._show_func_job('fmi'),
+                     '变量字典库': self._show_func_catalog,
+                     '条件选择变量': self._show_func_conditional,
+                     '项目根设置': self._show_func_root,
+                     '交互绘图': self._show_func_logview}
+            for prefix, slot in table.items():
+                if title.startswith(prefix):
+                    slot()
+                    return
+        except Exception:
+            pass
 
     def _insert_well(self, parent: str, w: pm.Well):
         icon = STATUS_ICON.get(w.status, '○')
@@ -471,11 +1077,80 @@ class ProjectBrowser:
                                tags=(w.status_color,),
                                open=bool(self.show_vars.get()))
         self._wells_by_iid[iid] = w
-        for ds in w.source_datasets:
-            self._insert_dataset(iid, ds, source=True)
+        # 【R93】源资料按类别分组挂在井下：数据加载 / 数据导入后自动出现，
+        # 「测井原始资料」与「气测数据」分开列，十几条平铺也看得清结构。
+        _prio = {'source': 0, 'gas': 1, 'masterlog': 2, 'test': 3,
+                 'nmr': 4, 'fmi': 5, 'config': 6, 'doc': 7, 'meta': 8,
+                 'report': 9, 'image': 10}
+        _labels = (('source', '测井数据'), ('gas', '气测数据'),
+                   ('masterlog', '录井图'), ('test', '测试数据'),
+                   ('nmr', '核磁数据'), ('fmi', '电成像数据'),
+                   ('config', '出图配置'), ('doc', '基础资料'),
+                   ('meta', '井元信息'), ('report', '报告 / 表'), ('image', '图件'))
+        _known = dict(_labels)
+        _srcs = sorted(w.source_datasets,
+                       key=lambda d: (_prio.get(d.dtype, 9), d.name, d.path))
+        # 【R94】已按文件登记（每类唯一）时不再套分组：一个类别就是一个节点，
+        # 测井/气测/录井图/测试数据缺哪类一眼看出；老井目录扫描时仍按类别收进组里。
+        if len(_srcs) >= 4 and not getattr(w, 'registered_files', None):
+            _buckets: dict[str, list] = {}
+            for d in _srcs:
+                _buckets.setdefault(d.dtype, []).append(d)
+            for dtype in list(_known) + [k for k in _buckets if k not in _known]:
+                sub = _buckets.get(dtype) or []
+                if not sub:
+                    continue
+                label = _known.get(dtype, '其它资料')
+                giid = self.tree.insert(
+                    iid, 'end',
+                    text='%s %s（%d）' % (ICON_MAP.get(dtype, '▤'), label, len(sub)),
+                    values=('原始资料', '%d 条' % len(sub)),
+                    tags=('group',))
+                for ds in sub:
+                    self._insert_dataset(giid, ds, source=True)
+        else:
+            for ds in _srcs:
+                self._insert_dataset(iid, ds, source=True)
         for ds in w.datasets:
             self._insert_dataset(iid, ds)
+        # 【R91】井下的「曲线」汇总节点（下拉符）：展开列出该井全部曲线变量，
+        # 拖进交互绘图画布即自动按族成图（数值曲线 / 岩性色块道 / 二维谱）。
+        self._insert_curve_basket(iid, w)
         return iid
+
+    def _insert_curve_basket(self, well_iid: str, w: pm.Well):
+        """井下挂「曲线（N）」汇总节点：全部变量扁平列出、可拖拽（R91）。"""
+        vars_all: dict[str, pm.Variable] = {}
+        for ds in list(w.source_datasets) + list(w.datasets):
+            for v in ds.variables:
+                vars_all.setdefault(v.name, v)
+        if not vars_all:
+            return
+        ciid = self.tree.insert(well_iid, 'end',
+                                text='▤ 曲线（%d）' % len(vars_all),
+                                values=('拖入交互绘图', '展开后拖曲线到绘图区即自动成图'),
+                                tags=('dataset',),
+                                open=bool(self.show_vars.get()))
+        # 【R93】上限：一口井挂多支 LAS 时变量可达上千条，全量插入会拖慢
+        # 每次 refresh（筛选输入实时刷新）；超出部分提示用筛选/按族精确定位。
+        items = sorted(vars_all.items())
+        _showed = items[:BASKET_CAP]
+        for name, v in _showed:
+            origin = '解释' if v.origin == 'interpretation' else '输入'
+            sub = '%s ｜ %s ｜ %s' % (v.unit or '（无单位）', v.draw_mode or 'linear', origin)
+            tag_iid = self.tree.insert(ciid, 'end',
+                                       text='  %s' % name,
+                                       values=(v.family or name, sub),
+                                       tags=(v.color,))
+            it = self.tree.qt_item(tag_iid)
+            if it is not None:
+                it.setData(0, TREE_COLUMN_ROLE, name)
+        if len(items) > BASKET_CAP:
+            self.tree.insert(ciid, 'end',
+                             text='  … 其余 %d 条（用上方筛选或按族查看）' % (len(items) - BASKET_CAP),
+                             values=('截断', '避免一次插入上千节点拖慢界面'),
+                             tags=('muted',))
+        return ciid
 
     def _insert_dataset(self, parent: str, ds: pm.Dataset, source: bool = False):
         icon = ICON_MAP.get(ds.icon, '▤')
@@ -488,13 +1163,1720 @@ class ProjectBrowser:
                                values=(pm.DATASET_TYPES.get(ds.dtype, ('', ''))[0], detail),
                                tags=('source' if source else 'dataset',))
         self._ds_by_iid[iid] = ds
+        # 【R94】给数据集节点挂拖拽载荷：整份数据可直接拖进交互绘图成图
+        try:
+            payload = json.dumps({'path': ds.path, 'dtype': ds.dtype,
+                                  'columns': [v.name for v in (ds.variables or [])]},
+                                 ensure_ascii=False)
+            it = self.tree.qt_item(iid)
+            if it is not None:
+                it.setData(0, TREE_DATASET_ROLE, payload)
+        except Exception:
+            pass
         if self.show_vars.get():
             self.tree.item(iid, open=True)
-            for v in ds.variables:
-                self.tree.insert(iid, 'end', text='  %s' % v.name,
-                                 values=(v.family or '（无族）', v.unit or '（无单位）'),
-                                 tags=(v.color,))
+            # 【R87】Techlog 式「族 → 分支变量」两级：变量挂在输入 LAS/DLIS 数据集下
+            for gname, vs in pm.group_variables(ds.variables):
+                mode = (vs[0].draw_mode if vs else '') or 'linear'
+                legend = (vs[0].legend_id if vs else '') or ''
+                detail = '%d 变量 ｜ %s' % (len(vs), mode)
+                if legend:
+                    detail += ' ｜ 图例 %s' % legend
+                giid = self.tree.insert(iid, 'end',
+                                        text='▣ %s（%d）' % (gname, len(vs)),
+                                        values=('族', detail),
+                                        tags=('dataset',), open=True)
+                for v in vs:
+                    origin = '解释' if v.origin == 'interpretation' else '输入'
+                    self.tree.insert(giid, 'end', text='  %s' % v.name,
+                                     values=(v.family or '（无分支）',
+                                             '%s ｜ %s ｜ %s' % (
+                                                 v.unit or '（无单位）', origin,
+                                                 v.draw_mode or 'linear')),
+                                     tags=(v.color,))
         return iid
+
+    # ---------------- 属性面板 ----------------
+
+    # ---------------- 功能面板（R86：数据功能 / 解释处理各归一处） ----------------
+
+    def _well_out_dir(self, w) -> str:
+        return os.path.join(self.root_dir, w.name) if w else ''
+
+    def _processed_csv(self, w) -> str:
+        if not w:
+            return ''
+        p = os.path.join(self._well_out_dir(w), '%s_processed.csv' % w.name)
+        return p if os.path.isfile(p) else ''
+
+    # ---------------- 【R87】变量字典库编辑器（界面内增删改，无弹窗） ----------------
+
+    _CAT_HEADERS = {
+        'groups': (['族 id', '族名', '绘图方式', '默认单位', '图例', '顺序', '说明'],
+                   '族决定绘图方式：定性族（岩性/解释结论）会调用对应图例；族名、单位可直接改。'),
+        'variables': (['曲线名', '分支显示名', '所属族', '单位', '刻度', '图例',
+                       '颜色', '别名(逗号分隔)', '左刻度', '右刻度', '说明'],
+                      '改「所属族」改变分组与绘图方式；「左刻度/右刻度」即该分支变量在'
+                      '道头与交互绘图中的横轴左右端点（留空=按分位数自动）。'),
+        'legend_codes': (['图例 id', '代码(可含 | 别名)', '中文标签', '颜色'],
+                         '岩性族 / 解释结论族绘制时按「代码 → 标签 + 颜色」调用图例。'),
+        'prefix_rules': (['前缀', '分支显示名', '所属族', '单位', '刻度', '图例'],
+                         '未精确登记的曲线按前缀归族（长前缀优先）。'),
+    }
+
+    def _build_catalog_page(self):
+        """变量库编辑器：一张可编辑表格 + 表类型下拉（四张逻辑表共用）。"""
+        page = QWidget()
+        vl = QVBoxLayout(page)
+        vl.setContentsMargins(2, 2, 2, 2)
+        top = QHBoxLayout()
+        top.addWidget(self._mk_label('变量字典库', bold=True))
+        top.addWidget(self._mk_label('表：', small=True, muted=True))
+        self.cat_kind = QComboBox()
+        for key, label in (('groups', '族'), ('variables', '分支变量'),
+                           ('legend_codes', '图例代码'), ('prefix_rules', '前缀规则')):
+            self.cat_kind.addItem(label, key)
+        self.cat_kind.setFixedWidth(130)
+        self.cat_kind.currentIndexChanged.connect(lambda *_: self._cat_reload())
+        top.addWidget(self.cat_kind)
+        top.addStretch(1)
+        self.cat_hint = self._mk_label('', small=True, muted=True)
+        top.addWidget(self.cat_hint)
+        vl.addLayout(top)
+        self.cat_table = QTableWidget()
+        self.cat_table.setAlternatingRowColors(True)
+        self.cat_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.cat_table.setStyleSheet('font-size: 9pt;')
+        self.cat_table.horizontalHeader().setStretchLastSection(True)
+        # 【R96】右键：增加 / 复制 / 删除记录（变量或其它表记录），并可直接保存
+        self.cat_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.cat_table.customContextMenuRequested.connect(self._cat_menu)
+        vl.addWidget(self.cat_table, 1)
+        return page
+
+    def _cat_menu(self, pos):
+        """变量库表格右键菜单。"""
+        menu = QMenu(self.cat_table)
+        act_add = menu.addAction('增加记录（行）')
+        act_dup = menu.addAction('复制选中记录')
+        act_del = menu.addAction('删除选中记录（并保存）')
+        menu.addSeparator()
+        act_save = menu.addAction('保存到变量库')
+        act_reload = menu.addAction('重新载入')
+        chosen = menu.exec_(self.cat_table.viewport().mapToGlobal(pos))
+        if chosen is act_add:
+            self._cat_add_row()
+        elif chosen is act_dup:
+            self._cat_dup_row()
+        elif chosen is act_del:
+            self._cat_del_row(save=True)
+        elif chosen is act_save:
+            self._cat_save()
+        elif chosen is act_reload:
+            self._cat_reload()
+
+    def _cat_dup_row(self):
+        r = self.cat_table.currentRow()
+        if r < 0:
+            self._log('请先选中一行再复制')
+            return
+        row = []
+        for c in range(self.cat_table.columnCount()):
+            row.append(self._cat_cell(r, c))
+        nr = r + 1
+        self.cat_table.insertRow(nr)
+        kind = self.cat_kind.currentData() or 'groups'
+        cols = self._cat_combo_cols(kind)
+        for c in range(self.cat_table.columnCount()):
+            val = row[c] if c < len(row) else ''
+            self._cat_set_cell(kind, nr, c, val, cols)
+        self._log('已复制第 %d 行 → 第 %d 行（改曲线名后点「保存到变量库」）' % (r + 1, nr + 1))
+
+    def _cat_options(self):
+        cat = vc.as_dict()
+        return {
+            'legend': [('（无）', '')] + [
+                ('%s · %s' % (lg.get('id'), lg.get('name', '')), lg.get('id'))
+                for lg in cat.get('legends', [])],
+            'group': [('（未分类）', 'unclassified')] + [
+                ('%s · %s' % (g.get('id'), g.get('name', '')), g.get('id'))
+                for g in cat.get('groups', [])],
+            'mode': [(m, m) for m in vc.DRAW_MODES],
+            'scale': [(s, s) for s in vc.SCALES],
+        }
+
+    def _cat_combo(self, options, current):
+        cb = QComboBox()
+        for label, value in options:
+            cb.addItem(str(label), value)
+        idx = cb.findData(current)
+        if idx >= 0:
+            cb.setCurrentIndex(idx)
+        elif current:
+            cb.insertItem(0, str(current), current)
+            cb.setCurrentIndex(0)
+        return cb
+
+    def _cat_combo_cols(self, kind):
+        opts = self._cat_options()
+        if kind == 'groups':
+            return {2: opts['mode'], 4: opts['legend']}
+        if kind == 'variables':
+            return {2: opts['group'], 4: opts['scale'], 5: opts['legend']}
+        if kind == 'legend_codes':
+            return {0: [(lg['id'], lg['id']) for lg in vc.legends()]}
+        return {2: opts['group'], 4: opts['scale'], 5: opts['legend']}
+
+    def _cat_reload(self):
+        kind = self.cat_kind.currentData() or 'groups'
+        headers, hint = self._CAT_HEADERS[kind]
+        cat = vc.as_dict()
+        rows: list[list[str]] = []
+        if kind == 'groups':
+            for g in cat.get('groups', []):
+                rows.append([g.get('id', ''), g.get('name', ''), g.get('draw_mode', ''),
+                             g.get('unit_default', ''), g.get('legend_id', ''),
+                             str(g.get('order', '')), g.get('note', '')])
+        elif kind == 'variables':
+            for v in cat.get('variables', []):
+                rows.append([v.get('key', ''), v.get('name', ''), v.get('group_id', ''),
+                             v.get('unit', ''), v.get('scale', ''), v.get('legend_id', ''),
+                             v.get('color', ''), ','.join(v.get('aliases') or []),
+                             '' if v.get('xmin') is None else _fmt_num(v.get('xmin')),
+                             '' if v.get('xmax') is None else _fmt_num(v.get('xmax')),
+                             v.get('note', '')])
+        elif kind == 'legend_codes':
+            for lg in cat.get('legends', []):
+                for c in lg.get('codes') or []:
+                    rows.append([lg.get('id', ''), c[0] if len(c) > 0 else '',
+                                 c[1] if len(c) > 1 else '',
+                                 c[2] if len(c) > 2 else ''])
+        else:
+            for r in cat.get('prefix_rules', []):
+                rows.append([r.get('prefix', ''), r.get('name', ''), r.get('group_id', ''),
+                             r.get('unit', ''), r.get('scale', ''), r.get('legend_id', '')])
+        cols = self._cat_combo_cols(kind)
+        self.cat_table.blockSignals(True)
+        # 【R114】切表前先清空：只 setRowCount 会保留旧表的单元格控件，
+        # 四表来回切换后会出现「主键属于新表、其余列还是旧表」的错位。
+        self.cat_table.setRowCount(0)
+        self.cat_table.clearContents()
+        self.cat_table.setColumnCount(len(headers))
+        self.cat_table.setHorizontalHeaderLabels(headers)
+        self.cat_table.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            for c, val in enumerate(row):
+                self._cat_set_cell(kind, r, c, val, cols)
+        self.cat_table.resizeColumnsToContents()
+        self.cat_table.horizontalHeader().setStretchLastSection(True)
+        self.cat_table.blockSignals(False)
+        self.cat_hint.setText(hint)
+
+    def _cat_set_cell(self, kind, r, c, val, cols=None):
+        """按表类型写一格：下拉 / 颜色色板 / 普通文本。"""
+        cols = cols if cols is not None else self._cat_combo_cols(kind)
+        if c in cols:
+            self.cat_table.setCellWidget(r, c, self._cat_combo(cols[c], str(val)))
+        elif kind == 'variables' and c == 6:
+            self.cat_table.setCellWidget(r, c, _ColorCell(str(val) or '#1f77b4'))
+        else:
+            self.cat_table.setItem(r, c, QTableWidgetItem(str(val)))
+
+    def _cat_cell(self, r, c) -> str:
+        w = self.cat_table.cellWidget(r, c)
+        if isinstance(w, _ColorCell):
+            return w.color()
+        if isinstance(w, QComboBox):
+            return str(w.currentData() or '')
+        it = self.cat_table.item(r, c)
+        return it.text().strip() if it else ''
+
+    def _cat_row(self, r) -> list[str]:
+        return [self._cat_cell(r, c) for c in range(self.cat_table.columnCount())]
+
+    def _cat_add_row(self):
+        r = self.cat_table.rowCount()
+        self.cat_table.insertRow(r)
+        kind = self.cat_kind.currentData() or 'groups'
+        cols = self._cat_combo_cols(kind)
+        for c in range(self.cat_table.columnCount()):
+            self._cat_set_cell(kind, r, c, '', cols)
+        self._log('已新增一行 —— 填好后点「保存到变量库」')
+
+    def _cat_del_row(self, save: bool = False):
+        rows = sorted({i.row() for i in self.cat_table.selectedIndexes()}, reverse=True)
+        if not rows:
+            self._log('请先选中要删除的记录')
+            return
+        for r in rows:
+            self.cat_table.removeRow(r)
+        self._log('已删除 %d 行' % len(rows) + ('（已写入变量库）' if save else
+                                              '（点「保存到变量库」后生效）'))
+        if save:
+            self._cat_save()
+
+    def _cat_save(self):
+        """把当前表格整表写回变量库（含新增/删除/改名），随后刷新项目树。"""
+        kind = self.cat_kind.currentData() or 'groups'
+        cat = vc.as_dict()
+        rows = [self._cat_row(r) for r in range(self.cat_table.rowCount())]
+        if kind == 'groups':
+            keys = ('id', 'name', 'draw_mode', 'unit_default', 'legend_id',
+                    'order', 'note')
+            cat['groups'] = [dict(zip(keys, row)) for row in rows
+                             if row and row[0] and row[1]]
+            for g in cat['groups']:
+                g['id'] = str(g.get('id') or '').lower()
+                try:
+                    g['order'] = int(g['order'] or 99)
+                except (ValueError, TypeError):
+                    g['order'] = 99
+        elif kind == 'variables':
+            cat['variables'] = []
+            for row in rows:
+                if not row or not row[0]:
+                    continue
+                cat['variables'].append({
+                    'key': row[0], 'name': row[1] or row[0],
+                    'group_id': (row[2] or 'unclassified').lower(), 'unit': row[3],
+                    'scale': row[4] or 'linear', 'legend_id': row[5],
+                    'color': row[6] or '#1f77b4',           # 【R114】分支颜色
+                    'aliases': [a.strip() for a in row[7].replace('，', ',').split(',')
+                                if a.strip()],
+                    # 【R96】刻度范围：留空 = None（绘图按分位数自动）
+                    'xmin': _num_or_none(row[8] if len(row) > 8 else ''),
+                    'xmax': _num_or_none(row[9] if len(row) > 9 else ''),
+                    'note': row[10] if len(row) > 10 else ''})
+        elif kind == 'legend_codes':
+            old = {lg['id']: lg for lg in cat.get('legends', [])}
+            buckets = {}
+            for row in rows:
+                if len(row) < 4 or not row[0] or not row[1]:
+                    continue
+                d = buckets.setdefault(row[0], {
+                    'id': row[0], 'name': old.get(row[0], {}).get('name', row[0]),
+                    'note': old.get(row[0], {}).get('note', ''), 'codes': []})
+                d['codes'].append([row[1], row[2] or row[1], row[3] or '#b0bec5'])
+            cat['legends'] = list(buckets.values())
+            for lid, lg in old.items():        # 空图例也保留，避免误删整个图例
+                if lid not in buckets:
+                    cat['legends'].append(dict(lg, codes=[]))
+        else:
+            keys = ('prefix', 'name', 'group_id', 'unit', 'scale', 'legend_id')
+            cat['prefix_rules'] = [dict(zip(keys, row)) for row in rows
+                                  if row and row[0]]
+            for r in cat['prefix_rules']:
+                r['prefix'] = r['prefix'].upper()
+            cat['prefix_rules'].sort(key=lambda r: -len(r['prefix']))
+        if vc.import_dict(cat):
+            self._log('变量库已保存：%s（%d 行）→ %s' % (
+                self.cat_kind.currentText(), len(rows), vc.CATALOG_PATH))
+            self.refresh()
+            self._cat_reload()
+        else:
+            self._log('变量库保存失败：数据结构无效')
+
+    def _cat_reset(self):
+        vc.reset_defaults()
+        self._log('变量库已恢复出厂默认（%d 族 / %d 变量 / %d 图例）' % (
+            len(vc.groups()), len(vc.variables()), len(vc.legends())))
+        self.refresh()
+        self._cat_reload()
+
+    def _show_func_catalog(self):
+        """【R87】变量字典库：族 → 分支变量 → 图例 的唯一编辑入口。"""
+        self.func_title.setText('变量字典库')
+        self.func_stack.setCurrentIndex(1)
+        self._func_key = 'catalog'
+        self._func_input_kind = ''
+        self._fill_func_input('')
+        while self.func_actions.count():
+            item = self.func_actions.takeAt(0)
+            wd = item.widget()
+            if wd is not None:
+                wd.deleteLater()
+        for label, slot in (('保存到变量库', self._cat_save),
+                            ('新增行', self._cat_add_row),
+                            ('删除选中行', self._cat_del_row),
+                            ('恢复默认', self._cat_reset),
+                            ('刷新表', self._cat_reload)):
+            b = self._mk_button(None, label, slot)
+            b.setMaximumWidth(120)
+            self.func_actions.addWidget(b)
+        self.func_actions.addStretch(1)
+        self._cat_reload()
+        self.right_nb.setCurrentIndex(1)
+
+    # ---------------- 【R87】条件选择：改为功能页，界面内完成，不弹窗 ----------------
+
+    def _build_conditional_page(self):
+        page = QWidget()
+        vl = QVBoxLayout(page)
+        vl.setContentsMargins(2, 2, 2, 2)
+        vl.addWidget(self._mk_label(
+            '条件选择变量（Techlog Conditional selection）｜留空 = 不过滤', bold=True))
+        form = QHBoxLayout()
+        specs = []
+        for attr, width in (('cond_group', 140), ('cond_family', 140),
+                            ('cond_unit', 110), ('cond_kind', 100)):
+            cb = QComboBox()
+            cb.setEditable(True)
+            cb.setFixedWidth(width)
+            setattr(self, attr, cb)
+            specs.append(cb)
+        for label, cb in zip(('族', '分支', '单位', '类型'), specs):
+            form.addWidget(self._mk_label(label, small=True, muted=True))
+            form.addWidget(cb)
+        form.addStretch(1)
+        vl.addLayout(form)
+        self.cond_result = _qc.TextCompat(page)
+        self.cond_result.setReadOnly(True)
+        self.cond_result.setStyleSheet('font-family: Consolas; font-size: 9pt;')
+        vl.addWidget(self.cond_result, 1)
+        return page
+
+    # ---------------- 【R92】数据源：浏览文件夹 → 绑定到井 ----------------
+
+    def _browse_source_dir(self) -> str:
+        """浏览文件夹选择数据源（井目录 = 原始 LAS + 基础资料/图头所在目录）。
+
+        【R92】只记录数据源、不立即绑定：点「启动数据加载」才把 LAS 复制进
+        ``sources/<井名>`` 并绑定（入库）。需要"直接指向原目录、不复制"时用
+        右键「关联原始资料目录（浏览文件夹）」。
+        """
+        start = getattr(self, '_last_source_dir', '') or self.root_dir
+        d = _qg.select_dir(title='选择数据源目录（井目录）', initialdir=start,
+                           parent=self.win)
+        if not d:
+            return ''
+        self._last_source_dir = os.path.abspath(d)
+        self.src_var.set(self._last_source_dir)
+        w = self._selected_well()
+        try:
+            self.func_input_combo.setEditText(self._last_source_dir)
+        except Exception:
+            pass
+        if w is not None:
+            self._log('已选择数据源：%s（点「启动数据加载」把 LAS 复制进 sources/%s）'
+                      % (self._last_source_dir, w.name))
+            self._show_func_load()
+        else:
+            self._log('已选择数据源目录：%s（选中井后点「启动数据加载」，或直接用「添加井」）'
+                      % self._last_source_dir)
+        return self._last_source_dir
+
+    def _menu_bind_source(self):
+        """右键「追加资料文件（不复制）」：选文件 → 直接登记进该井。
+
+        与「数据加载」的区别只有一条：不做复制，登记的是磁盘上的原文件。
+        同一类别仍只保留一个（后选替换先选），避免一井多源冲突。
+        """
+        w = self._selected_well()
+        if not w:
+            self._log('请先选中一口井')
+            return
+        start = getattr(self, '_last_pick_dir', '') or self.root_dir
+        paths = _qg.open_files(title='追加资料文件（不复制，直接登记到 %s）' % w.name,
+                               initialdir=start, filetypes=self._LOAD_FILETYPES,
+                               parent=self.win)
+        if not paths:
+            return
+        self._last_pick_dir = os.path.dirname(os.path.abspath(paths[0]))
+        ok = 0
+        for p in paths:
+            r = pcfg.add_well_file(self.root_dir, w.name, p, origin=p)
+            if r.get('ok'):
+                ok += 1
+                if r.get('replaced'):
+                    self._log('  槽位替换 %s ← %s（旧：%s）'
+                              % (pcfg.FILE_ROLE_LABELS.get(r['role'], r['role']),
+                                 os.path.basename(p), os.path.basename(r['replaced'])))
+        self._log('已登记 %d / %d 个文件到 %s（未复制）' % (ok, len(paths), w.name))
+        self.refresh()
+        self._select_well(w.name)
+
+    def _menu_add_well(self):
+        """添加井（单个）：浏览文件 → 建井并加载（LAS/气测/资料一次选齐）。"""
+        self._show_func_batch_add()
+        self._batch_browse()
+        if self._batch_files and not self.batch_name_edit.text().strip():
+            g = self._pick_guess_well()
+            if g:
+                self.batch_name_edit.setText(g)
+
+    def _menu_add_wells_batch(self):
+        """批量添加井：浏览文件夹 → 扫描其下候选井 → 勾选登记。"""
+        self._show_func_batch_add()
+        self._batch_browse()
+
+    def _roots_reload(self):
+        """【R92】源根管理已取消，保留空实现仅为兼容旧调用。"""
+        return None
+
+    # ---------------- 【R92】添加井 / 批量添加井：浏览文件夹 ----------------
+
+    def _build_batch_add_page(self):
+        page = QWidget()
+        vl = QVBoxLayout(page)
+        vl.setContentsMargins(2, 2, 2, 2)
+        self.batch_path_lab = self._mk_label(
+            '（未选择文件 —— 点「浏览文件…」选 LAS / 气测表 / DLIS / 资料）', small=True, muted=True)
+        vl.addWidget(self.batch_path_lab)
+        vl.addWidget(self._mk_label(
+            '待加载文件（角色自动判定；双击可移除）—— 井名可用下方输入框改',
+            small=True, muted=True))
+        self.batch_list = QListWidget(page)
+        self.batch_list.setStyleSheet('font-family: Consolas; font-size: 9pt;')
+        self.batch_list.itemDoubleClicked.connect(lambda it: self._batch_remove())
+        vl.addWidget(self.batch_list, 1)
+        row = QHBoxLayout()
+        row.addWidget(self._mk_label('井名', small=True, muted=True))
+        self.batch_name_edit = QLineEdit()
+        self.batch_name_edit.setPlaceholderText('留空 = 用选中井 / LAS 头井名')
+        row.addWidget(self.batch_name_edit, 1)
+        vl.addLayout(row)
+        self._batch_cands: list[dict] = []
+        self._batch_cands_path = ''
+        self._batch_files: list[str] = []
+        return page
+
+    _LOAD_FILETYPES = [('测井与资料',
+                        '*.las *.las2 *.dlis *.xlsx *.xls *.csv *.txt *.dat *.prn '
+                        '*.doc *.docx *.pdf *.json *.md'),
+                       ('测井 LAS / DLIS', '*.las *.las2 *.dlis'),
+                       ('表格 / 气测', '*.xlsx *.xls *.csv *.txt *.dat *.prn'),
+                       ('所有文件', '*')]
+
+    def _batch_browse(self):
+        """【R94】浏览**文件**（可多选）：LAS / 气测表 / DLIS / 基础资料。
+
+        目录扫描只留给"快速解释读井目录基础资料"用，界面上的加载一律按
+        文件精确选择 —— 一口井的每个角色（测井/气测/核磁/成像）只有一个
+        来源，解释结果才不会因输入不同而漂移。
+        """
+        start = (getattr(self, '_last_pick_dir', '')
+                 or getattr(self, '_last_source_dir', '') or self.root_dir)
+        paths = _qg.open_files(title='选择要加载的数据文件（Ctrl/Shift 可多选）',
+                               initialdir=start, filetypes=self._LOAD_FILETYPES,
+                               parent=self.win)
+        if not paths:
+            return
+        self._last_pick_dir = os.path.dirname(os.path.abspath(paths[0]))
+        known = {os.path.normcase(p) for p in self._batch_files}
+        for p in paths:
+            p = os.path.abspath(p)
+            if not os.path.isfile(p) or os.path.normcase(p) in known:
+                continue
+            self._batch_files.append(p)
+            known.add(os.path.normcase(p))
+        if not self.batch_name_edit.text().strip():
+            guess = self._pick_guess_well()
+            if guess:
+                self.batch_name_edit.setText(guess)
+        self._pick_reload_list()
+        self._log('已选择 %d 个文件（点「启动数据加载」复制进 sources/<井名>）'
+                  % len(self._batch_files))
+
+    def _pick_reload_list(self):
+        self.batch_list.clear()
+        for p in self._batch_files:
+            if not os.path.isfile(p):
+                continue
+            role = pcfg.file_role(p)
+            label = pcfg.FILE_ROLE_LABELS.get(role, role)
+            it = QListWidgetItem('%-9s %8.1f KB  %s'
+                                 % ('[%s]' % label, os.path.getsize(p) / 1024.0, p))
+            it.setData(Qt.UserRole, p)
+            self.batch_list.addItem(it)
+        self.batch_path_lab.setText(
+            '已选 %d 个文件 ｜ 目标井：%s'
+            % (len(self._batch_files), self.batch_name_edit.text().strip() or '（未定）'))
+
+    def _pick_guess_well(self) -> str:
+        """井名推断：优先 LAS 头井名，其次当前选中井。"""
+        for p in self._batch_files:
+            if os.path.splitext(p)[1].lower() in ('.las', '.las2'):
+                try:
+                    wn = pm.las_well_name(p)
+                except Exception:
+                    wn = ''
+                if wn:
+                    return wn
+        w = self._selected_well()
+        return w.name if w is not None else ''
+
+    def _batch_remove(self):
+        it = self.batch_list.currentItem()
+        if it is None:
+            return
+        p = str(it.data(Qt.UserRole) or '')
+        self._batch_files = [x for x in self._batch_files
+                             if os.path.normcase(x) != os.path.normcase(p)]
+        self._pick_reload_list()
+
+    def _load_files_into_well(self, name: str) -> tuple[int, int, list[str]]:
+        """复制已选文件进 ``sources/<井名>`` 并登记（**同类别可多条，数据集名唯一**）。
+
+        返回 ``(登记成功数, 同名替换数, 失败说明)``。
+        【R110】同一口井下允许同类多份数据（两趟测井、多份录井图…），
+        数据集名默认取文件名主干；重名同类别按"更新那份数据"替换旧条目，
+        重名但不同文件则自动加序号，保证井内数据集名不冲突。
+        """
+        dest = os.path.join(self.root_dir, 'sources', name)
+        os.makedirs(dest, exist_ok=True)
+        ok_n, rep_n, fails = 0, 0, []
+        for src in list(self._batch_files):
+            if not os.path.isfile(src):
+                fails.append('%s（文件不存在）' % os.path.basename(src))
+                continue
+            base = os.path.basename(src)
+            role = pcfg.file_role(src)
+            dst = os.path.join(dest, base)
+            r = dop.import_files([src], dest, overwrite=False)
+            if r.get('error'):
+                fails.append('%s（复制失败：%s）' % (base, r['error']))
+                continue
+            if not os.path.isfile(dst):
+                fails.append('%s（复制后未找到目标文件）' % base)
+                continue
+            # 同名但源文件更新过 → 刷新一份
+            try:
+                if os.path.getmtime(src) > os.path.getmtime(dst) + 1:
+                    dop.import_files([src], dest, overwrite=True)
+            except Exception:
+                pass
+            reg = pcfg.add_well_file(self.root_dir, name, dst, role, origin=src)
+            if not reg.get('ok'):
+                fails.append('%s（登记失败）' % base)
+                continue
+            ok_n += 1
+            if reg.get('replaced'):
+                rep_n += 1
+                self._log('  同名数据集替换 %s「%s」：%s（旧：%s）'
+                          % (pcfg.FILE_ROLE_LABELS.get(role, role),
+                             reg.get('dataset', ''),
+                             base, os.path.basename(reg['replaced'])))
+            elif reg.get('renamed'):
+                self._log('  数据集重名 → 自动命名为「%s」' % reg.get('dataset', ''))
+        return ok_n, rep_n, fails
+
+    def _bind_auto_source(self, name: str, dest: str):
+        """【R98】绑定原始资料目录：已有自动关联（用户选文件所在原目录）就不覆盖。
+
+        只有该井从未关联过源目录时，才退回项目内的 ``sources/<井名>`` 副本目录。
+        """
+        cur = (pcfg.registered_wells(self.root_dir).get(name) or {}).get('source_dir') or ''
+        if cur and os.path.isdir(cur):
+            self._log('  原始资料目录（QuickLook 扫描目录）：%s' % cur)
+            return
+        pcfg.bind_well(self.root_dir, name, dest)
+
+    def _batch_apply(self, create_new: bool = False):
+        """启动数据加载 / 添加井：把已选文件写进 ``sources/<井名>`` 并登记（同井多数据集、名字唯一）。"""
+        if not self._batch_files:
+            self._log('请先点「浏览文件…」选择要加载的数据文件')
+            return
+        name = self.batch_name_edit.text().strip()
+        if not name:
+            w = self._selected_well()
+            name = w.name if w is not None else ''
+        if not name:
+            name = self._pick_guess_well()
+        if not name:
+            self._log('未确定井名：请在下方填写井名，或先选中一口井')
+            return
+        dest = os.path.join(self.root_dir, 'sources', name)
+        self._log('%s：%s ← %d 个文件'
+                  % ('添加井并加载' if create_new else '数据加载', name, len(self._batch_files)))
+        ok_n, rep_n, fails = self._load_files_into_well(name)
+        self._bind_auto_source(name, dest)
+        self._log('  已登记 %d 个文件（同名数据集替换 %d）→ %s' % (ok_n, rep_n, dest))
+        for f in fails:
+            self._log('  失败：%s' % f)
+        if ok_n:
+            self._batch_files = []
+            self.batch_list.clear()
+            self.batch_path_lab.setText('（已加载 %d 个文件到 %s —— 可继续选下一批）'
+                                        % (ok_n, name))
+            self.refresh()
+            self._select_well(name)
+            self._show_func_load()
+        else:
+            self._log('  没有文件加载成功，请检查上面列出的原因')
+
+    def _show_func_batch_add(self):
+        self.func_title.setText('添加井到项目（浏览文件 → 选 LAS / 气测 / 资料 → 加载进井）')
+        self.func_stack.setCurrentIndex(3)
+        self._func_key = 'batch_add'
+        self._func_input_kind = 'batch_add'
+        self._pick_reload_list()
+        self._rebuild_func_actions([
+            ('浏览文件…', self._batch_browse),
+            ('添加井并加载', lambda: self._batch_apply(create_new=True)),
+            ('移除所选文件', self._batch_remove),
+            ('清空列表', self._batch_clear),
+        ])
+        self.right_nb.setCurrentIndex(1)
+
+    def _batch_clear(self):
+        self._batch_files = []
+        self.batch_list.clear()
+        self.batch_name_edit.clear()
+        self.batch_path_lab.setText('（未选择文件 —— 点「浏览文件…」选 LAS / 气测表 / DLIS / 资料）')
+
+    # ---------------- 【R89】项目管理：新建 / 打开 / 保存 / 最近项目 ----------------
+    # 支持多项目：项目根 = 一个独立目录（含 project.json），可随时新建、切换。
+
+    _RECENT_MAX = 10
+
+    @staticmethod
+    def _recent_file() -> str:
+        """最近项目清单（全局，跨项目共享）：~/.logint_projects.json。"""
+        return os.path.join(os.path.expanduser('~'), '.logint_projects.json')
+
+    def _recent_load(self) -> list[str]:
+        try:
+            with open(self._recent_file(), 'r', encoding='utf-8') as f:
+                items = json.load(f)
+            out = []
+            for p in items if isinstance(items, list) else []:
+                p = str(p).strip()
+                if p and os.path.isdir(p) and p not in out:
+                    out.append(p)
+            return out
+        except Exception:
+            return []
+
+    def _recent_record(self, root: str):
+        """登记最近项目（去重置顶，最多 10 条），并刷新菜单与输入行候选。"""
+        try:
+            items = [root] + [p for p in self._recent_load() if p != root]
+            with open(self._recent_file(), 'w', encoding='utf-8') as f:
+                json.dump(items[:self._RECENT_MAX], f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            self._log('最近项目清单写入失败：%s' % e)
+        self._fill_recent_menu()
+
+    def _fill_recent_menu(self):
+        """把最近项目填进「文件 → 最近项目」子菜单。"""
+        menu = getattr(self, '_recent_menu', None)
+        if menu is None:
+            return
+        menu.clear()
+        items = self._recent_load()
+        if not items:
+            act = menu.addAction('（暂无 —— 打开项目后自动记录）')
+            act.setEnabled(False)
+            return
+        for p in items:
+            act = menu.addAction('%s  (%s)' % (os.path.basename(p) or p, p))
+            act.triggered.connect(lambda _c=False, d=p: self._apply_root(d))
+
+    def _build_project_page(self):
+        page = QWidget()
+        vl = QVBoxLayout(page)
+        vl.setContentsMargins(2, 2, 2, 2)
+        self.proj_cur_lab = self._mk_label('', bold=True)
+        vl.addWidget(self.proj_cur_lab)
+        vl.addWidget(self._mk_label('最近项目（双击切换；也可在下方输入行粘贴路径）',
+                                    small=True, muted=True))
+        self.project_list = QListWidget(page)
+        self.project_list.setStyleSheet('font-family: Consolas; font-size: 9pt;')
+        self.project_list.itemDoubleClicked.connect(
+            lambda it: self._apply_root(it.data(Qt.UserRole)))
+        vl.addWidget(self.project_list, 1)
+        vl.addWidget(self._mk_label(
+            '新建：输入行填一个新目录路径 → 「创建新项目」（自动初始化 project.json）\n'
+            '打开：输入行填已有项目根路径 → 「打开项目」；「保存项目」写回 project.json',
+            small=True, muted=True))
+        return page
+
+    def _project_reload_list(self):
+        self.proj_cur_lab.setText('当前项目：%s' % self.root_dir)
+        self.project_list.clear()
+        for p in self._recent_load():
+            if os.path.abspath(p) == os.path.abspath(self.root_dir):
+                continue
+            it = QListWidgetItem('%s  —  %s' % (os.path.basename(p) or p, p))
+            it.setData(Qt.UserRole, p)
+            self.project_list.addItem(it)
+
+    def _project_create(self, path: str):
+        """新建项目：建目录 + 初始化 project.json，然后切换过去。"""
+        d = str(path or '').strip().strip('"').strip("'")
+        if not d:
+            self._log('请先在输入行填写新项目的目录绝对路径')
+            return
+        d = os.path.abspath(d)
+        if os.path.isfile(d):
+            self._log('路径已是文件，不能作为项目根：%s' % d)
+            return
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception as e:
+            self._log('创建项目目录失败：%s' % e)
+            return
+        # project.json 由 save_config 统一创建
+        cfg = pcfg.load_config(d)
+        pcfg.save_config(d, cfg)
+        self._log('新项目已创建：%s' % d)
+        self._apply_root(d)
+
+    def _project_save(self):
+        """保存项目：把当前内存配置写回 project.json（平时改动即自动保存）。"""
+        cfg = pcfg.load_config(self.root_dir)
+        if cfg is None:
+            self._log('保存失败：当前项目配置不可读')
+            return
+        if pcfg.save_config(self.root_dir, cfg):
+            self._log('项目已保存：%s' % pcfg.config_path(self.root_dir))
+        else:
+            self._log('保存失败：无法写 %s' % pcfg.config_path(self.root_dir))
+
+    def _show_func_project(self, mode: str = 'open'):
+        self._project_mode = mode
+        self.func_title.setText('项目管理')
+        self.func_stack.setCurrentIndex(4)
+        self._func_key = 'project'
+        self._func_input_kind = 'project'
+        self._fill_func_input('project')
+        self._rebuild_func_actions([
+            ('创建新项目', lambda: self._project_create(
+                self.func_input_combo.currentText())),
+            ('打开项目', lambda: self._apply_root(
+                self.func_input_combo.currentText())),
+            ('保存项目', self._project_save),
+            ('刷新列表', self._show_func_project),
+        ])
+        self._project_reload_list()
+        self.right_nb.setCurrentIndex(1)
+
+    def _menu_new_project(self):
+        self._show_func_project('new')
+
+    def _menu_open_project(self):
+        self._show_func_project('open')
+
+    def _menu_save_project(self):
+        self._project_save()
+
+    def _build_menubar(self):
+        """【R89/R95/R102】菜单栏：文件 / 数据 / 解释处理 / 交互绘图 / 项目 —— 五个同级菜单。
+
+        原来排成一排的功能区按钮全部收到菜单里，入口只有一个层级：
+          文件   新建/打开/保存项目、最近项目、退出
+          数据   添加井（单井数据进项目）、数据加载（多井）、清洗、质检、导入、导出、变量库
+          解释处理 快速解释、综合解释、气测解释、核磁处理、电成像处理
+          交互绘图 打开交互绘图（当前井/选井）、已开图窗列表
+          项目   批量添加井、批量快速解释、批量综合解释
+        """
+        mb = self.win.menuBar()
+        mfile = mb.addMenu('文件(&F)')
+        act_new = QAction('新建项目…', self.win)
+        act_new.triggered.connect(self._menu_new_project)
+        mfile.addAction(act_new)
+        act_open = QAction('打开项目…', self.win)
+        act_open.triggered.connect(self._menu_open_project)
+        mfile.addAction(act_open)
+        act_save = QAction('保存项目', self.win)
+        act_save.triggered.connect(self._menu_save_project)
+        mfile.addAction(act_save)
+        self._recent_menu = mfile.addMenu('最近项目')
+        self._fill_recent_menu()
+        mfile.addSeparator()
+        act_quit = QAction('退出', self.win)
+        act_quit.triggered.connect(self._close)
+        mfile.addAction(act_quit)
+
+        # ---- 数据（含单井 / 多井加载、添加井）----
+        mdata = mb.addMenu('数据(&D)')
+        for label, tip, slot in (
+                ('添加井…', '浏览文件建井并加载（不存在的井名自动新建）；单井数据统一从这里进项目',
+                 self._menu_add_well),
+                ('数据加载（多井）…', '一次选多口井的文件，按 LAS 头井名自动分井加载',
+                 self._menu_load_multi),
+                (None, '', None),
+                ('数据清洗', '单位归一 + 缺测/非法值 + 深度整理', self._show_func_clean),
+                ('数据质检', '深度/曲线/值域检查并出报告', self._show_func_qc),
+                ('数据导入', '复制外部数据到井资料目录', self._show_func_import),
+                ('数据导出', '曲线集导出 CSV / XLSX / LAS / DLIS', self._show_func_export),
+                ('变量库', '族 → 分支变量 → 图例：增删改与绘图方式',
+                 self._show_func_catalog)):
+            if label is None:
+                mdata.addSeparator()
+                continue
+            act = QAction(label, self.win)
+            act.setStatusTip(tip)
+            act.triggered.connect(lambda _c=False, f=slot: f())
+            mdata.addAction(act)
+
+        # ---- 解释处理 ----
+        # 【R110】菜单点即执行：选中井/数据集后点作业名直接开跑，不再落到
+        #   功能页里要求"对选中井执行"再点一下。参数微调仍可右键井设置。
+        mproc = mb.addMenu('解释处理(&I)')
+        for label, tip, slot in (
+                ('快速解释（QuickLook）', '选中井/数据集 → 立即出图',
+                 lambda: self._run_job('quicklook')),
+                ('综合解释', '选中井/数据集 → 立即执行完整解释',
+                 lambda: self._run_job('comprehensive')),
+                ('气测解释', '图版法 ITP + 相对异常曲线',
+                 lambda: self._run_job('gas')),
+                ('核磁处理', 'T2 谱 / 孔隙度 / 渗透率',
+                 lambda: self._run_job('nmr')),
+                ('电成像处理', '孔隙 / 溶孔 / 裂缝识别',
+                 lambda: self._run_job('fmi'))):
+            act = QAction(label, self.win)
+            act.setStatusTip(tip)
+            act.triggered.connect(lambda _c=False, f=slot: f())
+            mproc.addAction(act)
+
+        # ---- 交互绘图（独立模块 logvis，与文件/数据/解释处理同级）----
+        # 【R103 用户定案】交互绘图原本挂在"解释处理"里，但它不是解释作业，
+        # 是独立作图工具，因此提为与文件同级的顶级菜单。
+        mvis = mb.addMenu('交互绘图(&V)')
+        for label, tip, slot in (
+                ('打开交互绘图（当前井）…', '读该井产物/原始 LAS/源资料成图，可拖曲线继续改',
+                 self._menu_logview),
+                ('打开交互绘图（指定数据文件）…', '直接选 LAS/CSV/XLSX 成图，不经过解释流程',
+                 self._menu_logview_file),
+                ('已开图窗列表…', '列出本会话已打开的绘图窗口',
+                 self._menu_logview_list)):
+            act = QAction(label, self.win)
+            act.setStatusTip(tip)
+            act.triggered.connect(lambda _c=False, f=slot: f())
+            mvis.addAction(act)
+
+        # ---- 设置 ----
+        mset = mb.addMenu('设置(&S)')
+        act_pdf = QAction('PDF 输出模式…（当前：%s）' % self._pdf_output_mode_cn(),
+                          self.win)
+        self._act_pdf_mode = act_pdf
+        act_pdf.setStatusTip('快速解释图/综合图统一设置：矢量（默认）或位图')
+        act_pdf.triggered.connect(self._menu_pdf_output_mode)
+        mset.addAction(act_pdf)
+
+        # ---- 项目（批量）----
+        mproj = mb.addMenu('项目(&P)')
+        for label, tip, slot in (
+                ('批量添加井…', '按文件批量登记多口井', self._menu_add_wells_batch),
+                ('批量快速解释', '对待解释井批量 QuickLook',
+                 lambda: self._run_batch('quicklook')),
+                ('批量综合解释', '对待解释井批量综合解释',
+                 lambda: self._run_batch('comprehensive'))):
+            act = QAction(label, self.win)
+            act.setStatusTip(tip)
+            act.triggered.connect(lambda _c=False, f=slot: f())
+            mproj.addAction(act)
+
+    def _pdf_output_mode(self):
+        """读模板里的 PDF 输出模式（qlpt 优先，cmpt 兜底；默认 vector）。"""
+        _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for _name in ('qlpt.json', 'cmpt.json'):
+            try:
+                _p = os.path.join(_root, 'templates', _name)
+                with open(_p, encoding='utf-8') as _f:
+                    _m = ((json.load(_f) or {}).get('figure') or {}).get('pdf_mode')
+                if str(_m or '').strip().lower() in ('vector', 'raster'):
+                    return str(_m).strip().lower()
+            except Exception:
+                continue
+        return 'vector'
+
+    def _pdf_output_mode_cn(self):
+        return '矢量' if self._pdf_output_mode() == 'vector' else '位图'
+
+    def _menu_pdf_output_mode(self):
+        _cur = self._pdf_output_mode()
+        _items = ['矢量（默认，纹理不失真）', '位图（兼容旧版，速度快）']
+        _idx = 0 if _cur == 'vector' else 1
+        _txt, _ok = QInputDialog.getItem(
+            self.win, 'PDF 输出设置', '快速解释图/综合图统一输出模式：',
+            _items, _idx, False)
+        if not _ok:
+            return
+        _mode = 'vector' if _txt.startswith('矢量') else 'raster'
+        _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        _changed = []
+        for _name in ('qlpt.json', 'cmpt.json'):
+            _p = os.path.join(_root, 'templates', _name)
+            try:
+                with open(_p, encoding='utf-8') as _f:
+                    _d = json.load(_f)
+                _d.setdefault('figure', {})['pdf_mode'] = _mode
+                with open(_p, 'w', encoding='utf-8') as _f:
+                    json.dump(_d, _f, ensure_ascii=False, indent=2)
+                _changed.append(_name)
+            except Exception as _e:
+                self._log('写入 %s 失败：%s' % (_name, _e))
+        self._log('PDF 输出模式已设为 %s（%s）' %
+                  ('矢量' if _mode == 'vector' else '位图', ', '.join(_changed)))
+        try:
+            self._act_pdf_mode.setText(
+                'PDF 输出模式…（当前：%s）' %
+                ('矢量' if _mode == 'vector' else '位图'))
+        except Exception:
+            pass
+        QMessageBox.information(
+            self.win, 'PDF 输出设置',
+            '已设为 %s，并写入模板；下次快速解释/综合图生效。' %
+            ('矢量' if _mode == 'vector' else '位图'))
+
+    def _menu_open_root_dir(self):
+        try:
+            os.startfile(self.root_dir)  # noqa: S606
+            self._log('已打开项目根：%s' % self.root_dir)
+        except Exception as e:
+            self._log('打开项目根失败：%s' % e)
+
+    def _update_title(self):
+        # 【R95】品牌名只出现在窗口标题栏，界面内（含页头、文件菜单）不再重复。
+        self.win.setWindowTitle('智能测井解释系统 · 项目工作台　[%s]'
+                               % (os.path.basename(self.root_dir) or self.root_dir))
+
+
+    def _cond_refresh_options(self, w):
+        all_ds = list(w.datasets) + list(w.source_datasets)
+        fams = sorted({v.family for d in all_ds for v in d.variables if v.family})
+        units = sorted({v.unit for d in all_ds for v in d.variables if v.unit})
+        kinds = sorted({v.kind for d in all_ds for v in d.variables})
+        for cb, vals in ((self.cond_group, vc.all_group_names()),
+                         (self.cond_family, fams), (self.cond_unit, units),
+                         (self.cond_kind, kinds)):
+            cur = cb.currentText()
+            cb.blockSignals(True)
+            cb.clear()
+            cb.addItem('')
+            cb.addItems([str(x) for x in vals])
+            if cur:
+                cb.setEditText(cur)
+            cb.blockSignals(False)
+
+    def _cond_run(self):
+        w = self._selected_well()
+        if not w:
+            self._log('请先选中一口井')
+            return
+        sel = pm.conditional_select(
+            pm.Project(self.project.name, self.project.path, [w]),
+            group=self.cond_group.currentText().strip(),
+            family=self.cond_family.currentText().strip(),
+            unit=self.cond_unit.currentText().strip(),
+            kind=self.cond_kind.currentText().strip())
+        lines = []
+        for well, dss in sel.items():
+            for dn, vs in dss.items():
+                lines.append('%s / %s\n' % (well, dn))
+                for v in vs:
+                    lines.append('    %s\n' % v)
+                lines.append('\n')
+        self.cond_result.clear()
+        self.cond_result.insert('1.0', ''.join(lines) or '（无匹配变量）')
+
+    def _show_func_conditional(self):
+        w = self._selected_well()
+        self.func_title.setText('条件选择变量')
+        self.func_stack.setCurrentIndex(2)
+        self._func_key = 'conditional'
+        self._func_input_kind = ''
+        self._fill_func_input('')
+        while self.func_actions.count():
+            item = self.func_actions.takeAt(0)
+            wd = item.widget()
+            if wd is not None:
+                wd.deleteLater()
+        for label, slot in (('执行选择', self._cond_run),
+                            ('清空结果', lambda: self.cond_result.clear())):
+            b = self._mk_button(None, label, slot)
+            b.setMaximumWidth(120)
+            self.func_actions.addWidget(b)
+        self.func_actions.addStretch(1)
+        self._cond_refresh_options(w or pm.Well(''))
+        self.right_nb.setCurrentIndex(1)
+
+    def _set_func(self, title: str, text: str, actions: list[tuple[str, object]],
+                  key: str = '', input_kind: str = ''):
+        """切换右侧「功能」页内容并重建动作按钮/输入行。"""
+        self.func_title.setText(title)
+        self.func_stack.setCurrentIndex(0)
+        self.func_text.configure(state='normal')
+        self.func_text.delete('1.0', 'end')
+        self.func_text.insert('1.0', text or '')
+        self.func_text.configure(state='disabled')
+        while self.func_actions.count():
+            item = self.func_actions.takeAt(0)
+            wd = item.widget()
+            if wd is not None:
+                wd.deleteLater()
+        for label, slot in actions:
+            b = self._mk_button(None, label, slot)
+            b.setMaximumWidth(150)
+            self.func_actions.addWidget(b)
+        self.func_actions.addStretch(1)
+        self._func_key = key
+        self._func_input_kind = input_kind
+        self._fill_func_input(input_kind)
+        self.right_nb.setCurrentIndex(1)
+
+    def _rebuild_func_actions(self, actions: list[tuple[str, object]]):
+        """清空并重建功能页动作按钮（供各功能页复用）。"""
+        while self.func_actions.count():
+            item = self.func_actions.takeAt(0)
+            wd = item.widget()
+            if wd is not None:
+                wd.deleteLater()
+        for label, slot in actions:
+            b = self._mk_button(None, label, slot)
+            b.setMaximumWidth(150)
+            self.func_actions.addWidget(b)
+        self.func_actions.addStretch(1)
+
+    def _fill_func_input(self, kind: str):
+        """输入行选项来自「数据加载」的扫描结果，避免任何弹窗。
+
+        【R88】roots / batch_add 两类不依赖选中井：候选 = 候选源根本身。
+        """
+        row = getattr(self, 'func_input_row', None)
+        if row is None:
+            return
+        for i in range(row.count()):
+            item = row.itemAt(i)
+            wd = item.widget()
+            if wd is not None:
+                wd.setVisible(bool(kind))
+        if not kind:
+            return
+        self.func_input_type.setVisible(kind == 'import')
+        w = self._selected_well()
+        cb = self.func_input_combo
+        cb.blockSignals(True)
+        cb.clear()
+        choices: list[str] = []
+        current = ''
+        lab, apply_text = '输入路径（下拉来自数据加载扫描，也可直接粘贴）', '应用输入'
+        if kind == 'project':
+            recent = self._recent_load()
+            choices = [p for p in recent
+                       if os.path.abspath(p) != os.path.abspath(self.root_dir)]
+            if self.root_dir not in choices:
+                choices.insert(0, self.root_dir)
+            lab, apply_text = '项目根目录路径（下拉 = 最近项目，也可直接粘贴）', \
+                '创建新项目' if getattr(self, '_project_mode', '') == 'new' else '打开项目'
+        elif kind == 'batch_add':
+            # 【R92】数据源来自「浏览文件夹」；下拉仅保留最近选中的目录，便于复选
+            choices = [p for p in (getattr(self, '_last_source_dir', ''),
+                                   self.root_dir) if p]
+            lab, apply_text = '数据源目录（点「浏览文件夹」选择，也可直接粘贴）', '扫描候选井'
+        elif kind == 'logview':
+            # 【R91】交互绘图页：候选 = 模板库已有模板，输入框 = 模板名（可输入新名）
+            try:
+                from logvis import list_logvis_templates as _lv_tpls
+                choices = _lv_tpls()
+            except Exception:
+                choices = []
+            lab, apply_text = '模板名（下拉 = 已有模板，也可输入新名）', '打开模板'
+        elif w:
+            out = self._well_out_dir(w)
+            found = dop.discover_inputs(w.source_dir or '', out)
+            opt_key = kind
+            if kind == 'import':
+                opt_key = self.func_input_type.currentData() or 'las'
+                if opt_key == 'source_dir':
+                    # 【R92】源根取消：数据源目录 = 该井已绑定的源目录（浏览时绑定）
+                    choices = [w.source_dir] if w.source_dir else []
+                    current = w.source_dir or ''
+                else:
+                    # 导入面板候选 = 井自有目录扫描（源根已取消，不再跨目录扫描）
+                    choices = list(found.get(opt_key, []))
+                    current = pcfg.well_options(self.root_dir, w.name).get(opt_key, '')
+            else:
+                choices = list(found.get(kind, []))
+                if kind == 'las':
+                    auto = pjob.find_main_las(w.source_dir or '')
+                    if auto and auto not in choices:
+                        choices.insert(0, auto)
+                current = pcfg.well_options(self.root_dir, w.name).get(opt_key, '')
+        for p in choices:
+            cb.addItem(p)
+        if current and current not in choices:
+            cb.insertItem(0, current)
+        cb.setEditText(current)
+        self.func_input_lab.setText(lab)
+        self.func_input_apply.setText(apply_text)
+        cb.blockSignals(False)
+
+    def _scan_roots_for_kind(self, kind: str, limit: int = 200) -> list[str]:
+        """【R88】在候选源根里扫描同类资料文件（有界深度/数量，只读）。
+
+        导入面板的候选不再局限于井自有目录 —— 未关联源目录的井也能
+        直接从候选源根里挑外部文件导入。
+        """
+        exts = {'las': ('.las', '.las2'),
+                'gas': ('.csv', '.txt', '.dat', '.xls', '.xlsx', '.las'),
+                'nmr': ('.csv', '.xlsx', '.xls', '.dlis'),
+                'fmi': ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.csv', '.las'),
+                'config': ('.json',)}.get(kind)
+        out: list[str] = []
+        if not exts:
+            return out
+        for sr in pcfg.source_roots(self.root_dir):
+            if not os.path.isdir(sr):
+                continue
+            for base, dirs, files in os.walk(sr):
+                if base[len(sr):].count(os.sep) >= 4:
+                    dirs[:] = []
+                dirs[:] = [d for d in dirs if not d.startswith('.') and not d.startswith('_')]
+                for fn in files:
+                    if fn.lower().endswith(exts):
+                        out.append(os.path.join(base, fn))
+                        if len(out) >= limit:
+                            return out
+        return out
+
+    def _apply_func_input(self):
+        """输入行的统一入口：按当前功能页路由（全程无对话框）。
+
+        【R88】导入面板的文件类型 = **导入并指定**：先把外部文件复制到
+        井的原始资料目录（没有则自动建立并登记），再把井级指定指向
+        复制后的文件 —— 此前只写配置不复制，外部文件根本进不了项目。
+        """
+        kind = getattr(self, '_func_input_kind', '')
+        val = self.func_input_combo.currentText().strip()
+        if not kind:
+            return
+        if kind == 'batch_add':
+            self._batch_scan()
+            return
+        if kind == 'project':
+            if getattr(self, '_project_mode', '') == 'new':
+                self._project_create(val)
+            else:
+                self._apply_root(val)
+            return
+        if kind == 'logview':
+            # 【R91】交互绘图页：输入行 = 模板名 →「应用输入」= 打开模板
+            self._func_lv_open()
+            return
+        w = self._selected_well()
+        if not w:
+            self._log('请先选中一口井')
+            return
+        opt_key = kind
+        if kind == 'import':
+            opt_key = self.func_input_type.currentData() or 'las'
+        if opt_key == 'source_dir':
+            if not val or not os.path.isdir(val):
+                self._log('请输入存在的原始资料目录绝对路径')
+                return
+            if pcfg.bind_well(self.root_dir, w.name, val):
+                self._log('已关联源目录：%s → %s' % (w.name, val))
+                self.refresh()
+            else:
+                self._log('关联源目录失败：项目配置不可写')
+            self._show_func_import()
+            return
+        if kind == 'import':
+            if not val or not os.path.isfile(val):
+                self._log('请输入存在的文件绝对路径再导入')
+                return
+            dest = w.source_dir or os.path.join(self.root_dir, 'sources', w.name)
+            if not w.source_dir:
+                if not pcfg.bind_well(self.root_dir, w.name, dest):
+                    self._log('导入失败：无法为井 %s 建立源目录登记' % w.name)
+                    return
+                self._log('已为井 %s 自动建立源目录：%s' % (w.name, dest))
+            r = dop.import_files([val], dest)
+            if r.get('copied'):
+                copied = r['copied'][0]
+                pcfg.set_well_option(self.root_dir, w.name, opt_key, copied)
+                self._log('已导入并指定 %s：%s → %s'
+                          % (pcfg.WELL_OPTION_LABELS.get(opt_key, opt_key),
+                             os.path.basename(val), dest))
+                self.refresh()
+            for s in r.get('skipped') or []:
+                self._log('跳过：%s' % s)
+            if not r.get('ok') and r.get('error'):
+                self._log('导入失败：%s' % r['error'])
+            self._show_func_import()
+            return
+        if pcfg.set_well_option(self.root_dir, w.name, opt_key, val):
+            self._log('已指定 %s：%s' % (pcfg.WELL_OPTION_LABELS.get(opt_key, opt_key),
+                                       val or '（清除，回到自动探测）'))
+            self.refresh()
+            key = getattr(self, '_func_key', '')
+            if key in pjob.JOB_TYPES:
+                self._show_func_job(key)
+        else:
+            self._log('输入应用失败：项目配置不可写')
+
+    def _copy_func_input(self):
+        """把输入行里的外部文件复制到当前井的原始资料目录（无文件对话框）。
+
+        【R88】井未关联源目录时自动建立 ``<项目根>/sources/<井名>`` 并登记；
+        路径先校验，导入后按导入面板当前所选类型写入井级指定。
+        """
+        w = self._selected_well()
+        val = self.func_input_combo.currentText().strip()
+        if not w or not val:
+            self._log('请先选中井并在输入行填写文件路径')
+            return
+        if not os.path.isfile(val):
+            self._log('输入的路径不是存在的文件：%s' % val)
+            return
+        dest = w.source_dir or os.path.join(self.root_dir, 'sources', w.name)
+        if not w.source_dir:
+            if not pcfg.bind_well(self.root_dir, w.name, dest):
+                self._log('导入失败：无法为井 %s 建立源目录登记' % w.name)
+                return
+            self._log('已为井 %s 自动建立源目录：%s' % (w.name, dest))
+        r = dop.import_files([val], dest)
+        if r.get('copied'):
+            self._log('已导入 %d 个文件：%s → %s'
+                      % (len(r['copied']),
+                         '、'.join(os.path.basename(p) for p in r['copied']), dest))
+            kind = getattr(self, '_func_input_kind', '')
+            opt_key = self.func_input_type.currentData() if kind == 'import' else None
+            if opt_key and opt_key in pcfg.WELL_OPTIONS:
+                pcfg.set_well_option(self.root_dir, w.name, opt_key, r['copied'][0])
+            self.refresh()
+        for s in r.get('skipped') or []:
+            self._log('跳过：%s' % s)
+        if not r.get('ok') and r.get('error'):
+            self._log('导入失败：%s' % r['error'])
+        self._show_func_import()
+
+    def _func_head(self, w) -> str:
+        if not w:
+            return '未选中井 —— 请先在左侧项目树选择一口井。\n'
+        return ('井：%s\n源目录：%s\n产物目录：%s\n\n'
+                % (w.name, w.source_dir or '（未关联）', self._well_out_dir(w)))
+
+    def _func_text(self, key: str) -> str:
+        w = self._selected_well()
+        head = self._func_head(w)
+        if not w:
+            return head
+        out = self._well_out_dir(w)
+        if key == 'load':
+            lines = [head + '数据加载：按**文件**精确选择（不扫目录）→ 复制进入库目录并登记。',
+                     '入库目录：%s' % os.path.join(self.root_dir, 'sources', w.name)]
+            files = pcfg.well_files(self.root_dir, w.name)
+            if files:
+                lines.append('已加载（每类唯一）：')
+                for it in files:
+                    lines.append('  %-8s %s'
+                                 % (pcfg.FILE_ROLE_LABELS.get(it['role'], it['role']),
+                                    os.path.basename(it['path'])))
+            else:
+                lines.append('已加载：尚未按文件加载（该井暂无唯一数据源）')
+            lines.append('')
+            lines.append('操作：点「浏览文件…」多选 LAS / 气测 / 录井图 / 测试数据')
+            lines.append('      → 「启动数据加载」；同类再加载会替换旧的那一个。')
+            return '\n'.join(lines)
+        if key == 'clean':
+            csv = self._processed_csv(w)
+            lines = [head + '数据清洗：单位归一、缺测/非法值清理、深度去重排序。',
+                     '输入曲线集：%s' % (csv or '（未找到 <井名>_processed.csv）')]
+            for name in ('%s_cleaned.csv' % w.name, '%s_data_clean_report.json' % w.name):
+                p = os.path.join(out, name)
+                lines.append('%s：%s' % (name, '已存在' if os.path.isfile(p) else '尚未生成'))
+            return '\n'.join(lines)
+        if key == 'qc':
+            csv = self._processed_csv(w)
+            p = os.path.join(out, '%s_qc_report.json' % w.name)
+            lines = [head + '数据质检：深度列、采样间隔、关键曲线、值域、缺测统计。',
+                     '输入曲线集：%s' % (csv or '（未找到 <井名>_processed.csv）'),
+                     '质检报告：%s' % (p if os.path.isfile(p) else '尚未生成')]
+            if os.path.isfile(p):
+                try:
+                    with open(p, 'r', encoding='utf-8') as f:
+                        r = json.load(f)
+                    lines.append('等级：%s ｜ 错误 %s ｜ 警告 %s ｜ 记录 %s 行'
+                                 % (r.get('level'), r.get('errors'), r.get('warnings'), r.get('rows')))
+                    for c in (r.get('checks') or [])[:8]:
+                        lines.append('  [%s] %s：%s' % (c.get('level'), c.get('item'), c.get('detail')))
+                except Exception:
+                    pass
+            return '\n'.join(lines)
+        if key == 'import':
+            opts = pcfg.well_options(self.root_dir, w.name)
+            lines = [head + '数据导入：把外部数据复制到井的原始资料目录（源文件不动）。']
+            for k in pcfg.WELL_OPTIONS:
+                lines.append('  %-10s：%s' % (pcfg.WELL_OPTION_LABELS.get(k, k),
+                                             opts.get(k) or '（未指定，自动探测）'))
+            return '\n'.join(lines)
+        if key == 'export':
+            csv = self._processed_csv(w)
+            cols = dop.columns_of(csv)
+            lines = [head + '数据导出：把解释曲线集导出为 CSV / XLSX / LAS / DLIS（不覆盖源文件）。',
+                     '源曲线集：%s' % (csv or '（未找到）'),
+                     '列数：%d ｜ 前 24 列：%s' % (len(cols), ', '.join(cols[:24]))]
+            return '\n'.join(lines)
+        if key in ('quicklook', 'comprehensive', 'gas', 'nmr', 'fmi'):
+            opts = pcfg.well_options(self.root_dir, w.name)
+            desc = {
+                'quicklook': '快速解释图（QuickLook）：一键出草图与主要解释曲线。',
+                'comprehensive': '综合解释：完整测井解释流程（岩性/流体/层段/图件）。',
+                'gas': '气测解释：图版法 ITP + 同井相对异常 → 对齐主深度的曲线变量。',
+                'nmr': '核磁处理：T2 谱、T1、扩散系数、孔隙度与渗透率。',
+                'fmi': '电成像处理：微电阻率图像的孔隙、溶孔与裂缝识别。',
+            }[key]
+            input_key = {'gas': 'gas', 'nmr': 'nmr', 'fmi': 'fmi'}.get(key)
+            lines = [head + desc,
+                     '执行方式：独立子进程，产物自动归入 output/%s/' % w.name]
+            if input_key:
+                lines.append('指定输入：%s' % (opts.get(input_key) or '（未指定 → 自动探测源目录）'))
+            else:
+                lines.append('主 LAS：%s' % (opts.get('las') or '（自动探测源目录）'))
+            patterns = {'gas': ('*gas_curves.csv', '*gas_result.json'),
+                        'nmr': ('*_nmr_results_*.csv', '*_nmr_result.json', '*.png'),
+                        'fmi': ('*_fmi_results.csv', '*_fmi_result.json', '*.png')}.get(key, ())
+            import glob
+            for pat in patterns:
+                hits = sorted(glob.glob(os.path.join(out, pat)))
+                lines.append('产物 %-22s：%d 个%s' % (
+                    pat, len(hits), ('（最新：%s）' % os.path.basename(hits[-1])) if hits else ''))
+            return '\n'.join(lines)
+        if key == 'logview':
+            n_tpl = len(_lv_templates_safe())
+            return (head + '交互绘图（logvis）是**独立功能区**（R91）：\n'
+                    '  · 项目树井下「曲线」节点展开全部曲线，拖进绘图区即自动按族成图\n'
+                    '    （数值曲线 → 线性/对数道；岩性/解释结论 → 色块道；核磁谱/波形/成像 → 二维道）；\n'
+                    '  · 模板：新建空白版式 → 拖曲线布局 → 保存/另存为模板（templates/logvis/），\n'
+                    '    换井打开同一模板即可复用（模板 %d 个）；\n'
+                    '  · 保存图形：PNG/PDF 直接落到井产物目录；\n'
+                    '  · 再次打开自动载入该井上次保存的布局继续修改。\n'
+                    % n_tpl)
+        return head
+
+    def _menu_load_single(self):
+        """菜单：数据 → 数据加载（单井）。"""
+        self._show_func_load(multi=False)
+
+    def _menu_load_multi(self):
+        """菜单：数据 → 数据加载（多井）。"""
+        self._show_func_load(multi=True)
+
+    def _show_func_load(self, multi: bool = False):
+        """【R94/R95】数据加载：浏览**文件**（不是扫描目录）。
+
+        ``multi=True`` 时按 LAS 头井名把文件自动分到各井，一次性加载多口井。
+        每类资料只有一个来源，同类再加载即替换。
+        """
+        self._pick_multi = bool(multi)
+        self.func_title.setText(
+            '数据加载·多井（浏览文件 → 按 LAS 头井名自动分井加载）' if multi else
+            '数据加载（浏览文件 → 选 LAS / 气测 / 录井图 / 测试数据 → 加载进井）')
+        self.func_stack.setCurrentIndex(3)
+        self._func_key = 'load'
+        self._func_input_kind = 'load'
+        w = self._selected_well()
+        if w is not None and not self.batch_name_edit.text().strip():
+            self.batch_name_edit.setText(w.name)
+        self.batch_name_edit.setEnabled(not multi)
+        if multi:
+            self.batch_name_edit.setPlaceholderText('多井模式：按 LAS 头井名 / 所在目录名自动分井')
+        self._pick_reload_list()
+        self._rebuild_func_actions(
+            [('浏览文件…', self._batch_browse),
+             ('批量加载（自动分井）', self._batch_apply_multi),
+             ('移除所选文件', self._batch_remove),
+             ('清空列表', self._batch_clear)] if multi else
+            [('浏览文件…', self._batch_browse),
+             ('启动数据加载', self._batch_apply),
+             ('移除所选文件', self._batch_remove),
+             ('打开数据目录', self._menu_open_dir),
+             ('交互绘图', self._show_func_logview)])
+        self.right_nb.setCurrentIndex(1)
+
+    def _well_name_of_file(self, path: str) -> str:
+        """多井加载时给单个文件定归属井名。
+
+        优先 LAS 头里的井名；表格/PDF 这类没有井名的，用所在目录名
+        （去掉末尾 `_20250425` 这种日期后缀），并与已登记井名对齐。
+        """
+        ext = os.path.splitext(path)[1].lower()
+        if ext in ('.las', '.las2'):
+            try:
+                n = pm.las_well_name(path) or ''
+            except Exception:
+                n = ''
+            if n:
+                return n
+        base = os.path.basename(os.path.dirname(os.path.abspath(path))).rstrip('\\/')
+        head, _, tail = base.rpartition('_')
+        if head and tail.isdigit() and len(tail) >= 6:
+            base = head
+        known = {k.lower(): k for k in pcfg.registered_wells(self.root_dir)}
+        return known.get(base.lower(), base or 'WELL')
+
+    def _batch_apply_multi(self):
+        """多井加载：按文件归属井分组 → 每井复制+登记（同名替换、不同名并存）→ 刷新树。"""
+        if not self._batch_files:
+            self._log('请先点「浏览文件…」选择要加载的数据文件')
+            return
+        groups: dict[str, list[str]] = {}
+        for p in list(self._batch_files):
+            groups.setdefault(self._well_name_of_file(p), []).append(p)
+        self._log('多井加载：%d 个文件 → %d 口井' % (len(self._batch_files), len(groups)))
+        total, failed = 0, 0
+        empty_dirs = []
+        for name, files in sorted(groups.items()):
+            self._log('  %s ← %d 个文件（%s）' % (
+                name, len(files),
+                '；'.join('%s/%s' % (pcfg.FILE_ROLE_LABELS.get(pcfg.file_role(f), '?'),
+                                     os.path.basename(f)) for f in files[:4])
+                + ('…' if len(files) > 4 else '')))
+            keep = self._batch_files
+            self._batch_files = files
+            ok_n, rep_n, fails = self._load_files_into_well(name)
+            self._batch_files = keep
+            if ok_n:
+                self._bind_auto_source(name, os.path.join(self.root_dir, 'sources', name))
+                total += ok_n
+                failed += len(fails)
+                self._log('    登记 %d 个（替换 %d）%s' % (
+                    ok_n, rep_n, ('，失败 %d' % len(fails)) if fails else ''))
+            else:
+                failed += len(fails) or 1
+                self._log('    无一成功，跳过')
+        self._batch_files = []
+        self.batch_list.clear()
+        self.batch_path_lab.setText('（多井加载完成：%d 个文件入库，失败 %d）' % (total, failed))
+        self.refresh()
+        if groups:
+            self._select_well(sorted(groups)[0])
+        self._show_func_load(multi=True)
+
+    def _ingest_well(self, name: str, src_dir: str) -> bool:
+        """把源目录的 LAS / 气测 / 基础资料**复制**进 ``<项目根>/sources/<井名>``。
+
+        只复制、不移动、不删源文件；同名文件默认不覆盖，但**源文件更新过**
+        （mtime 更新）时会刷新一份。复制完成后把该井的 source_dir 指向
+        复制后的目录（图头信息也从这里读），原始目录记在 origin_dir 里备查。
+        """
+        dest = os.path.join(self.root_dir, 'sources', name)
+        found = dop.discover_inputs(src_dir)
+        files = (list(found.get('las') or [])
+                 + list(found.get('gas') or [])
+                 + list(found.get('doc') or []))
+        if not files:
+            self._log('入库失败：%s 下没有发现 LAS / 气测 / 基础资料' % src_dir)
+            return False
+        self._log('入库：%s ← %s' % (name, src_dir))
+        r = dop.import_files(files, dest, overwrite=False)
+        copied = r.get('copied') or []
+        skipped = r.get('skipped') or []
+        self._log('  新增 %d 个文件 → %s' % (len(copied), dest))
+        # 同名但源更新的文件：刷新一份（src 是主数据，dest 是项目副本）
+        refreshed = 0
+        for s in skipped:
+            base = s.split('（')[0].strip()
+            src = next((f for f in files if os.path.basename(f) == base), '')
+            dst = os.path.join(dest, base)
+            try:
+                if src and os.path.isfile(dst) \
+                        and os.path.getmtime(src) > os.path.getmtime(dst):
+                    if dop.import_files([src], dest, overwrite=True).get('ok'):
+                        refreshed += 1
+            except Exception:
+                pass
+        if refreshed:
+            self._log('  刷新 %d 个更新过的同名文件' % refreshed)
+        _skip_left = len(skipped) - refreshed
+        if _skip_left > 0:
+            self._log('  跳过 %d 个同名文件（内容未更新）' % _skip_left)
+        if not r.get('ok') and r.get('error'):
+            self._log('  复制出错：%s' % r['error'])
+            return False
+        if not pcfg.bind_well(self.root_dir, name, dest,
+                              extra={'origin_dir': self._last_source_dir}):
+            self._log('  入库完成但绑定失败：项目配置不可写')
+            return False
+        return True
+
+    def _load_start(self):
+        """启动数据加载：把浏览到的数据源里的 LAS 复制进 sources/<井名> 再绑定。
+
+        未选中井时：按 LAS 头里的井名（取不到则用目录名）登记成一口新井。
+        """
+        d = getattr(self, '_last_source_dir', '')
+        if not os.path.isdir(d):
+            txt = self.func_input_combo.currentText().strip()
+            d = txt if os.path.isdir(txt) else ''
+        if not d:
+            self._log('请点「浏览数据源…」选择井目录（数据源）后再启动数据加载')
+            return
+        w = self._selected_well()
+        name = w.name if w is not None else ''
+        if not name:
+            try:
+                _main_las = pjob.find_main_las(d)
+                name = pm.las_well_name(_main_las) if _main_las else ''
+            except Exception:
+                name = ''
+            name = name or os.path.basename(d.rstrip('\\/')) or 'WELL'
+        if not self._ingest_well(name, d):
+            return
+        self._log('数据加载完成：%s（LAS 已复制进 %s）'
+                  % (name, os.path.join(self.root_dir, 'sources', name)))
+        self.refresh()
+        self._select_well(name)
+        self._show_func_load()
+
+    def _show_func_clean(self):
+        self._set_func('数据清洗', self._func_text('clean'), [
+            ('执行清洗', self._func_clean_run),
+            ('打开产物目录', self._menu_open_dir),
+        ])
+
+    def _show_func_qc(self):
+        self._set_func('数据质检', self._func_text('qc'), [
+            ('执行质检', self._func_qc_run),
+            ('重新扫描', self.refresh),
+        ])
+
+    def _show_func_import(self):
+        self._set_func('数据导入', self._func_text('import'), [
+            ('复制文件到井目录', self._copy_func_input),
+            ('刷新扫描', self._show_func_import),
+        ], key='import', input_kind='import')
+
+    def _show_func_export(self):
+        self._set_func('数据导出', self._func_text('export'), [
+            ('导出 CSV', lambda: self._func_export_run('csv')),
+            ('导出 XLSX', lambda: self._func_export_run('xlsx')),
+            ('导出 LAS', lambda: self._func_export_run('las')),
+            ('导出 DLIS', lambda: self._func_export_run('dlis')),
+        ])
+
+    def _show_func_job(self, job_type: str):
+        """作业功能页：只做说明与二次执行，**不再是必经步骤**（R110）。
+
+        主入口（菜单/右键/工具栏）已经"点作业名即执行"；这里保留页面是为了
+        看到本次会用的输入文件，以及在结果不理想时重新跑一次。
+        """
+        label = pjob.JOB_TYPES.get(job_type, (job_type, ''))[0]
+        w = self._selected_well()
+        ds = self._selected_dataset()
+        if w is not None:
+            tip = '%s ｜ 井：%s' % (label, w.name)
+            if ds is not None:
+                tip += ' ｜ 数据集：%s' % ds.name
+            self._log(tip)
+        actions = [('重新执行（当前选中井/数据集）', lambda: self._run_job(job_type))]
+        if job_type in ('quicklook', 'comprehensive'):
+            actions.append(('批量执行（待解释井）', lambda: self._run_batch(job_type)))
+        actions.append(('刷新输入显示', lambda: self._show_func_job(job_type)))
+        input_kind = {'quicklook': 'las', 'comprehensive': 'las',
+                      'gas': 'gas', 'nmr': 'nmr', 'fmi': 'fmi'}.get(job_type, '')
+        self._set_func(label, self._func_text(job_type), actions,
+                       key=job_type, input_kind=input_kind)
+
+    def _show_func_logview(self):
+        """【R91】交互绘图独立功能区：模板四动作 + 保存图形，全部作用于选中井。"""
+        self._set_func('交互绘图（logvis）', self._func_text('logview'), [
+            ('打开交互绘图', self._menu_logview),
+            ('新建模板', self._func_lv_new),
+            ('打开模板', self._func_lv_open),
+            ('保存模板', self._func_lv_save),
+            ('另存为模板', self._func_lv_save_as),
+            ('保存图形 PNG', lambda: self._func_lv_export('png')),
+            ('保存图形 PDF', lambda: self._func_lv_export('pdf')),
+        ], input_kind='logview')
+
+    # ---------------- 【R91】交互绘图功能页动作 ----------------
+
+    def _func_lv_input_name(self) -> str:
+        return self.func_input_combo.currentText().strip()
+
+    def _func_lv_new(self):
+        """新建空白模板：开（或前置）选中井的绘图窗口并清空布局。"""
+        win = self._func_lv_window()
+        if win is not None:
+            win.new_template()
+
+    def _func_lv_open(self):
+        win = self._func_lv_window()
+        if win is not None:
+            win.open_template()
+
+    def _func_lv_save(self):
+        win = self._func_lv_window()
+        if win is not None:
+            win.save_template(self._func_lv_input_name())
+            self._log('模板状态见绘图窗口状态栏 / 主界面输出区')
+
+    def _func_lv_save_as(self):
+        win = self._func_lv_window()
+        if win is not None:
+            win.save_template_as()
+        self._fill_func_input('logview')
+
+    def _func_lv_export(self, fmt: str):
+        """保存图形：直接落到井产物目录（无对话框）。"""
+        w = self._selected_well()
+        if not w:
+            self._log('请先选中一口井')
+            return
+        win = self._func_lv_window()
+        if win is None:
+            return
+        out_dir = find_lv_out_dir(self.root_dir, w.name)
+        os.makedirs(out_dir, exist_ok=True)
+        path = os.path.join(out_dir, '%s_logvis.%s' % (w.name, fmt))
+        if win.export_to(path):
+            self._log(f'已保存图形：{path}')
+
+    def _func_lv_window(self):
+        """选中井的绘图窗口（没开则开）；失败已写输出区。"""
+        w = self._selected_well()
+        if not w:
+            self._log('请先选中一口井（交互绘图的模板 / 图形动作作用于选中井）')
+            return None
+        return self._ensure_logview_window(w)
+
+
+    def _func_clean_run(self):
+        w = self._selected_well()
+        if not w or not self._processed_csv(w):
+            self._log('数据清洗需要该井的解释曲线集（先跑快速解释或综合解释）')
+            return
+        r = dop.clean_csv(self._processed_csv(w), self._well_out_dir(w), w.name)
+        if r.get('ok'):
+            self._log('数据清洗完成：%s（%s → %s 行）'
+                      % (r['data'], r.get('rows_in'), r.get('rows_out')))
+            self.refresh()
+        else:
+            self._log('数据清洗失败：%s' % r.get('error'))
+        self._show_func_clean()
+
+    def _func_qc_run(self):
+        w = self._selected_well()
+        if not w or not self._processed_csv(w):
+            self._log('数据质检需要该井的解释曲线集')
+            return
+        r = dop.qc_csv(self._processed_csv(w), self._well_out_dir(w), w.name)
+        if r.get('ok'):
+            d = r['detail']
+            self._log('数据质检完成：%s（%s，错误 %s / 警告 %s）'
+                      % (r['report'], d.get('level'), d.get('errors'), d.get('warnings')))
+        else:
+            self._log('数据质检失败：%s' % r.get('error'))
+        self._show_func_qc()
+
+    def _func_export_run(self, fmt: str):
+        w = self._selected_well()
+        if not w or not self._processed_csv(w):
+            self._log('数据导出需要该井的解释曲线集')
+            return
+        r = dop.export_curves(self._processed_csv(w), self._well_out_dir(w), w.name, fmt)
+        if r.get('ok'):
+            self._log('已导出 %s：%s（%d 列 / %d 行）'
+                      % (fmt.upper(), r['file'], len(r['columns']), r['rows']))
+            self.refresh()
+        else:
+            self._log('导出失败：%s' % r.get('error'))
+        self._show_func_export()
 
     # ---------------- 属性面板 ----------------
 
@@ -503,6 +2885,10 @@ class ProjectBrowser:
         if not sel:
             return
         iid = sel[0]
+        try:
+            self.right_nb.setCurrentIndex(0)
+        except Exception:
+            pass
         if iid in self._wells_by_iid:
             self._show_well(self._wells_by_iid[iid])
         elif iid in self._ds_by_iid:
@@ -512,16 +2898,20 @@ class ProjectBrowser:
 
     def _show_object(self, iid: str):
         vals = self.tree.item(iid, 'values')
-        self.prop_title.configure(text=self.tree.item(iid, 'text'))
-        self.prop_type.configure(text='%s　%s' % (vals[0] if vals else '', vals[1] if len(vals) > 1 else ''))
+        if hasattr(self, 'row_edit_info'):
+            self.row_edit_info.setVisible(False)
+        self.prop_title.setText(self.tree.item(iid, 'text'))
+        self.prop_type.setText('%s　%s' % (vals[0] if vals else '', vals[1] if len(vals) > 1 else ''))
         self._set_tab('概览', '%s\n\n类型: %s\n%s' % (
             self.tree.item(iid, 'text'), vals[0] if vals else '',
             vals[1] if len(vals) > 1 else ''))
         self._set_tab('资料', '（项目视图 —— 选择一口井可查看其作业资料）')
 
     def _show_well(self, w: pm.Well):
-        self.prop_title.configure(text=w.name)
-        self.prop_type.configure(text='井 · %s' % w.status_label)
+        self.prop_title.setText(w.name)
+        self.prop_type.setText('井 · %s' % w.status_label)
+        if hasattr(self, 'row_edit_info'):
+            self.row_edit_info.setVisible(True)
         s = pm.summarize(self.project)
         _registered = w.name in pcfg.registered_wells(self.root_dir)
         lines = [
@@ -535,7 +2925,7 @@ class ProjectBrowser:
         if w.source_dir:
             lines.append('原始资料    : %s' % w.source_dir)
         else:
-            lines.append('原始资料    : （未关联 —— 右键「关联原始资料目录…」）')
+            lines.append('原始资料    : （未关联 —— 「数据导入」面板输入源目录）')
         lines += [
             '数据集数量  : %d（产物） + %d（源）' % (len(w.datasets), len(w.source_datasets)),
             '变量总数    : %d' % sum(len(d.variables) for d in w.datasets + w.source_datasets),
@@ -565,6 +2955,8 @@ class ProjectBrowser:
             rows.append('    路径   : %s' % ds.path)
             rows.append('    大小   : %s' % _human_size(ds.size))
             rows.append('    变量   : %d' % len(ds.variables))
+            if ds.note:
+                rows.append('    说明   : %s' % ds.note)
             if ds.depth_min is not None:
                 rows.append('    深度   : %.2f - %.2f m' % (ds.depth_min, ds.depth_max or 0))
             rows.append('')
@@ -573,21 +2965,35 @@ class ProjectBrowser:
             rows.append('    路径   : %s' % ds.path)
             rows.append('    大小   : %s' % _human_size(ds.size))
             rows.append('    变量   : %d' % len(ds.variables))
+            if ds.note:
+                rows.append('    说明   : %s' % ds.note)
             if ds.depth_min is not None:
                 rows.append('    深度   : %.2f - %.2f m' % (ds.depth_min, ds.depth_max or 0))
             rows.append('')
         self._set_tab('数据集', '\n'.join(rows) or '（无）')
 
-        # 变量
+        # 变量（【R87】按族 → 分支变量展示；解释产物归并到输入 LAS/DLIS 下）
         vrows = []
         for ds in w.source_datasets + w.datasets:
             if not ds.variables:
                 continue
-            vrows.append('── %s ──' % ds.name)
-            for v in ds.variables:
-                mark = {'ok': '●', 'warn': '●', 'error': '●', 'muted': '·'}.get(v.color, '·')
-                vrows.append('  %s %-18s %-12s %s' % (
-                    mark, v.name, v.family or '（无族）', v.unit or '（无单位）'))
+            tag = '［输入数据集］' if ds.dtype == 'source' else ''
+            vrows.append('── %s %s ──' % (ds.name, tag))
+            if ds.note:
+                vrows.append('  %s' % ds.note)
+            for gname, vs in pm.group_variables(ds.variables):
+                mode = (vs[0].draw_mode if vs else '') or 'linear'
+                legend = (vs[0].legend_id if vs else '') or ''
+                head = '  ▣ %s（%d） %s' % (gname, len(vs), mode)
+                if legend:
+                    head += ' → 图例 %s' % legend
+                vrows.append(head)
+                for v in vs:
+                    mark = {'ok': '●', 'warn': '●', 'error': '●', 'muted': '·'}.get(v.color, '·')
+                    origin = '解释' if v.origin == 'interpretation' else '输入'
+                    vrows.append('    %s %-18s %-16s %-10s %s' % (
+                        mark, v.name, v.family or '（无分支）',
+                        v.unit or '—', origin))
             vrows.append('')
         self._set_tab('变量', '\n'.join(vrows) or '（无变量）')
 
@@ -596,7 +3002,7 @@ class ProjectBrowser:
         ins = self._well_inputs(w)
         ilines = [
             '原始资料目录: %s' % (w.source_dir or
-                                   '（未关联 —— 右键「关联原始资料目录…」）'),
+                                   '（未关联 —— 「数据导入」面板输入源目录）'),
             '',
             '作业实际使用的文件（手工指定优先于自动探测）:',
         ]
@@ -613,8 +3019,10 @@ class ProjectBrowser:
         self._set_tab('原始', json.dumps(w.to_dict(), ensure_ascii=False, indent=2))
 
     def _show_dataset(self, ds: pm.Dataset):
-        self.prop_title.configure(text=ds.name)
-        self.prop_type.configure(text='数据集 · %s' % pm.DATASET_TYPES.get(ds.dtype, ('', ''))[0])
+        self.prop_title.setText(ds.name)
+        self.prop_type.setText('数据集 · %s' % pm.DATASET_TYPES.get(ds.dtype, ('', ''))[0])
+        if hasattr(self, 'row_edit_info'):
+            self.row_edit_info.setVisible(False)
         lines = [
             '名称    : %s' % ds.name,
             '类型    : %s' % pm.DATASET_TYPES.get(ds.dtype, ('', ''))[0],
@@ -629,10 +3037,19 @@ class ProjectBrowser:
         lines.append('完整    : %s' % ('是' if ds.complete else '否（存在缺族/缺单位的变量）'))
         self._set_tab('概览', '\n'.join(lines))
         vrows = []
-        for v in ds.variables:
-            mark = {'ok': '●', 'warn': '●', 'error': '●', 'muted': '·'}.get(v.color, '·')
-            vrows.append('%s %-20s %-14s %-10s %s' % (
-                mark, v.name, v.family or '（无族）', v.unit or '（无单位）', v.scale or ''))
+        for gname, vs in pm.group_variables(ds.variables):
+            mode = (vs[0].draw_mode if vs else '') or 'linear'
+            legend = (vs[0].legend_id if vs else '') or ''
+            head = '▣ %s（%d） %s' % (gname, len(vs), mode)
+            if legend:
+                head += ' → 图例 %s' % legend
+            vrows.append(head)
+            for v in vs:
+                mark = {'ok': '●', 'warn': '●', 'error': '●', 'muted': '·'}.get(v.color, '·')
+                origin = '解释' if v.origin == 'interpretation' else '输入'
+                vrows.append('  %s %-20s %-14s %-10s %-12s %s' % (
+                    mark, v.name, v.family or '（无分支）', v.unit or '（无单位）',
+                    v.scale or '', origin))
         self._set_tab('变量', '\n'.join(vrows) or '（无变量）')
         self._set_tab('数据集', '本数据集属性\n\n' + '\n'.join(lines))
         self._set_tab('井信息', '（数据集视图）')
@@ -650,20 +3067,9 @@ class ProjectBrowser:
 
     # ---------------- 交互 ----------------
 
-    def _on_double_click(self, _evt=None):
-        sel = self.tree.selection()
-        if not sel:
-            return
-        iid = sel[0]
-        if iid in self._wells_by_iid:
-            self._open_well(self._wells_by_iid[iid])
-        elif iid in self._ds_by_iid:
-            ds = self._ds_by_iid[iid]
-            if os.path.exists(ds.path):
-                try:
-                    os.startfile(os.path.dirname(ds.path))  # noqa: S606
-                except Exception as e:
-                    self._log('打开目录失败: %s' % e)
+    # 【R85】旧的 _on_double_click 已删除（R83 迁移后从未绑定=死代码）；
+    # 双击统一由 _on_tree_double 处理（井→交互绘图，数据集→属性）。
+    # 其"打开数据集目录"能力由右键「打开产物目录」覆盖，无能力丢失。
 
     def _menu_open_well(self):
         w = self._selected_well()
@@ -680,6 +3086,131 @@ class ProjectBrowser:
         """项目内作业：对选中井跑综合解释。"""
         self._run_job('comprehensive')
 
+    # R86：三个专用处理作业（气测 / 核磁 / 电成像）
+    def _menu_gas(self):
+        self._run_job('gas')
+
+    def _menu_nmr(self):
+        self._run_job('nmr')
+
+    def _menu_fmi(self):
+        self._run_job('fmi')
+
+    def _menu_logview(self):
+        """【R85】交互绘图直达入口——选中井点按钮/双击/右键，均走这里。
+
+        交互绘图是**独立模块**（logvis），不是解释作业：不跑子进程。
+        它既能把任意曲线拖入新作图，也能重开已保存的图继续改界面/图头。
+        因此这里**不要求先有产物**——有产物读产物，无产物则读原始 LAS /
+        源目录里的二维数据；连目录都没有才给出明确引导。
+        """
+        w = self._selected_well()
+        if not w:
+            self._log('请先选中一口井，再点交互绘图')
+            return
+        win = self._ensure_logview_window(w)
+        if win is not None:
+            self._log(f'交互绘图已就绪：{w.name}（可将树里「曲线」节点拖入绘图区）')
+
+    def _menu_logview_pick(self):
+        """交互绘图（选井）：未选井时给出明确引导，选中即开图。"""
+        w = self._selected_well()
+        if not w:
+            self._log('交互绘图：请先在左侧选一口井（无产物时用原始 LAS/源资料成图）')
+            return
+        self._menu_logview()
+
+    def _menu_logview_file(self):
+        """【R103】交互绘图·指定数据文件：直接选 LAS 成图，不经过解释流程。
+
+        用途：只有原始 LAS、还没登记进项目的井（或临时看一段资料）直接出图。
+        窗口挂在工作台下，井名取文件名，源目录取文件所在目录。
+        """
+        from PyQt5.QtWidgets import QFileDialog
+        try:
+            from logvis import open_logview
+        except Exception as e:
+            self._log(f'交互绘图模块不可用：{e}')
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self.win, '交互绘图：选择 LAS 文件', self.root_dir or '',
+            'LAS 曲线 (*.las *.LAS);;所有文件 (*)')
+        if not path:
+            return
+        name = os.path.splitext(os.path.basename(path))[0]
+        try:
+            win = open_logview(self.win, name, out_dir='',
+                               source_dir=os.path.dirname(path), las_file=path)
+            self._open_logview_windows.append(win)
+            self._log(f'已打开交互绘图：{os.path.basename(path)}（数据源：原始 LAS）')
+        except Exception as e:
+            import traceback
+            self._log(f'交互绘图打开失败：{e}\n{traceback.format_exc(limit=6)}')
+
+    def _menu_logview_list(self):
+        """列出本会话已打开的交互绘图窗口。"""
+        names = []
+        for win in self._prune_logview_windows():
+            try:
+                if win.isVisible():
+                    names.append(getattr(win, 'well_name', '?') or '?')
+            except Exception:
+                continue
+        if not names:
+            self._log('交互绘图：当前没有打开的图窗（用「打开交互绘图（当前井）」新建）')
+            return
+        self._log('交互绘图图窗（%d 个）：%s' % (len(names), '、'.join(names)))
+
+    def _prune_logview_windows(self):
+        """【R121】清掉已关闭/已被 Qt 销毁的图窗引用，避免重启/重开时命中僵尸窗口。"""
+        alive = []
+        for win in list(getattr(self, '_open_logview_windows', []) or []):
+            try:
+                if win.isVisible():
+                    alive.append(win)
+            except Exception:
+                # RuntimeError: wrapped C/C++ object has been deleted
+                continue
+        self._open_logview_windows = alive
+        return alive
+
+    def _ensure_logview_window(self, w: pm.Well):
+        """【R91】取该井的交互绘图窗口：已开则前置，没开则打开。
+
+        返回 LogViewWindow 或 None（打开失败/无资料时已写输出区说明）。
+        """
+        for win in self._prune_logview_windows():
+            try:
+                if win.isVisible() and win.well_name == w.name:
+                    win.raise_()
+                    win.activateWindow()
+                    return win
+            except Exception:
+                pass
+        try:
+            from logvis import open_logview, find_output_dir
+        except Exception as e:
+            self._log(f'交互绘图模块不可用：{e}')
+            return None
+        opts = pcfg.well_options(self.root_dir, w.name)
+        source_dir = w.source_dir or pcfg.resolve_source_dir(self.root_dir, w.name)
+        out_dir = find_output_dir(self.root_dir, w.name)
+        las_file = opts.get('las', '')
+        if not out_dir and not las_file and not source_dir:
+            self._log('该井既无产物也无原始资料：请先「数据导入」面板输入源目录')
+            return None
+        try:
+            win = open_logview(self.win, w.name, out_dir=out_dir, source_dir=source_dir,
+                               las_file=las_file)
+            self._open_logview_windows.append(win)
+            src = '解释产物' if out_dir else ('原始 LAS' if las_file else '源资料(二维)')
+            self._log(f'已打开交互绘图：{w.name}（数据源：{src}）')
+            return win
+        except Exception as e:
+            import traceback
+            self._log(f'交互绘图打开失败：{e}\n{traceback.format_exc(limit=6)}')
+            return None
+
     def _run_job(self, job_type: str):
         if self._job_running:
             self._log('已有作业在运行，请等待完成或先取消')
@@ -688,89 +3219,83 @@ class ProjectBrowser:
         if not w:
             self._log('请先选择一口井')
             return
-        if not w.has_source:
-            self._log('井 %s 未关联原始资料目录 —— 请右键「关联原始资料目录…」后再执行作业'
-                      % w.name)
-            return
         label = pjob.JOB_TYPES.get(job_type, (job_type, ''))[0]
         # 井级资料指定（手工指定优先于自动探测）
         opts = pcfg.well_options(self.root_dir, w.name)
+        # 【R110】选中哪个数据源就解释哪个：树里点中数据集节点即以其 LAS/DLIS
+        #   为输入，产物归集到 output/<井>/<数据集>/，多份数据各留一套成果；
+        #   没选数据集（选中井节点）时沿用井级默认 LAS，与旧行为一致。
+        ds = self._selected_dataset()
+        ds_las, ds_name = '', ''
+        if ds is not None and ds.dtype == 'source' and os.path.isfile(ds.path):
+            if os.path.splitext(ds.path)[1].lower() in ('.las', '.las2', '.dlis'):
+                ds_las, ds_name = os.path.abspath(ds.path), ds.name
+        # 选中"某数据集的成果"节点时，按它所在的 output/<井>/<数据集>/ 目录
+        # 反查同名数据源的 LAS —— 换个数据集重跑也只需要点一下。
+        if ds is not None and not ds_las and w.path:
+            try:
+                _rel = os.path.relpath(os.path.dirname(os.path.abspath(ds.path)),
+                                       os.path.abspath(w.path))
+                _seg = _rel.split(os.sep)[0] if _rel not in ('.', '..') else ''
+                if _seg and not _seg.startswith('..'):
+                    for _it in (w.registered_files or []):
+                        if str(_it.get('role') or '') != 'las':
+                            continue
+                        if str(_it.get('dataset') or '') == _seg and os.path.isfile(str(_it.get('path') or '')):
+                            ds_las = os.path.abspath(str(_it['path']))
+                            ds_name = _seg
+                            break
+            except Exception:
+                pass
+        # 【R98】没有源目录**不是错误**：解释照常进行。
+        # 兜底顺序 = 已登记文件所在目录 → 本井产物目录 → 空（只用已加载数据）。
+        src_dir = w.source_dir
+        if not w.has_source:
+            src_dir = (pm._source_dir_from_files(w.registered_files)
+                       or (w.path if w.path and os.path.isdir(w.path) else ''))
+            self._log('提示：井 %s 未关联原始资料目录，本次按「%s」继续解释'
+                      % (w.name, src_dir or '已加载数据（无扫描目录）'))
+        if ds_name:
+            self._log('数据源：%s「%s」→ %s' % (w.name, ds_name, os.path.basename(ds_las)))
+        else:
+            _n_las = sum(1 for it in (w.registered_files or [])
+                         if str(it.get('role') or '') == 'las')
+            if _n_las > 1:
+                self._log('提示：井 %s 有 %d 个测井数据集，本次使用默认数据集「%s」'
+                          '（想按另一份解释，请在树里先点中那个数据集）'
+                          % (w.name, _n_las, os.path.basename(str(opts.get('las') or ''))
+                             or '未指定'))
         runner = pjob.JobRunner(on_log=self._on_job_log, on_done=self._on_job_done)
         self._job_runner = runner
         self._job_running = True
-        ok = runner.start(job_type, w.source_dir, self.root_dir,
-                          las_file=opts.get('las', ''),
+        # 【R102】录井图唯一源：优先项目里登记的那一份（files 里 role=masterlog），
+        # 其次井级手工覆盖项，最后交给 logInt 按目录名兜底扫。
+        ml_file = ''
+        for _it in (w.registered_files or []):
+            if str(_it.get('role') or '') == 'masterlog' and os.path.isfile(str(_it.get('path') or '')):
+                ml_file = os.path.abspath(str(_it.get('path')))
+                break
+        if not ml_file:
+            _ml_opt = str(opts.get('masterlog', '') or '')
+            if _ml_opt and os.path.isfile(_ml_opt):
+                ml_file = os.path.abspath(_ml_opt)
+        if job_type == 'quicklook' and ml_file:
+            self._log('录井图（唯一源）：%s' % os.path.basename(ml_file))
+        ok = runner.start(job_type, src_dir, self.root_dir,
+                          las_file=(ds_las or opts.get('las', '')),
                           gas_file=opts.get('gas', ''),
                           config_file=opts.get('config', ''),
-                          well_name=w.name)
+                          well_name=w.name,
+                          nmr_file=opts.get('nmr', ''),
+                          fmi_file=opts.get('fmi', ''),
+                          masterlog_file=ml_file,
+                          dataset_name=ds_name)
         if not ok:
             self._job_running = False
             return
         self._log('── %s：%s ──' % (label, w.name))
 
-    # ---------------- 井级资料指定（原启动界面能力下沉） ----------------
-
-    def _pick_input_file(self, title: str, well_name: str,
-                         patterns: list[tuple[str, str]]) -> str:
-        """弹出文件选择框，返回选中的路径（取消返回 ''）。"""
-        initial = self.root_dir
-        try:
-            w = self._selected_well()
-            if w and w.source_dir and os.path.isdir(w.source_dir):
-                initial = w.source_dir
-        except Exception:
-            pass
-        ftypes = [('所有文件', '*.*')] + patterns
-        return filedialog.askopenfilename(title=title, initialdir=initial,
-                                           filetypes=ftypes)
-
-    def _set_input(self, key: str, value: str, label: str):
-        """写入井级资料指定并刷新。"""
-        w = self._selected_well()
-        if not w:
-            self._log('请先选择一口井')
-            return
-        if pcfg.set_well_option(self.root_dir, w.name, key, value):
-            self._log('已指定 %s：%s' % (label, value or '（清除）'))
-            self.refresh()
-        else:
-            self._log('指定失败：无法写入项目配置 %s' % pcfg.config_path(self.root_dir))
-
-    def _menu_set_las(self):
-        """手工指定主 LAS（防止自动探测选错文件）。"""
-        w = self._selected_well()
-        if not w:
-            self._log('请先选择一口井')
-            return
-        f = self._pick_input_file(
-            '选择 %s 的主测井 LAS' % w.name, w.name,
-            [('LAS 文件', '*.las'), ('LAS/LAS2', '*.las2')])
-        if f:
-            self._set_input('las', f, '主 LAS')
-
-    def _menu_set_gas(self):
-        """手工指定气测文件。"""
-        w = self._selected_well()
-        if not w:
-            self._log('请先选择一口井')
-            return
-        f = self._pick_input_file(
-            '选择 %s 的气测数据文件' % w.name, w.name,
-            [('Excel', '*.xls *.xlsx'), ('CSV', '*.csv'), ('文本', '*.txt')])
-        if f:
-            self._set_input('gas', f, '气测文件')
-
-    def _menu_set_format(self):
-        """手工指定甲方出图格式。"""
-        w = self._selected_well()
-        if not w:
-            self._log('请先选择一口井')
-            return
-        f = self._pick_input_file(
-            '选择 %s 的甲方出图格式（quicklook / 综合图）' % w.name, w.name,
-            [('JSON', '*.json'), ('全部文件', '*.*')])
-        if f:
-            self._set_input('config', f, '甲方出图格式')
+    # ---------------- 井级资料指定（统一在界面内输入行完成，无文件对话框） ----------------
 
     def _menu_clear_inputs(self):
         """清除井级资料指定（回到自动探测）。"""
@@ -810,22 +3335,32 @@ class ProjectBrowser:
         out['config'] = (cfg, src)
         return out
 
-    def _menu_bind_source(self):
-        """把井的原始资料目录显式绑定并持久化到项目配置。"""
+    def _menu_edit_info(self):
+        """【R97】右键「编辑井信息」：直接改 ``<井名>info.json``。
+
+        这份文件是井信息页与图头的共同来源（logvis 图头编辑也写它），
+        因此在这里改完，项目树、图头、交互绘图三处同时生效。
+        """
         w = self._selected_well()
-        if not w:
+        if w is None:
             self._log('请先选择一口井')
             return
-        d = filedialog.askdirectory(
-            title='选择 %s 的原始资料目录（含 LAS / 地质资料 / 甲方格式）' % w.name,
-            initialdir=w.source_dir or self.root_dir)
-        if not d:
-            return
-        if pcfg.bind_well(self.root_dir, w.name, d):
-            self._log('已关联源目录：%s → %s' % (w.name, d))
+        p = os.path.join(w.path, '%sinfo.json' % w.name) if w.path else ''
+        template = ''
+        candidates = [p,
+                      os.path.join(w.source_dir or '', '%sinfo.json' % w.name)
+                      if w.source_dir else '']
+        for c in candidates:
+            if c and os.path.isfile(c):
+                template = c
+                break
+        dlg = _EditInfoDialog(self.win, p, w.name, template if template != p else '')
+        if dlg.exec_() == QDialog.Accepted:
+            self._log('井信息已保存：%s' % p)
             self.refresh()
+            self._select_well(w.name)
         else:
-            self._log('关联失败：无法写入项目配置 %s' % pcfg.config_path(self.root_dir))
+            self._log('已取消井信息编辑')
 
     def _menu_open_source(self):
         w = self._selected_well()
@@ -833,7 +3368,16 @@ class ProjectBrowser:
             self._log('请先选择一口井')
             return
         if not w.has_source:
-            self._log('井 %s 未关联原始资料目录' % w.name)
+            # 【R98】没有源目录不算错误：退而打开本井产物目录
+            d = w.path if w.path and os.path.isdir(w.path) else ''
+            if d:
+                try:
+                    os.startfile(d)  # noqa: S606
+                    self._log('井 %s 未关联源目录，已打开产物目录：%s' % (w.name, d))
+                except Exception as e:
+                    self._log('打开目录失败：%s' % e)
+            else:
+                self._log('井 %s 既无源目录也无产物目录；右键「编辑井信息」可补登记' % w.name)
             return
         try:
             os.startfile(w.source_dir)  # noqa: S606
@@ -850,9 +3394,9 @@ class ProjectBrowser:
             self._log('已有作业在运行，请等待完成')
             return
         targets = [w for w in self.project.wells
-                   if w.status == 'pending' and w.has_source]
+                   if w.status in ('pending', 'empty') and not w.datasets]
         if not targets:
-            self._log('没有可执行的井：批量作业仅针对「待解释」且已关联原始资料的井')
+            self._log('没有可执行的井：批量作业针对尚无解释产物的井')
             return
         label = pjob.JOB_TYPES.get(job_type, (job_type, ''))[0]
         if not self._ask_yes_no('批量%s' % label,
@@ -872,92 +3416,28 @@ class ProjectBrowser:
             return
         job_type, w = self._batch_queue.pop(0)
         opts = pcfg.well_options(self.root_dir, w.name)
+        # 【R98】源目录缺失不阻断批量：与单井同样的兜底顺序
+        src_dir = w.source_dir
+        if not w.has_source:
+            src_dir = (pm._source_dir_from_files(w.registered_files)
+                       or (w.path if w.path and os.path.isdir(w.path) else ''))
+            self._log('提示：井 %s 未关联原始资料目录，本次按「%s」继续解释'
+                      % (w.name, src_dir or '已加载数据（无扫描目录）'))
         runner = pjob.JobRunner(on_log=self._on_job_log, on_done=self._on_job_done)
         self._job_runner = runner
         self._job_running = True
-        if not runner.start(job_type, w.source_dir, self.root_dir,
+        if not runner.start(job_type, src_dir, self.root_dir,
                             las_file=opts.get('las', ''),
                             gas_file=opts.get('gas', ''),
                             config_file=opts.get('config', ''),
-                            well_name=w.name):
+                            well_name=w.name,
+                            nmr_file=opts.get('nmr', ''),
+                            fmi_file=opts.get('fmi', '')):
             self._job_running = False
             self._start_next_batch()
 
-    def _menu_add_root(self):
-        d = filedialog.askdirectory(title='添加候选原始资料根目录')
-        if not d:
-            return
-        if pcfg.add_source_root(self.root_dir, d):
-            self._log('已添加候选源根：%s' % d)
-            self.refresh()
-        else:
-            self._log('添加候选源根失败')
-
-    def _menu_manage_roots(self):
-        """管理候选源根（增删 + 显示已绑定关系）。"""
-        win = tk.Toplevel(self.win)
-        win.title('项目配置 — 候选源根与井绑定')
-        win.geometry('680x480')
-        win.configure(bg=C_BG)
-        tk.Label(win, text='候选原始资料根目录（用于按井名自动探测源目录）',
-                 font=F_BOLD, bg=C_BG).pack(anchor='w', padx=12, pady=(10, 4))
-        lst = tk.Listbox(win, font=F_MONO, height=8, bg=C_PANEL, relief='solid', bd=1)
-        lst.pack(fill='both', expand=True, padx=12)
-
-        cfg = pcfg.load_config(self.root_dir)
-        for r in cfg.get('source_roots', []):
-            lst.insert('end', r)
-
-        tk.Label(win, text='已绑定的井（井名 → 源目录）',
-                 font=F_BOLD, bg=C_BG).pack(anchor='w', padx=12, pady=(8, 4))
-        lst2 = tk.Listbox(win, font=F_MONO, height=8, bg=C_PANEL, relief='solid', bd=1)
-        lst2.pack(fill='both', expand=True, padx=12)
-        for k, v in sorted((cfg.get('wells') or {}).items()):
-            lst2.insert('end', '%-24s → %s' % (k, v.get('source_dir', '')))
-
-        b = tk.Frame(win, bg=C_BG)
-        b.pack(fill='x', padx=12, pady=10)
-
-        def _add():
-            d = filedialog.askdirectory(title='添加候选原始资料根目录')
-            if d:
-                pcfg.add_source_root(self.root_dir, d)
-                lst.insert('end', d)
-
-        def _remove():
-            sel = lst.curselection()
-            if not sel:
-                return
-            pcfg.remove_source_root(self.root_dir, lst.get(sel[0]))
-            lst.delete(sel[0])
-
-        ttk.Button(b, text='添加…', command=_add).pack(side='left', padx=3)
-        ttk.Button(b, text='移除选中', command=_remove).pack(side='left', padx=3)
-        ttk.Button(b, text='应用并刷新', command=lambda: (win.destroy(), self.refresh())
-                   ).pack(side='right', padx=3)
-
     def _ask_yes_no(self, title: str, message: str) -> bool:
-        win = tk.Toplevel(self.win)
-        win.title(title)
-        win.geometry('520x260')
-        win.configure(bg=C_BG)
-        tk.Label(win, text=title, font=F_BOLD, bg=C_BG, fg=C_ACCENT).pack(
-            anchor='w', padx=14, pady=(12, 4))
-        tk.Label(win, text=message, font=F_MAIN, bg=C_BG, justify='left').pack(
-            anchor='w', padx=14)
-        res = {'ok': False}
-
-        def _ok():
-            res['ok'] = True
-            win.destroy()
-
-        b = tk.Frame(win, bg=C_BG)
-        b.pack(fill='x', padx=14, pady=12)
-        ttk.Button(b, text='取消', command=win.destroy).pack(side='right', padx=4)
-        ttk.Button(b, text='开始', command=_ok).pack(side='right', padx=4)
-        win.grab_set()
-        self.win.wait_window(win)
-        return res['ok']
+        return _qg.yes_no(title, message, self.win)
 
     def _open_well(self, w: pm.Well):
         if self.on_open_well:
@@ -982,245 +3462,22 @@ class ProjectBrowser:
     def _menu_copy_path(self):
         w = self._selected_well()
         p = w.path if w else self.root_dir
-        self.win.clipboard_clear()
-        self.win.clipboard_append(p)
+        QApplication.clipboard().setText(p)
         self._log('已复制路径：%s' % p)
 
     def _menu_conditional(self):
-        """条件选择（Techlog Conditional selection）。"""
-        w = self._selected_well()
-        if not w:
-            self._log('请先选择一口井')
-            return
-        win = tk.Toplevel(self.win)
-        win.title('条件选择变量 — %s' % w.name)
-        win.geometry('620x460')
-        win.configure(bg=C_BG)
-        tk.Label(win, text='按族 / 单位 / 类型筛选变量（留空 = 不过滤）',
-                 font=F_BOLD, bg=C_BG).pack(anchor='w', padx=12, pady=(10, 6))
+        """条件选择（Techlog Conditional selection）。
 
-        fams = sorted({v.family for d in w.datasets for v in d.variables if v.family})
-        units = sorted({v.unit for d in w.datasets for v in d.variables if v.unit})
-        kinds = sorted({v.kind for d in w.datasets for v in d.variables})
-
-        f_fam = tk.StringVar()
-        f_unit = tk.StringVar()
-        f_kind = tk.StringVar()
-        for label, var, vals in (('族', f_fam, fams), ('单位', f_unit, units), ('类型', f_kind, kinds)):
-            row = tk.Frame(win, bg=C_BG)
-            row.pack(fill='x', padx=12, pady=3)
-            tk.Label(row, text=label, font=F_MAIN, bg=C_BG, width=6, anchor='w').pack(side='left')
-            cb = ttk.Combobox(row, textvariable=var, values=[''] + list(vals),
-                              state='readonly', width=34)
-            cb.pack(side='left')
-
-        res = tk.Text(win, font=F_MONO, bg=C_PANEL, relief='solid', bd=1)
-        res.pack(fill='both', expand=True, padx=12, pady=8)
-
-        def _run():
-            sel = pm.conditional_select(pm.Project(self.project.name, self.project.path, [w]),
-                                        family=f_fam.get(), unit=f_unit.get(), kind=f_kind.get())
-            res.delete('1.0', 'end')
-            if not sel:
-                res.insert('1.0', '（无匹配变量）')
-                return
-            for well, dss in sel.items():
-                for dn, vs in dss.items():
-                    res.insert('end', '%s / %s\n' % (well, dn))
-                    for v in vs:
-                        res.insert('end', '    %s\n' % v)
-                    res.insert('end', '\n')
-
-        b = tk.Frame(win, bg=C_BG)
-        b.pack(fill='x', padx=12, pady=(0, 10))
-        ttk.Button(b, text='执行选择', command=_run).pack(side='left')
-        ttk.Button(b, text='关闭', command=win.destroy).pack(side='right')
-
-    # ---------------- 项目成员管理（把井添加到项目） ----------------
-
-    def _default_src_dir(self) -> str:
-        """默认打开的目录：已登记的第一个源目录，或候选源根的第一个。"""
-        try:
-            reg = pcfg.registered_wells(self.root_dir)
-            for v in reg.values():
-                d = str(v.get('source_dir') or '')
-                if d and os.path.isdir(d):
-                    return d
-            roots = pcfg.source_roots(self.root_dir)
-            for r in roots:
-                if os.path.isdir(r):
-                    return r
-        except Exception:
-            pass
-        return os.path.abspath(self.root_dir)
-
-    def _ask_add_wells(self, path: str, title: str = '添加井到项目'):
-        """弹出"添加到项目"对话框。
-
-        返回 ``[(井名, 源目录), ...]``；用户取消或无可添加项返回 ``None``。
-
-        井名即**产物落盘目录名**（logInt 用 ``output/<LAS井名>/``），也是
-        项目内标识。因此这里优先用 **LAS 里记录的井名**（读不到才用目录名），
-        登记名与产物目录名天然一致，闭环不需要靠事后归集来救。
+        【R87】改为右侧「功能」页内完成（按族 / 分支 / 单位 / 类型筛选），
+        不再弹出对话框 —— 主界面是唯一界面。
         """
-        cands = pcfg.discover_wells_in_dir(path)
-        if not cands:
-            messagebox.showwarning(
-                '添加井到项目',
-                '在所选目录里没有发现 LAS 文件：\n%s\n\n'
-                '请选择一口井的资料目录，或一个包含多口井的资料根目录。' % path)
-            return None
+        self._show_func_conditional()
 
-        # 井名：LAS 记录井名优先（与产物目录同名），否则用目录名
-        used = set()
-        for c in cands:
-            las_wn = pm.las_well_name(c.get('las_path', '')) or ''
-            name = las_wn or c['name']
-            if name in used:          # 井名撞车 → 回退目录名
-                name = c['name']
-            used.add(name)
-            c['well_name'] = name
-            c['las_well_name'] = las_wn
-
-        result: dict = {}
-        win = tk.Toplevel(self.win)
-        win.title(title)
-        win.transient(self.win)
-        win.geometry('600x500')
-        frm = tk.Frame(win, bg=C_PANEL)
-        frm.pack(fill='both', expand=True, padx=14, pady=12)
-
-        tk.Label(frm, text='原始资料目录', font=F_SUB, bg=C_PANEL,
-                 fg=C_MUTED).pack(anchor='w')
-        tk.Label(frm, text=path, font=F_MAIN, bg=C_PANEL, fg=C_TEXT,
-                 wraplength=560, justify='left').pack(anchor='w', pady=(2, 10))
-
-        name_var = tk.StringVar(value=cands[0]['well_name'])
-        lb = None
-        if len(cands) == 1:
-            c = cands[0]
-            tk.Label(frm, text='井名（= 项目内标识，也是产物落盘目录名）',
-                     font=F_SUB, bg=C_PANEL, fg=C_MUTED).pack(anchor='w')
-            ent = ttk.Entry(frm, textvariable=name_var, font=F_MAIN)
-            ent.pack(fill='x', pady=(2, 8))
-            hint = '发现 %d 个文件（主 LAS：%s）' % (c['files'], c.get('las', ''))
-            if c['las_well_name'] and c['las_well_name'] != c['name']:
-                hint += '\nLAS 记录井名：%s  →  产物将落在 output/%s/' % (
-                    c['las_well_name'], c['well_name'])
-            tk.Label(frm, text=hint, font=F_SUB, bg=C_PANEL,
-                     fg=C_MUTED, justify='left').pack(anchor='w')
-        else:
-            tk.Label(frm, text='发现 %d 口井，勾选要加入项目的井' % len(cands),
-                     font=F_SUB, bg=C_PANEL, fg=C_MUTED).pack(anchor='w')
-            lb = tk.Listbox(frm, font=F_MAIN, bg=C_BG, fg=C_TEXT,
-                            relief='solid', bd=1, selectmode='extended')
-            lb.pack(fill='both', expand=True, pady=(4, 8))
-            for c in cands:
-                tail = '' if c['well_name'] == c['name'] \
-                    else '   (LAS 井名 %s)' % c['las_well_name']
-                lb.insert('end', '%-22s %3d 个文件%s' % (c['well_name'],
-                                                       c['files'], tail))
-            lb.selection_set(0, 'end')
-            tk.Label(frm, text='井名取自 LAS 记录（与产物目录同名）；'
-                                '如需改名，添加后再单独调整',
-                     font=F_SUB, bg=C_PANEL, fg=C_MUTED).pack(anchor='w')
-
-        def _ok():
-            if lb is not None:
-                picks = [(cands[i]['well_name'], cands[i]['dir'])
-                         for i in lb.curselection()]
-            else:
-                n = name_var.get().strip()
-                picks = [(n, cands[0]['dir'])] if n else []
-            if not picks:
-                messagebox.showwarning('添加井到项目', '请至少选择一口井。')
-                return
-            result['picks'] = picks
-            win.destroy()
-
-        bar = tk.Frame(win, bg=C_PANEL)
-        bar.pack(fill='x', padx=14, pady=(0, 12))
-        ttk.Button(bar, text='添加到项目', command=_ok).pack(side='right', padx=4)
-        ttk.Button(bar, text='取消', command=win.destroy).pack(side='right', padx=4)
-        win.protocol('WM_DELETE_WINDOW', win.destroy)
-        self.win.wait_window(win)
-        return result.get('picks')
-
-    def _menu_add_well(self):
-        """把井添加到项目：选资料目录 → 确认井名 → 登记。"""
-        path = filedialog.askdirectory(
-            title='选择井的原始资料目录（含 LAS / 地质设计 / 甲方格式）',
-            initialdir=self._default_src_dir())
-        if not path:
-            return
-        picks = self._ask_add_wells(path, title='添加井到项目')
-        if not picks:
-            return
-        added, failed = [], []
-        for name, src in picks:
-            if pcfg.add_well_to_project(self.root_dir, name, src):
-                added.append(name)
-            else:
-                failed.append(name)
-        if added:
-            self._log('已添加 %d 口井到项目：%s' % (len(added), '；'.join(added)))
-        if failed:
-            self._log('添加失败（源目录不存在）：%s' % '；'.join(failed))
-        self.refresh()
-        if added:
-            self._select_well(added[0])
-
-    def _menu_add_wells_batch(self):
-        """批量添加：选一个资料根，把里面多口井一次性加进项目。"""
-        path = filedialog.askdirectory(
-            title='选择包含多口井的资料根目录',
-            initialdir=self._default_src_dir())
-        if not path:
-            return
-        picks = self._ask_add_wells(path, title='批量添加井到项目')
-        if not picks:
-            return
-        added, failed = [], []
-        for name, src in picks:
-            if pcfg.add_well_to_project(self.root_dir, name, src):
-                added.append(name)
-            else:
-                failed.append(name)
-        if added:
-            self._log('已批量添加 %d 口井到项目：%s' % (len(added), '；'.join(added)))
-        if failed:
-            self._log('添加失败（源目录不存在）：%s' % '；'.join(failed))
-        self.refresh()
-        if added:
-            self._select_well(added[0])
+    # 项目成员管理（添加井/批量添加井）已功能页化：_show_func_batch_add（R88）
 
     def _ask_text(self, title: str, prompt: str, default: str = '') -> str | None:
         """单行输入对话框。取消返回 None。"""
-        result: dict = {}
-        win = tk.Toplevel(self.win)
-        win.title(title)
-        win.transient(self.win)
-        win.geometry('420x150')
-        frm = tk.Frame(win, bg=C_PANEL)
-        frm.pack(fill='both', expand=True, padx=14, pady=12)
-        tk.Label(frm, text=prompt, font=F_SUB, bg=C_PANEL, fg=C_MUTED,
-                 wraplength=380, justify='left').pack(anchor='w')
-        var = tk.StringVar(value=default)
-        ent = ttk.Entry(frm, textvariable=var, font=F_MAIN)
-        ent.pack(fill='x', pady=(8, 4))
-        ent.focus_set()
-
-        def _ok():
-            result['v'] = var.get().strip()
-            win.destroy()
-
-        bar = tk.Frame(win, bg=C_PANEL)
-        bar.pack(fill='x', padx=14, pady=(0, 10))
-        ttk.Button(bar, text='确定', command=_ok).pack(side='right', padx=4)
-        ttk.Button(bar, text='取消', command=win.destroy).pack(side='right', padx=4)
-        win.protocol('WM_DELETE_WINDOW', win.destroy)
-        self.win.wait_window(win)
-        return result.get('v')
+        return _qg.text_input(title, prompt, default, self.win)
 
     def _menu_rename_well(self):
         """重命名项目内的井。
@@ -1238,13 +3495,14 @@ class ProjectBrowser:
             return
         reg = pcfg.registered_wells(self.root_dir)
         if new in reg:
-            messagebox.showwarning('重命名井', '项目里已存在井「%s」。' % new)
+            _qg.warn('重命名井', '项目里已存在井「%s」。' % new, self.win)
             return
         old_dir = os.path.join(self.root_dir, w.name)
         new_dir = os.path.join(self.root_dir, new)
         if os.path.exists(new_dir):
-            messagebox.showwarning('重命名井',
-                                   '目标产物目录已存在：\n%s\n\n请先清理或改名。' % new_dir)
+            _qg.warn('重命名井',
+                                   '目标产物目录已存在：\n%s\n\n请先清理或改名。' % new_dir,
+                                   self.win)
             return
         # 1) 迁移产物目录
         moved = False
@@ -1268,28 +3526,7 @@ class ProjectBrowser:
 
     def _ask_yes_no_cancel(self, title: str, message: str) -> str:
         """三态确认框。返回 'yes' / 'no' / 'cancel'。"""
-        result: dict = {'v': 'cancel'}
-        win = tk.Toplevel(self.win)
-        win.title(title)
-        win.transient(self.win)
-        win.resizable(False, False)
-        frm = tk.Frame(win, bg=C_PANEL)
-        frm.pack(fill='both', expand=True, padx=14, pady=12)
-        tk.Label(frm, text=message, font=F_MAIN, bg=C_PANEL, fg=C_TEXT,
-                 wraplength=460, justify='left').pack(anchor='w')
-
-        def _set(v):
-            result['v'] = v
-            win.destroy()
-
-        bar = tk.Frame(win, bg=C_PANEL)
-        bar.pack(fill='x', padx=14, pady=(10, 10))
-        ttk.Button(bar, text='是', command=lambda: _set('yes')).pack(side='left', padx=4)
-        ttk.Button(bar, text='否', command=lambda: _set('no')).pack(side='left', padx=4)
-        ttk.Button(bar, text='取消', command=lambda: _set('cancel')).pack(side='right', padx=4)
-        win.protocol('WM_DELETE_WINDOW', win.destroy)
-        self.win.wait_window(win)
-        return result['v']
+        return _qg.yes_no_cancel(title, message, self.win)
 
     def _menu_remove_well(self):
         """把井从项目移除。
@@ -1356,7 +3593,7 @@ class ProjectBrowser:
                 self.tree.focus(iid)
                 self.tree.see(iid)
                 self._on_select()
-                self.win.update()
+                QApplication.processEvents()
                 return True
         return False
 
@@ -1367,10 +3604,7 @@ class ProjectBrowser:
         # 项目根节点 → 项目成员管理菜单；井 / 数据集 → 井级操作菜单
         menu = self.menu_project if sel and sel == getattr(self, '_root_iid', '') \
             else self.menu
-        try:
-            menu.tk_popup(evt.x_root, evt.y_root)
-        finally:
-            menu.grab_release()
+        menu.exec_(QCursor.pos())
 
     def _selected_well(self):
         sel = self.tree.selection()
@@ -1379,12 +3613,23 @@ class ProjectBrowser:
         iid = sel[0]
         if iid in self._wells_by_iid:
             return self._wells_by_iid[iid]
-        # 数据集 → 反查其井
-        for w_iid, w in self._wells_by_iid.items():
-            for ds in w.datasets:
-                if ds in self._ds_by_iid.values():
-                    pass
         return self._well_of(iid)
+
+    def _selected_dataset(self):
+        """【R110】当前树选中的数据集（选中的是井节点/分组节点时返回 None）。
+
+        有了它，"选中数据源 → 点快速解释/综合解释"就能直接用这份数据跑作业，
+        不必先指定 LAS、也不用再点"对选中井执行"。
+        """
+        try:
+            sel = self.tree.selection()
+        except Exception:
+            return None
+        for iid in sel:
+            ds = self._ds_by_iid.get(iid)
+            if ds is not None:
+                return ds
+        return None
 
     def _well_of(self, iid: str):
         cur = iid
@@ -1394,17 +3639,31 @@ class ProjectBrowser:
             cur = self.tree.parent(cur)
         return None
 
+    def _apply_root(self, path: str):
+        """【R87】界面内切换项目根（不弹目录对话框）；【R89】记录最近项目。"""
+        d = str(path or '').strip().strip('"').strip("'")
+        if not d or not os.path.isdir(d):
+            self._log('项目根不存在：%s' % d)
+            return
+        self.root_dir = os.path.abspath(d)
+        self.refresh()
+        self._update_title()
+        self._recent_record(self.root_dir)
+        self._log('项目根已切换：%s' % self.root_dir)
+        self._show_func_root()
+
+    def _show_func_root(self):
+        """【R89】项目根设置并入项目管理功能页（新建/打开/保存/最近项目）。"""
+        self._show_func_project('open')
+
     def _pick_root(self):
-        d = filedialog.askdirectory(title='选择项目根目录（每子目录 = 一口井）',
-                                    initialdir=self.root_dir)
-        if d:
-            self.root_dir = d
-            self.refresh()
+        """【R87】「打开项目根」入口改为功能页输入，不再弹目录框。"""
+        self._show_func_project('open')
 
     def _log(self, msg: str):
         """写输出区。与上一条相同则不重复写（避免连续刷新刷屏）。"""
         try:
-            cur = self.out_txt.get('1.0', 'end').rstrip('\n')
+            cur = self.out_txt.get().rstrip('\n')
             last = cur.rsplit('\n', 1)[-1].strip() if cur else ''
             if last == msg:
                 return
@@ -1415,14 +3674,82 @@ class ProjectBrowser:
         except Exception:
             pass
 
-    def _close(self):
+    def _shutdown_all(self):
+        """【R121】退出程序时把所有外部调用/窗口一并收干净。
+
+        收尾顺序：
+          1. 终止解释作业子进程树（含它派生的进程），并等作业线程退出；
+          2. 关闭所有交互绘图图窗（释放 matplotlib 画布，而不是只隐藏）；
+          3. 关闭残余 matplotlib 图。
+        重复调用安全（closeEvent 与菜单退出都会走这里）。
+        """
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        runner = getattr(self, '_job_runner', None)
+        if runner is not None:
+            try:
+                runner.shutdown(timeout=3.0)
+            except Exception:
+                pass
+            self._job_runner = None
+        for win in list(getattr(self, '_open_logview_windows', []) or []):
+            try:
+                win.close()
+            except Exception:
+                pass
+            try:
+                win.deleteLater()
+            except Exception:
+                pass
         try:
-            self.win.destroy()
+            self._open_logview_windows.clear()
+        except Exception:
+            pass
+        try:
+            import matplotlib.pyplot as plt
+            plt.close('all')
         except Exception:
             pass
 
+    def _on_window_close(self, event):
+        """QMainWindow.closeEvent：先收尾再放行关闭。"""
+        try:
+            self._shutdown_all()
+        finally:
+            try:
+                event.accept()
+            except Exception:
+                pass
+            # 即使还有被隐藏的 Qt 顶层窗口，也明确结束事件循环，保证进程退出。
+            try:
+                from PyQt5.QtWidgets import QApplication
+                _app = QApplication.instance()
+                if _app is not None:
+                    QTimer.singleShot(0, _app.quit)
+            except Exception:
+                pass
+
+    def _close(self):
+        self._shutdown_all()
+        try:
+            self.win.close()
+        except Exception:
+            pass
+
+    def show(self):
+        self.win.show()
+
     def run(self):
-        self.win.mainloop()
+        self.win.show()
+        # 【R92】冒烟测试钩子：LOGINT_UI_AUTOCLOSE=<毫秒> 时自动关闭，默认不启用
+        _ms = os.environ.get('LOGINT_UI_AUTOCLOSE', '')
+        if _ms:
+            try:
+                QTimer.singleShot(int(_ms), self.win.close)
+            except Exception:
+                pass
+        return _qg.exec_app()
 
 
 def _human_size(n: int) -> str:
@@ -1441,26 +3768,64 @@ def default_root() -> str:
                         'output')
 
 
-def launch(root: str = '', source_root: str = '', on_open_well=None) -> int:
+def _lv_templates_safe() -> list[str]:
+    """模板库清单（logvis 不可用时返回空，不阻断界面）。"""
+    try:
+        from logvis import list_logvis_templates
+        return list_logvis_templates()
+    except Exception:
+        return []
+
+
+def find_lv_out_dir(project_root: str, well_name: str) -> str:
+    """井产物目录（logvis 不可用时回退 <项目根>/<井名>）。"""
+    try:
+        from logvis import find_output_dir
+        d = find_output_dir(project_root, well_name)
+        if d:
+            return d
+    except Exception:
+        pass
+    return os.path.join(project_root, well_name)
+
+
+def launch(root: str = '', source_root: str = '', on_open_well=None,
+           prelude=None) -> int:
     """启动项目工作台（主界面）。
 
     root 为空时：优先使用默认项目根（仓库 ``output/``），不存在才弹窗选择。
-    【2026-11-11 界面整合】启动后**直接**进入本界面工作，不再经过前置对话框。
+    【R92】``prelude``：界面创建前（import 阶段）被捕获的输出行，交给输出区
+    回放 —— 程序信息只出现在界面 Output，控制台保持安静。
     """
     if not root:
         _d = default_root()
         if os.path.isdir(_d):
             root = _d
         else:
-            r = tk.Tk()
-            r.withdraw()
-            root = filedialog.askdirectory(title='选择项目根目录（每子目录 = 一口井）',
-                                           initialdir=os.path.dirname(_d) or '.')
-            r.destroy()
+            root = _qg.select_dir(title='选择项目根目录（每子目录 = 一口井）',
+                                  initialdir=os.path.dirname(_d) or '.')
     if not root:
         return 1
     browser = ProjectBrowser(root, source_root, on_open_well)
-    browser.run()
+    for _ln in (prelude or []):
+        for _s in str(_ln).splitlines():
+            _s = _s.strip()
+            if _s:
+                browser._log(_s)
+    try:
+        browser.run()
+    finally:
+        # 【R121】不论事件循环因何返回，都把图窗/作业子进程收干净再交还 stdout
+        try:
+            browser._shutdown_all()
+        except Exception:
+            pass
+        try:
+            browser.win.deleteLater()
+        except Exception:
+            pass
+        # 【R90】GUI 退出后把 stdout/stderr 还给控制台，异常信息仍可见
+        browser.restore_streams()
     return 0
 
 
