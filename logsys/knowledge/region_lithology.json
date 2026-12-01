@@ -33,8 +33,57 @@
       "lith_rules": [
         "碳酸盐岩为主：方解石→灰岩、白云石→白云岩；盐岩/硬石膏为蒸发岩；玄武岩为火成岩",
         "元素测井矿物含量可作真岩性（111D ECS 真值：90 层，灰岩/白云岩/玄武岩/盐/硬石膏）",
-        "高PE+高密度为碳酸盐岩；极低密度+高中子可能为盐岩；PE≈5 灰岩、PE≈3 白云岩"
+        "高PE+高密度为碳酸盐岩；极低密度+高中子可能为盐岩；PE≈5 灰岩、PE≈3 白云岩",
+        "深海火成岩优先用 DWFE + DxFE 双铁指数：DWFE≥0.045、DxFE≥0.003（或 DWFE≥0.060）、RHOB≥2.70、GR≤180 同时满足先判 volcanic",
+        "双铁掩码优先于“单矿物≥0.45 且占矿物≥50%”的碳酸盐定名；蚀变玄武岩段 VOL_CALCITE 可虚高到 0.9，不能只靠方解石体积定灰岩",
+        "下段火山岩 RT 可低至 30–60 Ω·m，不能单独用高电阻否定；以 DWFE/DxFE + RHOB + 岩心/薄片为准"
       ],
+      "iron_volcanic": {
+        "curves": ["DWFE_WALK2", "DXFE_WALK2"],
+        "aliases": ["DWFE", "DxFE", "DXFE"],
+        "note": "巴西深海（桑托斯盆地）火成岩初判；已在 1-SPS-108 用岩心/XRF 标定，换井需相对标定",
+        "thresholds": {
+          "dwfe_min": 0.045,
+          "dxfe_min": 0.003,
+          "dwfe_fallback": 0.060,
+          "rhob_min": 2.70,
+          "gr_max": 180.0
+        },
+        "priority": "before_carbonate_mineral_naming",
+        "type_wells": {
+          "1-SPS-108": {
+            "volcanic_upper": {
+              "top": 6475.0,
+              "base": 6978.0,
+              "dwfe_median": 0.080,
+              "dxfe_median": 0.014,
+              "rhob_median": 2.813,
+              "rt_median": 98.1,
+              "gr_median": 86.6
+            },
+            "carbonate": {
+              "top": 6978.0,
+              "base": 7040.0,
+              "dwfe_median": 0.003,
+              "dxfe_median": 0.000,
+              "rhob_median": 2.676,
+              "rt_median": 56.8,
+              "gr_median": 75.9
+            },
+            "volcanic_lower": {
+              "top": 7040.0,
+              "base": 7134.4536,
+              "dwfe_median": 0.093,
+              "dxfe_median": 0.031,
+              "rhob_median": 2.784,
+              "rt_median": 31.9,
+              "gr_median": 153.7
+            }
+          }
+        },
+        "counter_example": "1-SPS-108 6475–6978 m 元素反演 VOL_CALCITE≈0.9，旧逻辑误判 3301 点 limestone；R149 改为铁质掩码优先后纠正",
+        "source": "1-SPS-108 LQC.las + 岩心宏微观鉴定 + xrd_xrf_fe.xlsx + WL Composite；R149"
+      },
       "fluid_notes": "111D 试油+MDT 真值；碳酸盐岩储层孔隙度下限 6%",
       "source": "用户口径 2026-10-31 + 111D ECS/试油资料"
     },

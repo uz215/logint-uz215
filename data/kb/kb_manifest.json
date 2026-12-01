@@ -1,0 +1,19 @@
+{
+  "generated_at": "2026-12-01 08:54:08",
+  "db": "data/kb/kb.db",
+  "size_bytes": 4845654016,
+  "sha256": "e542dc59ddad94bd09fb798fce9ad44cbd6d5c2a3e09f0aa1ac8241c5e6aa03e",
+  "stats": {
+    "doc": 322601,
+    "chunk": 2217107,
+    "entity": 3576,
+    "fact": 553,
+    "case_layer": 494,
+    "clause": 21,
+    "doubt": 0
+  },
+  "versioning": "git lfs",
+  "rebuild": "python -m logsys.knowledge.build",
+  "note": "知识库权威快照；重建后更新本清单并提交 LFS",
+  "doc_count": 322601
+}
