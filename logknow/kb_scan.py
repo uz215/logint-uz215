@@ -136,7 +136,7 @@ def _chunks(text, size=1200, overlap=200):
 
 def scan_dir_ingest(root, dry_run=True, exts=('.pdf', '.docx', '.pptx', '.txt', '.md', '.las', '.xlsx', '.xls'),
                     db_path=None, max_files=None, chunk_size=1200, overlap=200, verbose=True,
-                    depth=None, paths=None):
+                    depth=None, paths=None, max_chunks_per_doc=None, text_limit=None):
     db_path = _db_path(db_path)
     state = {}
     if os.path.exists(STATE_PATH):
@@ -239,6 +239,9 @@ def scan_dir_ingest(root, dry_run=True, exts=('.pdf', '.docx', '.pptx', '.txt', 
             stat['failed'] += 1
             stat['errors'].append('%s: 无有效文本' % fp)
             continue
+        # 超大文本/测井曲线文件：只入前 text_limit 字符并限制切片数，避免 kb.db 膨胀
+        if text_limit and len(txt) > text_limit:
+            txt = txt[:text_limit]
 
         stat['new'] += 1
         stat['chars'] += len(txt)
@@ -262,6 +265,8 @@ def scan_dir_ingest(root, dry_run=True, exts=('.pdf', '.docx', '.pptx', '.txt', 
         stat['docs'] += 1
 
         for i, seg in enumerate(_chunks(txt, chunk_size, overlap)):
+            if max_chunks_per_doc and i >= max_chunks_per_doc:
+                break
             cr = {}
             if c_id:
                 cr[c_id] = '%s_%d' % (doc_id, i)

@@ -46,7 +46,8 @@ def ingest(source=None, mode: str = 'fulltext', *, conn=None, db_path=None,
            limit: Optional[int] = None, max_files: Optional[int] = None,
            depth: Optional[int] = None, chunk_size: int = 1200,
            overlap: int = 200, verbose: bool = True, stats_out: Optional[Dict] = None,
-           paths=None, **kwargs: Any):
+           paths=None, max_chunks_per_doc: Optional[int] = None,
+           text_limit: Optional[int] = None, **kwargs: Any):
     """统一入库入口。
 
     :param source: 文件/目录路径；``static_geo`` 模式可为 None。
@@ -58,6 +59,7 @@ def ingest(source=None, mode: str = 'fulltext', *, conn=None, db_path=None,
     :param exts: 目录扫描扩展名，按模式取各自默认。
     :param limit/max_files/depth: 目录扫描上限（分别对应 fulltext/rich/fast）。
     :param paths: 仅 fast 模式生效；显式文件列表，绕过目录遍历（用于全盘盘点后的定向入库）。
+    :param max_chunks_per_doc/text_limit: 仅 fast 模式生效；单文档切片上限与文本截断，防止 LAS 等超大文件撑爆库。
     :return: 各后端原样返回值（str / dict / tuple），保持历史格式。
     """
     mode = str(mode or 'fulltext').lower()
@@ -85,7 +87,8 @@ def ingest(source=None, mode: str = 'fulltext', *, conn=None, db_path=None,
         from logknow.kb_scan import scan_dir_ingest
         return scan_dir_ingest(str(source), dry_run=dry_run, exts=exts or DEFAULT_FAST_EXTS,
                                db_path=db_path, max_files=max_files, chunk_size=chunk_size,
-                               overlap=overlap, verbose=verbose, depth=depth, paths=paths)
+                               overlap=overlap, verbose=verbose, depth=depth, paths=paths,
+                               max_chunks_per_doc=max_chunks_per_doc, text_limit=text_limit)
 
     bk = _bootstrap()
     if mode == 'graph':
