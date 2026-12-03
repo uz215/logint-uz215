@@ -69,7 +69,7 @@ echo   --- 外网 ---
 ping -n 1 -w 800 192.168.100.254 >nul 2>&1 && echo    192.168.100.254 (WLAN网关) OK || echo    192.168.100.254 (WLAN网关) FAIL
 ping -n 1 -w 800 223.5.5.5      >nul 2>&1 && echo    223.5.5.5     (公网)     OK || echo    223.5.5.5     (公网)     FAIL
 echo   --- 代理 ---
-curl -s -m 10 -x http://10.22.96.29:8080 -o nul -w "    经代理访问 GitHub: HTTP %%{http_code}\n" https://github.com 2>nul || echo    经代理访问 GitHub: 检测失败
+curl -s -m 10 -x http://10.22.96.29:8080 -o nul -w "    GitHub via proxy: HTTP %%{http_code}\n" https://github.com 2>nul || echo    GitHub via proxy: check failed
 
 echo.
 echo ============================================================
