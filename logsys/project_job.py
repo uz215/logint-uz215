@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""项目内作业执行器：在项目里对某口井跑 QuickLook / 综合解释。
+"""项目内作业执行器：QuickLook / 综合解释 + 气测 / 核磁 / 电成像（R86）。
 
 为什么用**子进程**而不是同进程调用
 ----------------------------------
@@ -7,7 +7,7 @@ logInt 的解释流程是重量级的（读 LAS → QC → 岩性 → 沉积相 
 单井常需数分钟。它同时会改写全局状态（``_PLOT_MODE``、``config['output_dir']``、
 matplotlib 全局 rcParams），若在同一进程里跑，会污染 GUI 进程并可能崩溃。
 
-因此本模块用**独立子进程**跑 logInt：
+因此本模块用**独立子进程**跑处理脚本（logInt 或 `logsys/process_cli.py`）：
   - GUI 线程不被阻塞（后台线程 + 队列回传日志）；
   - 解释流程的全局状态与 GUI 完全隔离；
   - 崩溃/异常不影响浏览器窗口；
@@ -48,7 +48,15 @@ import threading
 JOB_TYPES = {
     'quicklook': ('快速解释图（Quick Look）', '--quicklook'),
     'comprehensive': ('综合解释', ''),
+    # R86：专用处理作业，统一走 logsys/process_cli.py 的无界面包装
+    'gas': ('气测解释', 'gas'),
+    'nmr': ('核磁处理', 'nmr'),
+    'fmi': ('电成像处理', 'fmi'),
+    'ubi': ('声成像处理', 'ubi'),
 }
+
+#: 专用处理作业（与 logInt 的两条解释流程区分）
+SPECIAL_JOBS = ('gas', 'nmr', 'fmi', 'ubi')
 
 
 def repo_root() -> str:
@@ -74,7 +82,10 @@ def python_exe() -> str:
 
 
 def build_command(job_type: str, source_dir: str, las_file: str = '',
-                  gas_file: str = '', config_file: str = '') -> list[str]:
+                  gas_file: str = '', config_file: str = '',
+                  nmr_file: str = '', fmi_file: str = '', depth_file: str = '',
+                  well_name: str = '', project_root: str = '',
+                  masterlog_file: str = '') -> list[str]:
     """构造作业命令行。
 
     - ``quicklook``：``python logInt.py --quicklook <井资料目录> [--quicklook-config X]``
@@ -92,8 +103,18 @@ def build_command(job_type: str, source_dir: str, las_file: str = '',
 
     if job_type == 'quicklook':
         cmd = [py, logint, '--quicklook', str(source_dir)]
+        # 【R110】数据集指定：选中哪个数据集就传哪份 LAS（同井多份 LAS 不挑错）
+        if las_file:
+            cmd += ['--las', str(las_file)]
         if config_file:
             cmd += ['--quicklook-config', str(config_file)]
+        # 【R102】录井图唯一源：把项目里登记的那份显式传给 quicklook，
+        # 避免"按目录名猜"猜错/猜空（旧日志 录井图表头解析失败: no such file: 'None'）
+        if masterlog_file:
+            cmd += ['--masterlog', str(masterlog_file)]
+        # 【R102】气测唯一源（含录井图导出的层段式气测异常表）也显式传入
+        if gas_file:
+            cmd += ['--gas', str(gas_file)]
         return cmd
 
     if job_type == 'comprehensive':
@@ -102,6 +123,23 @@ def build_command(job_type: str, source_dir: str, las_file: str = '',
         cmd = [py, logint, str(las_file)]
         if gas_file:
             cmd += ['--gas', str(gas_file)]
+        return cmd
+
+    if job_type in SPECIAL_JOBS:
+        cli = os.path.join(repo_root(), 'logsys', 'process_cli.py')
+        if not os.path.isfile(cli):
+            raise FileNotFoundError('未找到专用处理 CLI：%s' % cli)
+        if not well_name or not project_root:
+            raise ValueError('专用处理作业需要井名与项目根')
+        cmd = [py, cli, job_type, '--well', str(well_name),
+               '--project-root', str(project_root)]
+        if source_dir:
+            cmd += ['--source-dir', str(source_dir)]
+        inputs = {'gas': gas_file, 'nmr': nmr_file, 'fmi': fmi_file}[job_type]
+        if inputs:
+            cmd += ['--input', str(inputs)]
+        if job_type == 'gas' and depth_file:
+            cmd += ['--depth-from', str(depth_file)]
         return cmd
 
     raise ValueError('未知作业类型: %s' % job_type)
@@ -203,13 +241,15 @@ def align_products(products_root: str, well_name: str,
     返回被归集（合并/重命名）过的源目录名列表；失败原因经 ``on_error``
     回调反馈（不静默吞掉 —— 静默会让"产物没回项目树"变成无迹可寻的谜）。
     """
-    name = str(well_name or '').strip()
+    name = str(well_name or '').strip().replace('\\', '/').strip('/')
     if not name or not os.path.isdir(products_root):
         return []
+    # 【R110】目标名可能是 ``井/数据集``：井目录本身不能当"待归集目录"搬走
+    _top = name.split('/')[0]
     before = before or {}
     now = snapshot_products(products_root)
     changed = [d for d, t in now.items()
-               if d != name and (d not in before or before.get(d) != t)]
+               if d != _top and (d not in before or before.get(d) != t)]
     moved = []
     for d in changed:
         src = os.path.join(products_root, d)
@@ -217,6 +257,7 @@ def align_products(products_root: str, well_name: str,
         if not os.path.isdir(src):
             continue
         try:
+            os.makedirs(os.path.dirname(dst) or products_root, exist_ok=True)
             if not os.path.isdir(dst):
                 os.replace(src, dst)
                 moved.append(d)
@@ -270,6 +311,29 @@ def _merge_dir(src: str, dst: str) -> bool:
     return moved
 
 
+def flatten_dataset_output(base: str, on_error=None) -> int:
+    """【R110】把 ``<数据集目录>/output/<LAS井名>/`` 里的成果提到数据集目录根。
+
+    logInt 的产物结构固定为 ``output/<LAS井名>/``；数据集作业的 CWD 已切到
+    ``output/<项目井>/<数据集>/``，因此只需把里面那一层搬上来、删掉空壳，
+    项目树即可按 ``output/<井>/<数据集>/`` 把它识别为一个独立数据集成果。
+    返回整理过的目录个数。
+    """
+    out = os.path.join(base, 'output')
+    if not os.path.isdir(out):
+        return 0
+    n = 0
+    for d in sorted(os.listdir(out)):
+        src = os.path.join(out, d)
+        if not os.path.isdir(src):
+            continue
+        _merge_dir(src, base)
+        if _remove_empty_dir(src):
+            n += 1
+    _remove_empty_dir(out)
+    return n
+
+
 def _remove_empty_dir(path: str) -> bool:
     """删除空目录。已删除返回 True；非空或失败返回 False。"""
     try:
@@ -320,14 +384,70 @@ class JobRunner:
             except Exception:
                 pass
 
+    def shutdown(self, timeout: float = 3.0):
+        """【R121】窗口退出时彻底收尾：结束子进程树 + 等作业线程退出。
+
+        原先只依赖 ``cancel``：Windows 上 ``terminate()`` 只结束直接子进程，
+        它再派生的进程会变成孤儿；而读取管道的线程若没结束，主窗口关闭后
+        仍可能有残留句柄/进程占着产物文件，下次启动就会失败。
+        """
+        with self._lock:
+            self._cancel = True
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            if os.name == 'nt':
+                # /T 连子孙进程一起结束，/F 强制；只针对本作业自己的 PID。
+                try:
+                    subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL,
+                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                                   timeout=max(1.0, timeout / 2.0))
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            else:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=max(1.0, timeout / 2.0))
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            try:
+                proc.wait(timeout=max(1.0, timeout / 2.0))
+            except Exception:
+                pass
+        # 线程负责读管道/归集产物；给它一个明确的退出窗口，避免主进程先退出。
+        th = self._thread
+        if th is not None and th.is_alive():
+            try:
+                th.join(timeout=max(0.5, timeout))
+            except Exception:
+                pass
+        with self._lock:
+            if proc is not None and proc.poll() is not None:
+                self._proc = None
+            self._thread = None
+
     # ------------------------------------------------------------------ 执行
     def start(self, job_type: str, source_dir: str, project_root: str,
               las_file: str = '', gas_file: str = '', config_file: str = '',
-              well_name: str = '') -> bool:
+              well_name: str = '', nmr_file: str = '', fmi_file: str = '',
+              depth_file: str = '', masterlog_file: str = '',
+              dataset_name: str = '') -> bool:
         """启动作业。返回 False 表示启动失败（原因经 on_log 反馈）。
 
         ``well_name`` 是**项目内登记的井名**，产物归集时用它作为目标目录
-        （LAS 里的井名可能与之不同）。
+        （LAS 里的井名可能与之不同）。``dataset_name`` 【R110】是本次解释所用
+        的数据集名：非空时产物归集到 ``output/<井>/<数据集>/``，一口井多份
+        数据各留一套成果，不互相覆盖。
         """
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
@@ -338,18 +458,46 @@ class JobRunner:
             config_file = find_client_format(source_dir)
         if job_type == 'comprehensive' and not las_file:
             las_file = find_main_las(source_dir)
+        if job_type == 'gas' and not depth_file:
+            # 气测图版结果要对齐主测井深度网格；产物优先（同一口井已出图），否则用 LAS
+            prod = os.path.join(project_root, well_name,
+                                '%s_processed.csv' % well_name) if well_name else ''
+            depth_file = prod if prod and os.path.isfile(prod) else find_main_las(source_dir)
 
         try:
-            cmd = build_command(job_type, source_dir, las_file, gas_file, config_file)
+            cmd = build_command(job_type, source_dir, las_file, gas_file, config_file,
+                                nmr_file=nmr_file, fmi_file=fmi_file,
+                                depth_file=depth_file, well_name=well_name,
+                                project_root=project_root,
+                                masterlog_file=masterlog_file)
         except Exception as e:
             self._emit('作业启动失败：%s' % e)
             self._finish(1, '')
             return False
 
-        # 产物目录 Path('output')/井名 相对 CWD → CWD 取项目根的父目录
-        cwd = os.path.dirname(os.path.abspath(project_root)) or os.getcwd()
+        # 产物目录 Path('output')/井名 相对 CWD 决定落点：
+        #   默认 → CWD = 项目根父目录（产物回到 output/<井名>）；
+        #   【R110】选中数据集 → CWD = <项目根>/<井>/<数据集>，
+        #   产物就地落在该数据集目录，多份数据各留一套成果、互不覆盖。
+        _target = str(well_name or '').strip()
+        _ds = str(dataset_name or '').strip()
+        _ds_dir = ''
+        if _target and _ds:
+            _safe = ''.join('_' if ch in '\\/:*?"<>|' else ch for ch in _ds).strip()
+            if _safe and _safe != _target:
+                _ds_dir = os.path.abspath(os.path.join(project_root, _target, _safe))
+        cwd = _ds_dir or (os.path.dirname(os.path.abspath(project_root)) or os.getcwd())
+        if _ds_dir:
+            try:
+                os.makedirs(_ds_dir, exist_ok=True)
+            except OSError as e:
+                self._emit('数据集目录创建失败：%s' % e)
+                _ds_dir = ''
         label = JOB_TYPES.get(job_type, (job_type, ''))[0]
         self._emit('▶ 开始%s：%s' % (label, source_dir))
+        if _ds:
+            self._emit('  数据集：%s（产物落 %s）'
+                       % (_ds, _ds_dir or os.path.join(project_root, _target)))
         self._emit('  命令：%s' % ' '.join(cmd))
         self._emit('  工作目录：%s（产物落回 %s）' % (cwd, project_root))
 
@@ -357,7 +505,7 @@ class JobRunner:
         # 解释流程一开始就会创建 output/<LAS井名>/ 目录，若快照取得晚了，
         # 快照里就会带上"本次作业新建的目录"，归集时便认不出它，
         # 结果产物留在错名的目录里回不到项目树。
-        before = snapshot_products(project_root) if project_root else {}
+        before = snapshot_products(project_root) if (project_root and not _ds_dir) else {}
 
         env = dict(os.environ)
         env['PYTHONIOENCODING'] = 'utf-8'
@@ -366,10 +514,14 @@ class JobRunner:
         env['LOGINT_NONINTERACTIVE'] = '1'
 
         try:
+            # 【R110】Windows 下隐藏子进程控制台：作业日志走管道回传，
+            # 不需要黑窗，否则每跑一次解释都会弹一个 cmd 窗口。
+            _flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
             proc = subprocess.Popen(cmd, cwd=cwd, env=env,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, text=True,
-                                    encoding='utf-8', errors='replace')
+                                    encoding='utf-8', errors='replace',
+                                    creationflags=_flags)
         except Exception as e:
             self._emit('作业启动失败：%s' % e)
             self._finish(1, '')
@@ -381,14 +533,15 @@ class JobRunner:
         self._thread = threading.Thread(
             target=self._pump,
             args=(proc, label, project_root,
-                  well_name or os.path.basename(os.path.abspath(source_dir)),
-                  before),
+                  _target or os.path.basename(os.path.abspath(source_dir)),
+                  before, _ds_dir),
             daemon=True)
         self._thread.start()
         return True
 
     def _pump(self, proc: subprocess.Popen, label: str,
-              project_root: str = '', well_name: str = '', before: dict | None = None):
+              project_root: str = '', well_name: str = '', before: dict | None = None,
+              dataset_dir: str = ''):
         """逐行读取子进程输出 → 回调。"""
         try:
             if proc.stdout is not None:
@@ -412,7 +565,16 @@ class JobRunner:
         # 这两步一做，调用方（CLI 的等待循环、GUI 的按钮状态）就认为作业结束；
         # 而本线程是 daemon 线程，调用方一退出进程，这里就被强行终止 ——
         # 归集做一半，产物就留在错名的目录里回不到项目树。
-        if project_root and well_name and code == 0:
+        if dataset_dir and code == 0:
+            # 【R110】数据集作业：把 output/<LAS井名>/ 里的成果提到数据集目录根，
+            #   项目树按 output/<井>/<数据集>/ 扫描，各数据集独立成节点。
+            try:
+                n = flatten_dataset_output(dataset_dir, on_error=self._emit)
+                if n:
+                    self._emit('↳ 数据集成果：%s（%d 个目录）' % (dataset_dir, n))
+            except Exception as e:
+                self._emit('数据集成果整理失败（不影响作业结果）：%s' % e)
+        elif project_root and well_name and code == 0:
             try:
                 moved = align_products(project_root, well_name, before,
                                         on_error=self._emit)

@@ -16,6 +16,11 @@ import cv2
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+
+from imaging_image_utils import (  # noqa: F401  (R150 共用原语，保留再导出)
+    build_fullbore_image, detect_breakouts, normalize_image, pick_dips,
+)
+
 class MicroresistivityImagingProcessor:
     """微电阻率成像处理器"""
     
@@ -43,7 +48,13 @@ class MicroresistivityImagingProcessor:
             'min_area': 50,  # 最小面积阈值
             'vug_area_threshold': 200,  # 溶孔面积阈值
             'vug_elongation_threshold': 0.5,  # 溶孔细长度阈值
-            'fracture_elongation_threshold': 0.7  # 裂缝细长度阈值
+            'fracture_elongation_threshold': 0.7,  # 裂缝细长度阈值
+            # R150: Techlog 式成像处理参数
+            'num_pads': 8, 'pad_gap': 0, 'borehole_diameter': 0.216,
+            'image_normalization': 'dynamic', 'dynamic_window': 80,
+            'azimuth_offset_deg': 0.0, 'dip_min_quality': 1.25,
+            'breakout_dark_threshold': 0.3, 'breakout_min_score': 0.45,
+            'image_depth_step': 0.1524
         }
     
     def load_data(self, file_path):
@@ -307,8 +318,8 @@ class MicroresistivityImagingProcessor:
         binary_image = opening(binary_image, opening_kernel)
         
         # 4. 移除小物体
-        # 使用max_size参数替代min_size参数以适应scikit-image 0.26+版本
-        binary_image = remove_small_objects(binary_image, max_size=self.config['min_pore_size'] - 1)
+        # R150: max_size 会删大留小，语义用反；应保留 >=min_pore_size 的连通域
+        binary_image = remove_small_objects(binary_image, min_size=int(self.config['min_pore_size']))
         
         # 5. 分割连通区域
         labels = measure.label(binary_image)
@@ -348,6 +359,64 @@ class MicroresistivityImagingProcessor:
         
         return result
     
+
+    def compute_advanced_features(self):
+        """R150: 全井眼静/动态归一化图像 + 层面/裂缝倾角 + 井壁崩落。"""
+        src = None
+        depth = None
+        if self.processed_data is not None and 'resistivity' in self.processed_data:
+            src = self.processed_data['resistivity']
+            depth = np.asarray(self.processed_data['depth'], dtype=float)
+        elif getattr(self, 'image_data', None) is not None:
+            src = self.image_data
+            step = float(self.config.get('image_depth_step', 0.1524))
+            depth = np.arange(src.shape[0], dtype=float) * step
+        if src is None:
+            return None
+        image = build_fullbore_image(src, num_pads=self.config.get('num_pads', 8),
+                                     pad_gap=self.config.get('pad_gap', 0))
+        norm = normalize_image(image, mode=self.config.get('image_normalization', 'dynamic'),
+                               window=self.config.get('dynamic_window', 80))
+        dip, dip_az, dip_q = pick_dips(
+            norm, depth, borehole_diameter_m=self.config.get('borehole_diameter', 0.216),
+            azimuth_offset_deg=self.config.get('azimuth_offset_deg', 0.0),
+            min_quality=self.config.get('dip_min_quality', 1.25))
+        bflag, baz, bwidth, _ = detect_breakouts(
+            norm, depth, dark_threshold=self.config.get('breakout_dark_threshold', 0.3),
+            min_score=self.config.get('breakout_min_score', 0.45),
+            window=self.config.get('dynamic_window', 80))
+        self.results.update({
+            'dip_mag': dip, 'dip_az': dip_az, 'dip_quality': dip_q,
+            'breakout_flag': bflag.astype(int), 'breakout_az': baz,
+            'breakout_width_deg': bwidth, 'image': norm,
+        })
+
+        viz_dir = self.output_dir / 'visualization'
+        viz_dir.mkdir(exist_ok=True, parents=True)
+        fig, ax = plt.subplots(figsize=(14, 9))
+        ax.imshow(norm, aspect='auto', cmap='gray', vmin=0, vmax=1)
+        ok = np.isfinite(dip)
+        if ok.any():
+            ax.scatter(np.where(ok)[0], dip[ok], c=dip_az[ok], cmap='hsv', s=8,
+                       label='Dip / azimuth')
+            ax.legend(loc='upper right', fontsize=8)
+        bo = bflag.astype(bool)
+        if bo.any():
+            ax.scatter(np.where(bo)[0], np.full(int(bo.sum()), norm.shape[1] - 2),
+                       c='red', marker='s', s=6, label='Breakout')
+        ax.set_xlabel('Borehole azimuth (pixels)')
+        ax.set_ylabel('Depth index')
+        ax.set_title('FMI normalized image / dip / breakout')
+        fig.tight_layout()
+        img_path = viz_dir / 'fmi_advanced_image.png'
+        fig.savefig(img_path, dpi=120)
+        plt.close(fig)
+        self.results['image_path'] = str(img_path)
+        np.save(str(viz_dir / 'fmi_normalized_image.npy'), norm)
+        logger.info('电成像进阶处理完成：%s，倾角拾取 %d 点，崩落 %d 点',
+                    img_path, int(ok.sum()), int(bo.sum()))
+        return self.results
+
     def process_all_depths(self):
         """处理所有深度"""
         if self.processed_data is None:
@@ -388,6 +457,11 @@ class MicroresistivityImagingProcessor:
                 'Pore_Count': pore_counts,
                 'Fracture_Count': fracture_counts
             })
+            for key in ('dip_mag', 'dip_az', 'dip_quality', 'breakout_flag',
+                        'breakout_az', 'breakout_width_deg'):
+                extra = self.results.get(key)
+                if extra is not None and len(extra) == len(depths):
+                    results_df[key] = np.asarray(extra)
             output_csv = self.output_dir / 'microresistivity_results.csv'
             results_df.to_csv(output_csv, index=False)
             logger.info(f"结果保存至: {output_csv}")
@@ -483,6 +557,9 @@ class MicroresistivityImagingProcessor:
             # 2. 数据预处理
             logger.info("Step 2: 数据预处理")
             self.preprocess_data()
+            # R150: 静/动态归一化 + 倾角 + 崩落（在逐深度孔隙识别之前）
+            logger.info("Step 2b: 全井眼图像 / 倾角 / 崩落")
+            self.compute_advanced_features()
             
             # 3. 处理数据
             logger.info("Step 3: 数据处理")

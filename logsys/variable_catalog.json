@@ -1,0 +1,2203 @@
+{
+  "version": "R115.1",
+  "groups": [
+    {
+      "id": "depth",
+      "name": "深度族",
+      "draw_mode": "linear",
+      "unit_default": "m",
+      "legend_id": "",
+      "order": 1,
+      "note": "MD / TVD / TVDSS 等深度基准"
+    },
+    {
+      "id": "radioactivity",
+      "name": "放射性族",
+      "draw_mode": "linear",
+      "unit_default": "API",
+      "legend_id": "",
+      "order": 2,
+      "note": "自然伽马、光电效应等放射性曲线"
+    },
+    {
+      "id": "resistivity",
+      "name": "电阻率族",
+      "draw_mode": "log",
+      "unit_default": "ohm.m",
+      "legend_id": "",
+      "order": 3,
+      "note": "深/中/浅电阻率，默认对数刻度"
+    },
+    {
+      "id": "porosity",
+      "name": "孔隙度/物性族",
+      "draw_mode": "linear",
+      "unit_default": "v/v",
+      "legend_id": "",
+      "order": 4,
+      "note": "中子、密度、声波、孔隙度及其校正"
+    },
+    {
+      "id": "saturation",
+      "name": "饱和度族",
+      "draw_mode": "linear",
+      "unit_default": "v/v",
+      "legend_id": "",
+      "order": 5,
+      "note": "含水/含油/含气饱和度"
+    },
+    {
+      "id": "minerals",
+      "name": "矿物/组分族",
+      "draw_mode": "linear",
+      "unit_default": "v/v",
+      "legend_id": "",
+      "order": 6,
+      "note": "逐点矿物含量 VOL_*、泥质/粘土含量"
+    },
+    {
+      "id": "lithology",
+      "name": "岩性族",
+      "draw_mode": "qualitative",
+      "unit_default": "",
+      "legend_id": "LITHOLOGY",
+      "order": 7,
+      "note": "岩性定名与岩心录井，离散代码道 → 岩性图例"
+    },
+    {
+      "id": "results",
+      "name": "解释结论族",
+      "draw_mode": "qualitative",
+      "unit_default": "",
+      "legend_id": "INTERPRETATION",
+      "order": 8,
+      "note": "流体/储层解释结论，离散代码道 → 解释结论图例"
+    },
+    {
+      "id": "gas",
+      "name": "气测族",
+      "draw_mode": "linear",
+      "unit_default": "ppm",
+      "legend_id": "",
+      "order": 9,
+      "note": "C1–C5、图版法 ITP、相对异常曲线"
+    },
+    {
+      "id": "nmr",
+      "name": "核磁族",
+      "draw_mode": "spectrum",
+      "unit_default": "",
+      "legend_id": "",
+      "order": 10,
+      "note": "T2 谱、孔隙度组分、渗透率"
+    },
+    {
+      "id": "image",
+      "name": "电成像族",
+      "draw_mode": "image",
+      "unit_default": "",
+      "legend_id": "",
+      "order": 11,
+      "note": "微电阻率成像孔隙/溶孔/裂缝"
+    },
+    {
+      "id": "caliper",
+      "name": "井径/井斜族",
+      "draw_mode": "linear",
+      "unit_default": "in",
+      "legend_id": "",
+      "order": 12,
+      "note": "井径、钻头尺寸、井斜与方位"
+    },
+    {
+      "id": "tool",
+      "name": "工具/质量族",
+      "draw_mode": "linear",
+      "unit_default": "",
+      "legend_id": "",
+      "order": 13,
+      "note": "自然电位、张力、温度、质量标记"
+    },
+    {
+      "id": "layer",
+      "name": "层段/标志族",
+      "draw_mode": "flag",
+      "unit_default": "",
+      "legend_id": "FLAG",
+      "order": 14,
+      "note": "层号、层名、套管井段等标志道"
+    },
+    {
+      "id": "unclassified",
+      "name": "未分类",
+      "draw_mode": "linear",
+      "unit_default": "",
+      "legend_id": "",
+      "order": 99,
+      "note": "尚未登记的曲线"
+    }
+  ],
+  "variables": [
+    {
+      "key": "MD",
+      "name": "测量深度",
+      "group_id": "depth",
+      "unit": "m",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#37474f",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "主深度基准"
+    },
+    {
+      "key": "TVD",
+      "name": "真垂深",
+      "group_id": "depth",
+      "unit": "m",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#546e7a",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "DEPTH",
+      "name": "深度",
+      "group_id": "depth",
+      "unit": "m",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#37474f",
+      "aliases": [
+        "DEPT"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "GR",
+      "name": "自然伽马",
+      "group_id": "radioactivity",
+      "unit": "API",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#2e7d32",
+      "aliases": [
+        "GR_API",
+        "GAMMA"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "PE",
+      "name": "光电效应",
+      "group_id": "radioactivity",
+      "unit": "b/e",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#6a1b9a",
+      "aliases": [
+        "PEF"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "RT",
+      "name": "电阻率",
+      "group_id": "resistivity",
+      "unit": "ohm.m",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#c62828",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "LLD",
+      "name": "深电阻率",
+      "group_id": "resistivity",
+      "unit": "ohm.m",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#b71c1c",
+      "aliases": [
+        "RD",
+        "RDEP"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "LLS",
+      "name": "浅电阻率",
+      "group_id": "resistivity",
+      "unit": "ohm.m",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#ef5350",
+      "aliases": [
+        "RS",
+        "RSHAL"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "MSFL",
+      "name": "微电阻率",
+      "group_id": "resistivity",
+      "unit": "ohm.m",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#ff7043",
+      "aliases": [
+        "RXO"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "RTI",
+      "name": "电阻率声波指数",
+      "group_id": "unclassified",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#d84315",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "NDI",
+      "name": "中子密度指数",
+      "group_id": "unclassified",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#8e24aa",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "DEN",
+      "name": "密度",
+      "group_id": "porosity",
+      "unit": "g/cm3",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#1565c0",
+      "aliases": [
+        "RHOB",
+        "RHOZ"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "CNL",
+      "name": "中子",
+      "group_id": "porosity",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#29b6f6",
+      "aliases": [
+        "NPHI",
+        "CNL"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "DT",
+      "name": "声波时差",
+      "group_id": "porosity",
+      "unit": "us/ft",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#00897b",
+      "aliases": [
+        "DTC",
+        "DTCO"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "POR",
+      "name": "孔隙度",
+      "group_id": "porosity",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#43a047",
+      "aliases": [
+        "PHIT"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "PHI",
+      "name": "有效孔隙度",
+      "group_id": "porosity",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#66bb6a",
+      "aliases": [
+        "PHIE"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "NPOR",
+      "name": "中子孔隙度(解释)",
+      "group_id": "porosity",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#26a69a",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "DRHO",
+      "name": "密度校正",
+      "group_id": "porosity",
+      "unit": "g/cm3",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#90a4ae",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "PERM",
+      "name": "渗透率",
+      "group_id": "porosity",
+      "unit": "mD",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#f9a825",
+      "aliases": [
+        "K"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "Sw",
+      "name": "含水饱和度",
+      "group_id": "saturation",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#1e88e5",
+      "aliases": [
+        "SWB"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "So",
+      "name": "含油饱和度",
+      "group_id": "saturation",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#e53935",
+      "aliases": [
+        "SXO"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "Sg",
+      "name": "含气饱和度",
+      "group_id": "saturation",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#fb8c00",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "VSH",
+      "name": "泥质含量",
+      "group_id": "minerals",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#6d4c41",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "VCLAY",
+      "name": "粘土含量",
+      "group_id": "minerals",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#8d6e63",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "VQUARTZ",
+      "name": "石英含量",
+      "group_id": "minerals",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#ffb300",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "VCALCITE",
+      "name": "方解石含量",
+      "group_id": "minerals",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#4fc3f7",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "VDOLOMITE",
+      "name": "白云石含量",
+      "group_id": "minerals",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#ab47bc",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "GSI",
+      "name": "岩性指数",
+      "group_id": "minerals",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#ef6c00",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "CGI",
+      "name": "几何因子",
+      "group_id": "nmr",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#8e24aa",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "VOL_CALCITE",
+      "name": "方解石含量",
+      "group_id": "minerals",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#558b2f",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "VOL_DOLOM",
+      "name": "白云石含量",
+      "group_id": "minerals",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#ad1457",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "VOL_ANHY",
+      "name": "硬石膏含量",
+      "group_id": "minerals",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#4527a0",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "VOL_HALITE",
+      "name": "盐岩含量",
+      "group_id": "minerals",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#ad1457",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "VOL_ILLITE",
+      "name": "伊利石含量",
+      "group_id": "minerals",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#ef6c00",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "VOL_QUARTZ",
+      "name": "石英含量",
+      "group_id": "minerals",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#0277bd",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "VOL_CLAY",
+      "name": "粘土含量",
+      "group_id": "minerals",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#4e342e",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "LITHOLOGY",
+      "name": "岩性",
+      "group_id": "lithology",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "LITHOLOGY",
+      "color": "#1565c0",
+      "aliases": [
+        "LITH"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "LITHOLOGY_MC",
+      "name": "岩性定名(蒙特卡洛)",
+      "group_id": "lithology",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "LITHOLOGY",
+      "color": "#c62828",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "CORE_LITH",
+      "name": "岩心录井岩性",
+      "group_id": "lithology",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "LITHOLOGY",
+      "color": "#2e7d32",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "CORE_ZONE_LITH",
+      "name": "岩心分层岩性",
+      "group_id": "lithology",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "LITHOLOGY",
+      "color": "#ad1457",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "LITHO_QE",
+      "name": "岩性(QE)",
+      "group_id": "lithology",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "LITHOLOGY",
+      "color": "#283593",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "LITHO_QE1",
+      "name": "岩性(QE1)",
+      "group_id": "lithology",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "LITHOLOGY",
+      "color": "#c62828",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "FACIES",
+      "name": "沉积相",
+      "group_id": "lithology",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "LITHOLOGY",
+      "color": "#5d4037",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "LITH_MC_CONF",
+      "name": "岩性置信度",
+      "group_id": "lithology",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#4527a0",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "数值覆盖族默认"
+    },
+    {
+      "key": "INTERPRETATION",
+      "name": "解释结论",
+      "group_id": "results",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "INTERPRETATION",
+      "color": "#4e342e",
+      "aliases": [
+        "FLUID_FINAL",
+        "FLUID_IDENTIFICATION",
+        "PLATE_FLUID"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "FLUID_FINAL",
+      "name": "最终流体结论",
+      "group_id": "results",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "INTERPRETATION",
+      "color": "#b71c1c",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "PLATE_FLUID",
+      "name": "图版流体结论",
+      "group_id": "results",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "INTERPRETATION",
+      "color": "#5d4037",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "C1",
+      "name": "甲烷",
+      "group_id": "gas",
+      "unit": "ppm",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#ef6c00",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "C2",
+      "name": "乙烷",
+      "group_id": "gas",
+      "unit": "ppm",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#f57c00",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "C3",
+      "name": "丙烷",
+      "group_id": "gas",
+      "unit": "ppm",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#fb8c00",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "IC4",
+      "name": "异丁烷",
+      "group_id": "gas",
+      "unit": "ppm",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#558b2f",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "NC4",
+      "name": "正丁烷",
+      "group_id": "gas",
+      "unit": "ppm",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#b71c1c",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "IC5",
+      "name": "异戊烷",
+      "group_id": "gas",
+      "unit": "ppm",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#d84315",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "NC5",
+      "name": "正戊烷",
+      "group_id": "gas",
+      "unit": "ppm",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#0277bd",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "ITP",
+      "name": "气测图版结论",
+      "group_id": "gas",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "INTERPRETATION",
+      "color": "#b71c1c",
+      "aliases": [
+        "GAS_ITP"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物：图版法定性结论（DRY/GAS/OIL…），调解释结论图例"
+    },
+    {
+      "key": "GAS_ANOM",
+      "name": "气测相对异常",
+      "group_id": "gas",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#d84315",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "GAS_ANOM_RATIO",
+      "name": "气测相对异常比",
+      "group_id": "gas",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#283593",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "TGAS",
+      "name": "全烃",
+      "group_id": "gas",
+      "unit": "ppm",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#ef6c00",
+      "aliases": [
+        "TOTAL_GAS"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "TCMR",
+      "name": "核磁总孔隙度",
+      "group_id": "nmr",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#00838f",
+      "aliases": [
+        "NMR_POR",
+        "CMRP"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "FFI",
+      "name": "自由流体孔隙度",
+      "group_id": "nmr",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#26c6da",
+      "aliases": [
+        "NMR_FFI"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "BVI",
+      "name": "束缚流体孔隙度",
+      "group_id": "nmr",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#00695c",
+      "aliases": [
+        "NMR_BVI"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "NMR_CBW",
+      "name": "粘土束缚水孔隙度",
+      "group_id": "nmr",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#558b2f",
+      "aliases": [
+        "CBW"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "T2LM",
+      "name": "T2 几何均值",
+      "group_id": "nmr",
+      "unit": "ms",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#00838f",
+      "aliases": [
+        "T2_GM"
+      ],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "NMR_T1",
+      "name": "T1 弛豫时间",
+      "group_id": "nmr",
+      "unit": "ms",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#f9a825",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "NMR_D",
+      "name": "扩散系数",
+      "group_id": "nmr",
+      "unit": "um2/ms",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#c62828",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "NMR_PERM",
+      "name": "核磁渗透率",
+      "group_id": "nmr",
+      "unit": "mD",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#c62828",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "NMR_PERM_SDR",
+      "name": "核磁渗透率(SDR)",
+      "group_id": "nmr",
+      "unit": "mD",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#4e342e",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "NMR_PERM_COATES",
+      "name": "核磁渗透率(Coates)",
+      "group_id": "nmr",
+      "unit": "mD",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#ef6c00",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "NMR_IV03_1",
+      "name": "区间孔隙度 0.3-1ms",
+      "group_id": "nmr",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#00695c",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "NMR_IV1_10",
+      "name": "区间孔隙度 1-10ms",
+      "group_id": "nmr",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#558b2f",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "NMR_IV10_33",
+      "name": "区间孔隙度 10-33ms",
+      "group_id": "nmr",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#f9a825",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "NMR_IV33_100",
+      "name": "区间孔隙度 33-100ms",
+      "group_id": "nmr",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#d84315",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "NMR_IV100_300",
+      "name": "区间孔隙度 100-300ms",
+      "group_id": "nmr",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#0277bd",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "NMR_IV300_1000",
+      "name": "区间孔隙度 300-1000ms",
+      "group_id": "nmr",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#8e24aa",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "NMR_IV1000_3000",
+      "name": "区间孔隙度 1000-3000ms",
+      "group_id": "nmr",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#00695c",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "FMI_POROSITY",
+      "name": "成像孔隙度",
+      "group_id": "image",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#0277bd",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "FMI_VUG",
+      "name": "溶孔密度",
+      "group_id": "image",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#283593",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "FMI_FRAC",
+      "name": "裂缝密度",
+      "group_id": "image",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#d84315",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "CAL",
+      "name": "井径",
+      "group_id": "caliper",
+      "unit": "in",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#455a64",
+      "aliases": [
+        "CALI",
+        "CALX",
+        "CALY"
+      ],
+      "xmin": 6.0,
+      "xmax": 16.0,
+      "note": ""
+    },
+    {
+      "key": "CALS",
+      "name": "井径（计算）",
+      "group_id": "caliper",
+      "unit": "in",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#2e7d32",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "BS",
+      "name": "钻头尺寸",
+      "group_id": "caliper",
+      "unit": "in",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#78909c",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "AZIM",
+      "name": "方位角",
+      "group_id": "caliper",
+      "unit": "deg",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#607d8b",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "DEVI",
+      "name": "井斜",
+      "group_id": "caliper",
+      "unit": "deg",
+      "scale": "linear",
+      "legend_id": "LITHOLOGY",
+      "color": "#546e7a",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "SP",
+      "name": "自然电位",
+      "group_id": "tool",
+      "unit": "mV",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#5d4037",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "TENS",
+      "name": "张力",
+      "group_id": "tool",
+      "unit": "lbf",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#795548",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "SPED",
+      "name": "井底温度",
+      "group_id": "tool",
+      "unit": "degC",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#00838f",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "MTEM",
+      "name": "测量温度",
+      "group_id": "tool",
+      "unit": "degC",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#00695c",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "LAYER_ID",
+      "name": "层号",
+      "group_id": "layer",
+      "unit": "",
+      "scale": "flag",
+      "legend_id": "FLAG",
+      "color": "#283593",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "LAYER_LABEL",
+      "name": "层名",
+      "group_id": "layer",
+      "unit": "",
+      "scale": "flag",
+      "legend_id": "FLAG",
+      "color": "#ef6c00",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "解释产物"
+    },
+    {
+      "key": "IS_CASING",
+      "name": "套管井段",
+      "group_id": "layer",
+      "unit": "",
+      "scale": "flag",
+      "legend_id": "FLAG",
+      "color": "#ef6c00",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "VALID_CURVES_COUNT",
+      "name": "有效曲线数",
+      "group_id": "layer",
+      "unit": "",
+      "scale": "flag",
+      "legend_id": "FLAG",
+      "color": "#b71c1c",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "AT10",
+      "name": "阵列感应10in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": 0.2,
+      "xmax": 2000.0,
+      "note": ""
+    },
+    {
+      "key": "AT20",
+      "name": "阵列感应20in电阻率",
+      "group_id": "radioactivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": 0.2,
+      "xmax": 2000.0,
+      "note": ""
+    },
+    {
+      "key": "AT30",
+      "name": "阵列感应30in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": 0.2,
+      "xmax": 2000.0,
+      "note": ""
+    },
+    {
+      "key": "AT60",
+      "name": "阵列感应60in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": 0.2,
+      "xmax": 2000.0,
+      "note": ""
+    },
+    {
+      "key": "AT90",
+      "name": "阵列感应90in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": 0.2,
+      "xmax": 2000.0,
+      "note": ""
+    },
+    {
+      "key": "AT120",
+      "name": "阵列感应120in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": 0.2,
+      "xmax": 2000.0,
+      "note": ""
+    },
+    {
+      "key": "AF10",
+      "name": "阵列感应10in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "AF20",
+      "name": "阵列感应20in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "AF30",
+      "name": "阵列感应30in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "AF60",
+      "name": "阵列感应60in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "AF90",
+      "name": "阵列感应90in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "AF120",
+      "name": "阵列感应120in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "AO10",
+      "name": "阵列感应10in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "AO20",
+      "name": "阵列感应20in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "AO30",
+      "name": "阵列感应30in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "AO60",
+      "name": "阵列感应60in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "AO90",
+      "name": "阵列感应90in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "AO120",
+      "name": "阵列感应120in电阻率",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "PHI_DISP",
+      "name": "储层孔隙度",
+      "group_id": "porosity",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": 0.5,
+      "xmax": 0.0,
+      "note": "解释产物，用于绘制储层孔隙度"
+    },
+    {
+      "key": "M2R1",
+      "name": "vertical 2-foot matched resistivity,10-in DOI",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": 0.2,
+      "xmax": 2000.0,
+      "note": ""
+    },
+    {
+      "key": "M2R2",
+      "name": "vertical 2-foot matched resistivity,20-in DOI",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": 0.2,
+      "xmax": 2000.0,
+      "note": ""
+    },
+    {
+      "key": "M2R3",
+      "name": "vertical 2-foot matched resistivity， 30-in DOI",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": 0.2,
+      "xmax": 2000.0,
+      "note": ""
+    },
+    {
+      "key": "M2R6",
+      "name": "vertical 2-foot matched resistivity,30-in DOI",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": 0.2,
+      "xmax": 2000.0,
+      "note": ""
+    },
+    {
+      "key": "M2RX",
+      "name": "vertical 2-foot matched resistivity,120-in DOI",
+      "group_id": "resistivity",
+      "unit": "ohmm",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": 0.2,
+      "xmax": 2000.0,
+      "note": ""
+    },
+    {
+      "key": "VSH_GR",
+      "name": "伽玛计算的泥质含量",
+      "group_id": "minerals",
+      "unit": "v/v",
+      "scale": "qualitative",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "PORD",
+      "name": "密度计算的孔隙度",
+      "group_id": "porosity",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#1f77b4",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": ""
+    },
+    {
+      "key": "FMI_DIP_MAG",
+      "name": "成像层面/裂缝倾角",
+      "group_id": "image",
+      "unit": "deg",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#4e342e",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150 正弦轨迹拟合"
+    },
+    {
+      "key": "FMI_DIP_AZ",
+      "name": "成像层面/裂缝方位",
+      "group_id": "image",
+      "unit": "deg",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#ad1457",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150 井周像素零点方位"
+    },
+    {
+      "key": "FMI_DIP_QUALITY",
+      "name": "倾角拾取质量",
+      "group_id": "image",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#4e342e",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150 轨迹梯度/全图梯度"
+    },
+    {
+      "key": "FMI_BREAKOUT_FLAG",
+      "name": "井壁崩落标志",
+      "group_id": "image",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#1565c0",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150 对称低阻扇区"
+    },
+    {
+      "key": "FMI_BREAKOUT_AZ",
+      "name": "崩落方位",
+      "group_id": "image",
+      "unit": "deg",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#00695c",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150"
+    },
+    {
+      "key": "FMI_BREAKOUT_WIDTH",
+      "name": "崩落角宽",
+      "group_id": "image",
+      "unit": "deg",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#6a1b9a",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150"
+    },
+    {
+      "key": "UBI_FRAC_DENSITY",
+      "name": "声成像裂缝密度",
+      "group_id": "image",
+      "unit": "1/m",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#8e24aa",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150 滑窗计数"
+    },
+    {
+      "key": "UBI_DIP_MAG",
+      "name": "声成像倾角",
+      "group_id": "image",
+      "unit": "deg",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#558b2f",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150 幅度图正弦轨迹"
+    },
+    {
+      "key": "UBI_DIP_AZ",
+      "name": "声成像倾角方位",
+      "group_id": "image",
+      "unit": "deg",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#00695c",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150"
+    },
+    {
+      "key": "UBI_DIP_QUALITY",
+      "name": "声成像倾角质量",
+      "group_id": "image",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#558b2f",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150"
+    },
+    {
+      "key": "UBI_BREAKOUT_FLAG",
+      "name": "声成像崩落标志",
+      "group_id": "image",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#f9a825",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150 幅度低+传播时间长"
+    },
+    {
+      "key": "UBI_BREAKOUT_AZ",
+      "name": "声成像崩落方位",
+      "group_id": "image",
+      "unit": "deg",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#0277bd",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150"
+    },
+    {
+      "key": "UBI_BREAKOUT_WIDTH",
+      "name": "声成像崩落角宽",
+      "group_id": "image",
+      "unit": "deg",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#00838f",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150"
+    },
+    {
+      "key": "UBI_CALIPER",
+      "name": "声成像井径",
+      "group_id": "caliper",
+      "unit": "mm",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#00897b",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150 传播时间线性刻度，需标定"
+    },
+    {
+      "key": "NMR_T2_CUTOFF",
+      "name": "T2 截止值",
+      "group_id": "nmr",
+      "unit": "ms",
+      "scale": "linear",
+      "legend_id": "",
+      "color": "#8e24aa",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150 砂岩33/碳酸盐岩92"
+    },
+    {
+      "key": "NMR_PORE_THROAT",
+      "name": "孔喉半径",
+      "group_id": "nmr",
+      "unit": "um",
+      "scale": "log",
+      "legend_id": "",
+      "color": "#d84315",
+      "aliases": [],
+      "xmin": null,
+      "xmax": null,
+      "note": "R150 rho*shape*T2，需岩心标定"
+    }
+  ],
+  "legends": [
+    {
+      "id": "LITHOLOGY",
+      "name": "岩性图例",
+      "note": "岩性族定性道使用",
+      "codes": [
+        [
+          "SANDSTONE|砂岩|SS|SAND",
+          "砂岩",
+          "#f4d03f"
+        ],
+        [
+          "SILTSTONE|粉砂岩|粉砂",
+          "粉砂岩",
+          "#d2b4de"
+        ],
+        [
+          "SHALE|泥岩|SH|MUDSTONE",
+          "泥岩",
+          "#7f8c8d"
+        ],
+        [
+          "CARBONACEOUS_SHALE|碳质泥岩|炭质泥岩",
+          "碳质泥岩",
+          "#4d5656"
+        ],
+        [
+          "CLAY|粘土|黏土",
+          "粘土",
+          "#a04000"
+        ],
+        [
+          "LIMESTONE|灰岩|石灰岩|LS|LIME",
+          "灰岩",
+          "#85c1e9"
+        ],
+        [
+          "DOLOMITE|白云岩|DOL",
+          "白云岩",
+          "#af7ac5"
+        ],
+        [
+          "MARL|泥灰岩",
+          "泥灰岩",
+          "#a3e4d7"
+        ],
+        [
+          "ANHYDRITE|硬石膏|ANHY",
+          "硬石膏",
+          "#f5b7b1"
+        ],
+        [
+          "HALITE|盐岩|岩盐|SALT",
+          "盐岩",
+          "#fdfefe"
+        ],
+        [
+          "GYPSUM|石膏",
+          "石膏",
+          "#fadbd8"
+        ],
+        [
+          "CONGLOMERATE|砾岩",
+          "砾岩",
+          "#e59866"
+        ],
+        [
+          "COAL|煤|煤层",
+          "煤层",
+          "#212f3d"
+        ],
+        [
+          "IGNEOUS|火成岩|岩浆岩",
+          "火成岩",
+          "#c0392b"
+        ],
+        [
+          "OTHER|其它|其他|UNKNOWN",
+          "其它",
+          "#eceff1"
+        ]
+      ]
+    },
+    {
+      "id": "INTERPRETATION",
+      "name": "解释结论图例",
+      "note": "解释结论族定性道使用",
+      "codes": [
+        [
+          "OIL|油层|OIL_LAYER",
+          "油层",
+          "#1a9850"
+        ],
+        [
+          "GAS|气层|GAS_LAYER",
+          "气层",
+          "#d73027"
+        ],
+        [
+          "WATER|水层|WATER_LAYER",
+          "水层",
+          "#00a8f8"
+        ],
+        [
+          "OIL_POSSIBLE|弱油|油水过渡|含油可能",
+          "弱油/油水过渡",
+          "#a6d96a"
+        ],
+        [
+          "GAS_POSSIBLE|含气可能|弱气",
+          "含气可能",
+          "#fc8d59"
+        ],
+        [
+          "OIL_WATER|油水同层|油水层",
+          "油水同层",
+          "#66c2a5"
+        ],
+        [
+          "GAS_WATER|气水同层|气水层",
+          "气水同层",
+          "#fdae61"
+        ],
+        [
+          "DRY|干层|致密层|致密|TIGHT",
+          "干层/致密层",
+          "#bdbdbd"
+        ],
+        [
+          "OTHER|非储层|其它|其他|UNKNOWN",
+          "非储层",
+          "#eceff1"
+        ]
+      ]
+    },
+    {
+      "id": "FLAG",
+      "name": "标志图例",
+      "note": "层段/标志族使用",
+      "codes": [
+        [
+          "CASING|套管|套管井段",
+          "套管井段",
+          "#607d8b"
+        ],
+        [
+          "LAYER|层|层界",
+          "层界",
+          "#8d6e63"
+        ],
+        [
+          "GOOD|有效|合格",
+          "有效",
+          "#2e7d32"
+        ],
+        [
+          "BAD|无效|不合格",
+          "无效",
+          "#c62828"
+        ]
+      ]
+    }
+  ],
+  "prefix_rules": [
+    {
+      "prefix": "VOL_",
+      "name": "矿物含量",
+      "group_id": "minerals",
+      "unit": "v/v",
+      "scale": "linear",
+      "legend_id": ""
+    },
+    {
+      "prefix": "LITHOLOGY",
+      "name": "岩性解释",
+      "group_id": "lithology",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "LITHOLOGY"
+    },
+    {
+      "prefix": "LITH_",
+      "name": "岩性解释",
+      "group_id": "lithology",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "LITHOLOGY"
+    },
+    {
+      "prefix": "CORE_LITH",
+      "name": "岩心岩性",
+      "group_id": "lithology",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "LITHOLOGY"
+    },
+    {
+      "prefix": "INTERPRET",
+      "name": "解释结论",
+      "group_id": "results",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "INTERPRETATION"
+    },
+    {
+      "prefix": "FLUID_",
+      "name": "解释结论",
+      "group_id": "results",
+      "unit": "",
+      "scale": "qualitative",
+      "legend_id": "INTERPRETATION"
+    },
+    {
+      "prefix": "FMI_",
+      "name": "电成像解释",
+      "group_id": "image",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": ""
+    },
+    {
+      "prefix": "T2_",
+      "name": "核磁 T2 谱",
+      "group_id": "nmr",
+      "unit": "ms",
+      "scale": "linear",
+      "legend_id": ""
+    },
+    {
+      "prefix": "GAS_",
+      "name": "气测解释",
+      "group_id": "gas",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": ""
+    },
+    {
+      "prefix": "UBI_",
+      "name": "声成像解释",
+      "group_id": "image",
+      "unit": "",
+      "scale": "linear",
+      "legend_id": ""
+    }
+  ],
+  "internal_columns": [
+    "_POROSITY_VALID",
+    "SPRING_QC",
+    "VSH_PREV",
+    "VSH_GR_CAL",
+    "INTERPRETATION_SCORE",
+    "DISTANCE",
+    "HIT_RATE",
+    "DIRECTION_SCORE",
+    "BETTER_COUNT",
+    "PHI_DISP",
+    "SW_DISP",
+    "RHOB_corrected",
+    "MSFL_corrected"
+  ],
+  "unit_hints": {
+    "GR": "API",
+    "DEN": "g/cm3",
+    "CNL": "v/v",
+    "DT": "us/ft",
+    "RT": "ohm.m",
+    "CAL": "in",
+    "PE": "b/e",
+    "SP": "mV",
+    "POR": "v/v",
+    "SW": "v/v",
+    "VSH": "v/v"
+  }
+}

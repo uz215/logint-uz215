@@ -1,0 +1,213 @@
+# -*- coding: utf-8 -*-
+"""R150 成像/核磁增强自检（无需 pytest，不依赖 GUI）。
+
+覆盖：
+  - 电成像全井眼展开、静/动态归一化、倾角拾取、崩落识别
+  - identify_features 的 remove_small_objects 语义修正
+  - 核磁可配 cutoff、BVI/FFI 守恒、Timur-Coates 方向、NNLS 回波反演
+  - 核磁工作流新产物 CSV / report
+  - 声成像双通道处理端到端
+
+运行：python -m logsys.test_imaging_nmr_20261203
+"""
+import os
+import tempfile
+
+import numpy as np
+import pandas as pd
+
+PASS, FAIL = [], []
+
+
+def check(name, cond, detail=''):
+    (PASS if cond else FAIL).append(name)
+    print(('  PASS  ' if cond else '  FAIL  ') + name + ('' if cond else '  ' + str(detail)))
+
+
+def _fmi_csv(path, n_depth=120, pads=8, sensors=12, broken=False):
+    rng = np.random.default_rng(42)
+    depth = 2500.0 + np.arange(n_depth) * 0.1524
+    width = pads * sensors
+    cols = {}
+    for p in range(pads):
+        for s in range(sensors):
+            vals = 0.6 + 0.03 * rng.standard_normal(n_depth)
+            # 倾角 30°：A_pix = tan(30)*D/(2*dz) ≈ 0.41
+            phase = 2 * np.pi * (p * sensors + s) / width
+            vals -= 0.35 * (np.cos(np.arange(n_depth) / 5.0 + phase) > 0.86)
+            if broken and p in (0, 1, 4, 5):
+                vals -= 0.30
+            cols['PAD%d_%d' % (p + 1, s + 1)] = vals
+    df = pd.DataFrame(cols)
+    df.insert(0, 'MD', depth)
+    df.to_csv(path, index=False)
+    return depth
+
+
+def test_fmi_helpers():
+    from microresistivity_imaging import (
+        build_fullbore_image, detect_breakouts, normalize_image, pick_dips)
+    n, w = 160, 96
+    x = np.arange(w)
+    z = np.arange(n)
+    img = np.broadcast_to(0.6 + 0.02 * np.sin(z / 3)[:, None], (n, w)).copy()
+    img += 0.3 * (np.cos(z[:, None] / 5 + 2 * np.pi * x[None, :] / w) > 0.9)
+    norm = normalize_image(img, mode='static')
+    check('FMI 静态归一化落在 0-1', norm.min() >= 0 and norm.max() <= 1,
+          (norm.min(), norm.max()))
+    dyn = normalize_image(img, mode='dynamic', window=40)
+    check('FMI 动态归一化有限', np.isfinite(dyn).all())
+    dip, az, q = pick_dips(1 - dyn, z * 0.1524, borehole_diameter_m=0.216,
+                           max_amplitude_pixels=8, n_phases=24)
+    ok = np.isfinite(dip)
+    check('FMI 正弦轨迹拾取到倾角', ok.sum() > 3 and np.nanmax(dip) < 90,
+          (int(ok.sum()), np.nanmax(dip) if ok.any() else None))
+    check('FMI 拾取方位在 0-360', not ok.any() or ((az[ok] >= 0) & (az[ok] < 360)).all())
+    flag, b_az, b_w, _ = detect_breakouts(dyn * 0.0 + (dyn < 0.35).astype(float) * 0 + dyn,
+                                          z * 0.1524,
+                                          dark_threshold=np.nanpercentile(dyn, 45),
+                                          min_score=0.35, window=40)
+    check('FMI 崩落检测返回与深度等长的标志', len(flag) == n and flag.dtype == bool)
+
+
+def test_fmi_small_object_fix():
+    from microresistivity_imaging import MicroresistivityImagingProcessor
+    proc = MicroresistivityImagingProcessor()
+    cfg = dict(proc.config)
+    cfg['min_pore_size'] = 5
+    proc = MicroresistivityImagingProcessor(cfg)
+    proc.processed_data = {'resistivity': np.ones((2, 8 * 12)), 'depth': np.array([1.0, 2.0])}
+    # 1 像素孤立噪声应被删除；大块应保留。此处只验证调用不再因 max_size 语义反了而
+    # 把大块删光（旧实现在新版 skimage 下 min_size 缺省会保留全部小噪点）。
+    result = proc.identify_features(0)
+    check('FMI remove_small_objects 语义修正后仍可运行', result is not None)
+
+
+def test_fmi_workflow():
+    from microresistivity_imaging import MicroresistivityImagingProcessor
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, 'fmi.csv')
+        _fmi_csv(src, broken=True)
+        cfg = MicroresistivityImagingProcessor().config
+        cfg.update({'output_dir': os.path.join(td, 'out'), 'num_pads': 8,
+                    'image_normalization': 'dynamic', 'borehole_diameter': 0.216})
+        res = MicroresistivityImagingProcessor(cfg).run_workflow(src)
+        check('FMI 工作流返回结果', res is not None)
+        out_csv = os.path.join(cfg['output_dir'], 'microresistivity_results.csv')
+        df = pd.read_csv(out_csv) if os.path.isfile(out_csv) else pd.DataFrame()
+        need = {'dip_mag', 'dip_az', 'breakout_flag', 'breakout_az'}
+        check('FMI CSV 含倾角/崩落列', need.issubset(df.columns), list(df.columns))
+        check('FMI 进阶图生成',
+              os.path.isfile(os.path.join(cfg['output_dir'], 'visualization', 'fmi_advanced_image.png')))
+
+
+def test_nmr_models():
+    from NMR20260318 import DataProcessor
+    dp = DataProcessor()
+    centers = np.logspace(np.log10(0.3), np.log10(3000), 40)
+    spec = np.zeros((3, 40))
+    spec[0, 5:12] = 0.5
+    spec[0, 20:28] = 0.5
+    spec[1, :] = spec[0, :] * 0.7
+    spec[2, :] = spec[0, :] * 1.3
+    phi = dp.calculate_porosity(spec)
+    cbw, bvi, ffi = dp.calculate_fluid_volumes(spec, centers, cutoff_ms=33)
+    check('NMR BVI+FFI+CBW 与孔隙度守恒',
+          np.allclose(cbw + bvi + ffi, phi, atol=1e-8), (cbw + bvi + ffi, phi))
+    _, bvi92, ffi92 = dp.calculate_fluid_volumes(spec, centers, cutoff_ms=92)
+    check('NMR cutoff 33→92 增大束缚流体', bvi92.sum() > bvi.sum())
+    k1 = dp.calculate_permeability_coates(phi, spec, centers, bvi=bvi + cbw,
+                                          coefficient=1000.0)
+    k2 = dp.calculate_permeability_coates(phi, spec, centers, bvi=(bvi + cbw) * 0.5,
+                                          coefficient=1000.0)
+    check('NMR Coates 随可动流体增大而升高', (k2 > k1).all(), (k1, k2))
+    t = np.arange(1, 33) * 0.3
+    echo = 30 * np.exp(-t / 12) + 20 * np.exp(-t / 200)
+    sp, cen = dp.invert_echo_train(echo[None, :], te_ms=0.3, n_bins=40, alpha=0.0)
+    peaks = cen[np.argsort(sp[0])[-10:]]
+    check('NMR NNLS 回波反演恢复短/长双峰',
+          any(5 < v < 30 for v in peaks) and any(100 < v < 500 for v in peaks),
+          sorted(float(v) for v in peaks))
+    rad = dp.t2_to_pore_throat(spec, centers, 0.01, 2.0)
+    check('NMR 孔喉半径为正且量级合理', (rad > 0).all() and rad.max() < 100, rad)
+
+
+def test_nmr_workflow():
+    from NMR20260318 import NMRProcessor
+    with tempfile.TemporaryDirectory() as td:
+        cwd = os.getcwd()
+        os.chdir(td)
+        try:
+            centers = np.logspace(np.log10(0.3), np.log10(3000), 32)
+            df = pd.DataFrame({'MD': 2500 + np.arange(20) * 0.15})
+            for j, c in enumerate(centers):
+                df['T2_DIST_%02d' % j] = 0.2 * np.exp(-((np.log(c) - np.log(50 + j)) ** 2) / 3)
+            src = os.path.join(td, 'TEST-NMR.csv')
+            df.to_csv(src, index=False)
+            cfg = {'output_dir': os.path.join(td, 'out'), 't2_cutoff_ms': 33,
+                   'lithology': 'sandstone', 'coates_coefficient': 1000.0}
+            res = NMRProcessor(cfg).run_workflow(src)
+            check('NMR 工作流返回结果', res is not None)
+            check('NMR cutoff 写入结果', res and res.get('t2_cutoff_ms') == 33.0)
+            check('NMR 报告 JSON 生成', res and os.path.isfile(res.get('report', '')))
+            csvs = [os.path.join(td, 'output', 'nmr', f)
+                    for f in os.listdir(os.path.join(td, 'output', 'nmr'))] \
+                if os.path.isdir(os.path.join(td, 'output', 'nmr')) else []
+            if csvs:
+                out = pd.read_csv(max(csvs, key=os.path.getmtime))
+                check('NMR CSV 含 cutoff/孔喉列',
+                      {'T2_Cutoff_ms', 'Pore_Throat_um'}.issubset(out.columns),
+                      list(out.columns))
+        finally:
+            os.chdir(cwd)
+
+
+def test_acoustic_workflow():
+    from acoustic_imaging import AcousticImagingProcessor
+    with tempfile.TemporaryDirectory() as td:
+        n, pads, sensors = 120, 8, 12
+        w = pads * sensors
+        z = np.arange(n)
+        x = np.arange(w)
+        depth = 2500 + z * 0.1524
+        amp = 0.6 + 0.02 * np.random.default_rng(7).standard_normal((n, w))
+        amp -= 0.35 * (np.cos(z[:, None] / 5 + 2 * np.pi * x[None, :] / w) > 0.9)
+        amp[:, 0:12] -= 0.3
+        amp[:, 48:60] -= 0.3
+        tt = 200 + 15 * np.random.default_rng(8).standard_normal((n, w))
+        tt[:, 0:12] += 30
+        tt[:, 48:60] += 30
+        df = pd.DataFrame({'MD': depth})
+        for i in range(w):
+            df['UBI_AMP_%02d' % i] = amp[:, i]
+            df['UBI_TT_%02d' % i] = tt[:, i]
+        src = os.path.join(td, 'TEST-UBI.csv')
+        df.to_csv(src, index=False)
+        cfg = {'output_dir': os.path.join(td, 'out'), 'num_pads': pads,
+               'dynamic_window': 40}
+        res = AcousticImagingProcessor(cfg).run_workflow(src)
+        check('UBI 工作流返回结果', res is not None)
+        df_out = pd.read_csv(os.path.join(cfg['output_dir'], 'ubi_results.csv'))
+        need = {'UBI_FRAC_DENSITY', 'UBI_DIP_MAG', 'UBI_BREAKOUT_FLAG', 'UBI_CALIPER'}
+        check('UBI CSV 含裂缝/崩落/井径列', need.issubset(df_out.columns), list(df_out.columns))
+        check('UBI 图生成',
+              os.path.isfile(os.path.join(cfg['output_dir'], 'visualization',
+                                          'ubi_amplitude_traveltime.png')))
+
+
+def main():
+    for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
+               test_nmr_models, test_nmr_workflow, test_acoustic_workflow):
+        print('\n==', fn.__name__, '==')
+        try:
+            fn()
+        except Exception as exc:
+            import traceback
+            check(fn.__name__ + ' 未抛异常', False, '%s: %s' % (type(exc).__name__, exc))
+            traceback.print_exc()
+    print('\n%d PASS / %d FAIL' % (len(PASS), len(FAIL)))
+    return 1 if FAIL else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

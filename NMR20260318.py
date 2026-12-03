@@ -2,8 +2,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm, Normalize
 import pandas as pd
-import tkinter as tk
-from tkinter import filedialog
+from logsys import qtgui as _qtgui  # R83 GUI: PyQt5 统一
 import os
 import datetime
 import json
@@ -157,7 +156,7 @@ class DataLoader:
             logger.error(f"数据加载失败: {e}")
             return None
     
-    def load_nmr_data(self, file_path=None):
+    def load_nmr_data(self, file_path=None, config=None):
         """
         加载NMR数据文件
         支持CSV, XLSX, XLS, DLIS格式，文件应包含深度列和T2分量列
@@ -172,11 +171,9 @@ class DataLoader:
         # 如果没有提供文件路径，通过文件浏览器选择
         if file_path is None:
             # 弹出文件选择对话框
-            root = tk.Tk()
-            root.withdraw()  # 隐藏主窗口
 
             # 打开文件选择对话框
-            file_path = filedialog.askopenfilename(
+            file_path = _qtgui.open_file(
                 title="选择NMR数据文件",
                 filetypes=[
                     ("Excel Files", "*.xlsx *.xls"),
@@ -211,7 +208,12 @@ class DataLoader:
 
         data = None
         try:
-            if file_ext in ['.xlsx', '.xls']:
+            if file_ext in ['.las', '.las2']:
+                # R150: 核磁成果 LAS（已分 bin 的 T2 谱）也可直接作为输入
+                import lasio
+                data = lasio.read(str(file_path)).df().reset_index()
+                log_print("成功读取LAS文件")
+            elif file_ext in ['.xlsx', '.xls']:
                 # 读取Excel文件
                 try:
                     data = pd.read_excel(file_path, engine='openpyxl' if file_ext == '.xlsx' else 'xlrd')
@@ -656,52 +658,62 @@ class DataLoader:
 
 
         # 提取T2分量数据
-        # 尝试多种方式识别T2分量列
+        cfg = config or {}
         t2_cols = []
-        # 方式1: 包含T2或t2的列
         t2_cols.extend([col for col in data.columns if 'T2' in col or 't2' in col])
-        # 方式2: 包含NMR或nmr的列
         t2_cols.extend([col for col in data.columns if 'NMR' in col or 'nmr' in col])
-        # 方式3: 包含SPECTRUM或spectrum的列
         t2_cols.extend([col for col in data.columns if 'SPECTRUM' in col or 'spectrum' in col])
-        # 方式4: 包含BIN或bin的列
         t2_cols.extend([col for col in data.columns if 'BIN' in col or 'bin' in col])
-
-        # 去重
-        t2_cols = list(set(t2_cols))
-        # 排除深度列
+        t2_cols = list(dict.fromkeys(t2_cols))
         t2_cols = [col for col in t2_cols if col != depth_col]
+
+        # R150: 原始回波串 → NNLS/Tikhonov 反演 T2 谱（Techlog CmrMrfStation 口径）
+        echo_cols = [col for col in data.columns
+                     if any(k in str(col).upper() for k in ('ECHO', 'ECH', '回波'))]
+        echo_cols = [col for col in echo_cols if col != depth_col and col not in t2_cols]
+        self.last_inversion_info = {'method': 'precomputed T2 bins'}
+        if echo_cols and not t2_cols:
+            echoes = data[echo_cols].apply(pd.to_numeric, errors='coerce').values
+            echoes = echoes[valid_depth_mask, :]
+            processor = DataProcessor()
+            t2_spectra, t2_centers = processor.invert_echo_train(
+                echoes,
+                te_ms=float(cfg.get('echo_te_ms', 0.3)),
+                n_bins=int(cfg.get('echo_t2_bins', 48)),
+                alpha=float(cfg.get('inversion_alpha', 0.0)),
+                t2_min=float(cfg.get('t2_min_ms', 0.3)),
+                t2_max=float(cfg.get('t2_max_ms', 3000.0)))
+            self.last_inversion_info = {
+                'method': 'NNLS + Tikhonov' if float(cfg.get('inversion_alpha', 0.0)) > 0 else 'NNLS',
+                'echo_channels': len(echo_cols), 'te_ms': float(cfg.get('echo_te_ms', 0.3)),
+                'alpha': float(cfg.get('inversion_alpha', 0.0)), 't2_bins': len(t2_centers),
+            }
+            if len(depth) != t2_spectra.shape[0]:
+                raise ValueError('回波串与深度采样点数不一致')
+            print(f"回波反演完成：{len(depth)} 点 × {len(t2_centers)} bins（{self.last_inversion_info['method']}）")
+            return depth, t2_centers, t2_spectra, well_name
 
         print(f"识别到的T2分量列: {t2_cols}")
         print(f"T2分量列数量: {len(t2_cols)}")
-
         if len(t2_cols) < 1:
-            # 如果没有找到T2列，尝试使用所有非深度列
             all_non_depth_cols = [col for col in data.columns if col != depth_col]
             print(f"尝试使用所有非深度列: {all_non_depth_cols}")
             t2_cols = all_non_depth_cols
             if len(t2_cols) < 1:
-                raise ValueError("未找到T2分量列，请确保数据文件包含T2谱数据")
+                raise ValueError("未找到T2分量列或回波串")
 
-        # 提取T2数据并转换为数值类型，移除NaN
         t2_spectra_df = data[t2_cols].apply(pd.to_numeric, errors='coerce')
         t2_spectra = t2_spectra_df.values
-        
-        # 应用与深度相同的掩码，移除无效行
         t2_spectra = t2_spectra[valid_depth_mask, :]
-        
-        # 确保数据类型为float64
         t2_spectra = np.asarray(t2_spectra, dtype=np.float64)
-        # 处理可能的NaN值
         t2_spectra = np.nan_to_num(t2_spectra, nan=0.0)
-
-        # 检查是否还有有效数据
         if len(depth) == 0 or t2_spectra.size == 0:
             raise ValueError("数据文件中没有有效的数值数据")
 
-        # 生成T2中心值（对数刻度）
         t2_bins = t2_spectra.shape[1]
-        t2_log_min, t2_log_max = np.log10(0.3), np.log10(3000)
+        t2_min = float(cfg.get('t2_min_ms', 0.3))
+        t2_max = float(cfg.get('t2_max_ms', 3000.0))
+        t2_log_min, t2_log_max = np.log10(t2_min), np.log10(t2_max)
         t2_bins_edges = np.logspace(t2_log_min, t2_log_max, t2_bins + 1)
         t2_centers = (t2_bins_edges[:-1] + t2_bins_edges[1:]) / 2
 
@@ -768,7 +780,41 @@ class DataProcessor:
             D_values.append(D)
         return np.array(D_values)
     
-    def calculate_porosity(self, t2_spectra):
+    def invert_echo_train(self, echoes, te_ms=0.3, n_bins=48, alpha=0.0,
+                          t2_min=0.3, t2_max=3000.0):
+        """回波串多指数反演：exp(-t/T2) 核 + NNLS，alpha>0 加二阶平滑正则。"""
+        from scipy.optimize import nnls
+        e = np.asarray(echoes, dtype=float)
+        if e.ndim == 1:
+            e = e[None, :]
+        if e.shape[1] < 3:
+            raise ValueError('回波数不足 3，无法反演 T2 谱')
+        n_bins = int(n_bins)
+        centers = np.logspace(np.log10(float(t2_min)), np.log10(float(t2_max)), n_bins)
+        times = np.arange(1, e.shape[1] + 1) * float(te_ms)
+        kernel = np.exp(-times[:, None] / centers[None, :])
+        diff2 = np.diff(np.eye(n_bins), 2, axis=0)
+        use_reg = float(alpha) > 0
+        matrix = np.vstack([kernel, float(alpha) * diff2]) if use_reg else kernel
+        spectra = np.zeros((e.shape[0], n_bins), dtype=float)
+        for i in range(e.shape[0]):
+            y = np.nan_to_num(e[i], nan=0.0)
+            if use_reg:
+                y = np.concatenate([y, np.zeros(diff2.shape[0])])
+            spectra[i], _ = nnls(matrix, y)
+        return spectra, centers
+
+    def t2_to_pore_throat(self, t2_spectra, t2_centers,
+                          relaxivity_um_per_ms=0.01, shape_factor=2.0):
+        """T2 → 孔喉半径（um）：1/T2 = rho * (S/V)，r = rho * shape_factor * T2。"""
+        s = np.asarray(t2_spectra, dtype=float)
+        radius = float(relaxivity_um_per_ms) * float(shape_factor) * np.asarray(t2_centers, dtype=float)
+        weights = np.tile(radius, (s.shape[0], 1))
+        denom = np.sum(s, axis=1)
+        return np.divide(np.sum(s * weights, axis=1), denom,
+                         out=np.zeros(s.shape[0]), where=np.abs(denom) > 1e-12)
+
+    def calculate_porosity(self, t2_spectra, porosity_max=0.4):
         """
         计算孔隙度
         假设T2谱的面积与孔隙度成正比
@@ -776,10 +822,10 @@ class DataProcessor:
         porosity = np.sum(t2_spectra, axis=1)
         # 归一化处理
         if np.max(porosity) > 0:
-            porosity = porosity / np.max(porosity) * 0.4  # 假设最大孔隙度为40%
+            porosity = porosity / np.max(porosity) * float(porosity_max)
         return porosity
     
-    def calculate_porosity_by_t2_interval(self, t2_spectra, t2_centers):
+    def calculate_porosity_by_t2_interval(self, t2_spectra, t2_centers, porosity_max=0.4):
         """
         按T2区间计算孔隙度
         """
@@ -801,13 +847,13 @@ class DataProcessor:
         # 归一化处理
         total_porosity = np.sum(t2_spectra, axis=1)
         if np.max(total_porosity) > 0:
-            scale_factor = 0.4 / np.max(total_porosity)  # 假设最大孔隙度为40%
+            scale_factor = float(porosity_max) / np.max(total_porosity)
             for i in range(len(interval_porosities)):
                 interval_porosities[i] *= scale_factor
         
         return interval_porosities
     
-    def calculate_permeability_sdr(self, porosity, t2_spectra, t2_centers):
+    def calculate_permeability_sdr(self, porosity, t2_spectra, t2_centers, coefficient=0.01):
         """
         使用SDR模型计算渗透率
         SDR模型: k = C * φ^4 * (T2gm)^2
@@ -828,7 +874,7 @@ class DataProcessor:
         T2gm = np.array(T2gm)
         
         # SDR模型计算渗透率
-        C = 0.01  # 常数
+        C = float(coefficient)  # 岩心标定系数；T2gm 单位 ms，结果 mD
         permeability = C * (porosity ** 4) * (T2gm ** 2)
         
         # 处理可能的NaN值
@@ -836,75 +882,40 @@ class DataProcessor:
         
         return permeability
     
-    def calculate_permeability_coates(self, porosity, t2_spectra, t2_centers):
+    def calculate_permeability_coates(self, porosity, t2_spectra, t2_centers,
+                                      bvi=None, coefficient=1000.0, cutoff_ms=100.0):
+        """Timur-Coates：k = C * phi^4 * (FFI/BVI)^2，C 需岩心标定（默认 mD 量级）。
+
+        R150 修正：旧版用 (BVI/phi)^2，随束缚水增大渗透率反而升高，方向相反。
         """
-        使用Coates模型计算渗透率
-        Coates模型: k = C * (φ^4 / (1-φ)^2) * (BVI/φ)^2
-        其中C是常数，通常取0.001，BVI是束缚流体体积
+        total = np.sum(t2_spectra, axis=1)
+        if bvi is None:
+            mask = t2_centers < float(cutoff_ms)
+            bvi = np.sum(t2_spectra[:, mask], axis=1) if np.any(mask) else np.zeros_like(porosity)
+            scale = np.divide(porosity, total, out=np.zeros_like(porosity),
+                              where=np.abs(total) > 1e-12)
+            bvi = bvi * scale
+        ffi = np.maximum(np.asarray(porosity) - np.asarray(bvi), 0.0)
+        ratio = ffi / np.maximum(np.asarray(bvi), 1e-6)
+        permeability = float(coefficient) * (np.asarray(porosity) ** 4) * (ratio ** 2)
+        return np.nan_to_num(permeability, nan=0.0, posinf=0.0, neginf=0.0)
+
+    def calculate_fluid_volumes(self, t2_spectra, t2_centers, cutoff_ms=100.0,
+                                clay_cutoff_ms=1.0, porosity_max=0.4):
+        """按可配 T2 cutoff 划分 CBW / BVI(毛管束缚) / FFI。
+
+        砂岩常用 33ms，碳酸盐岩常用 92ms；旧版硬编码 100ms 由 cutoff_ms 显式保留。
         """
-        # 计算束缚流体体积（BVI）- 通常取T2 < 33ms的孔隙度
-        BVI = np.zeros(porosity.shape)
-        for i in range(t2_spectra.shape[0]):
-            # 找到T2 < 33ms的通道
-            mask = t2_centers < 33
-            if np.any(mask):
-                BVI[i] = np.sum(t2_spectra[i, mask])
-        
-        # 归一化BVI
-        total_porosity = np.sum(t2_spectra, axis=1)
-        if np.max(total_porosity) > 0:
-            scale_factor = 0.4 / np.max(total_porosity)  # 与孔隙度归一化相同
-            BVI *= scale_factor
-        
-        # Coates模型计算渗透率
-        C = 0.001  # 常数
-        # 避免除以零
-        denominator = np.where((1 - porosity) == 0, 1e-10, (1 - porosity) ** 2)
-        bvi_ratio = np.where(porosity == 0, 0, BVI / porosity)
-        permeability = C * (porosity ** 4 / denominator) * (bvi_ratio ** 2)
-        
-        # 处理可能的NaN值
-        permeability = np.nan_to_num(permeability, nan=0.0)
-        
-        return permeability
-    
-    def calculate_fluid_volumes(self, t2_spectra, t2_centers):
-        """
-        计算三种流体体积：
-        1. Clay Bound Fluid (CBF): T2 < 1 ms
-        2. Capillary Bound Fluid (CBF): 1 ms < T2 < 100 ms，碳酸盐岩取100ms
-        3. Free Fluid (FF): T2 > 100 ms，碳酸盐岩取100ms
-        """
-        # 初始化流体体积数组
-        clay_bound_fluid = np.zeros(t2_spectra.shape[0])
-        capillary_bound_fluid = np.zeros(t2_spectra.shape[0])
-        free_fluid = np.zeros(t2_spectra.shape[0])
-        
-        for i in range(t2_spectra.shape[0]):
-            # 计算Clay Bound Fluid (T2 < 1 ms)
-            cbf_mask = t2_centers < 1
-            if np.any(cbf_mask):
-                clay_bound_fluid[i] = np.sum(t2_spectra[i, cbf_mask])
-            
-            # 计算Capillary Bound Fluid (1 ms < T2 < 100 ms)
-            capillary_mask = (t2_centers >= 1) & (t2_centers < 100)
-            if np.any(capillary_mask):
-                capillary_bound_fluid[i] = np.sum(t2_spectra[i, capillary_mask])
-            
-            # 计算Free Fluid (T2 > 100 ms)
-            free_mask = t2_centers >= 100
-            if np.any(free_mask):
-                free_fluid[i] = np.sum(t2_spectra[i, free_mask])
-        
-        # 归一化处理
-        total_porosity = np.sum(t2_spectra, axis=1)
-        if np.max(total_porosity) > 0:
-            scale_factor = 0.4 / np.max(total_porosity)  # 与孔隙度归一化相同
-            clay_bound_fluid *= scale_factor
-            capillary_bound_fluid *= scale_factor
-            free_fluid *= scale_factor
-        
-        return clay_bound_fluid, capillary_bound_fluid, free_fluid
+        cutoff = float(cutoff_ms)
+        clay_cut = float(clay_cutoff_ms)
+        clay_bound_fluid = np.sum(t2_spectra[:, t2_centers < clay_cut], axis=1)
+        capillary_bound_fluid = np.sum(
+            t2_spectra[:, (t2_centers >= clay_cut) & (t2_centers < cutoff)], axis=1)
+        free_fluid = np.sum(t2_spectra[:, t2_centers >= cutoff], axis=1)
+        total = np.sum(t2_spectra, axis=1)
+        scale = float(porosity_max) / np.max(total) if np.max(total) > 0 else 1.0
+        return (clay_bound_fluid * scale, capillary_bound_fluid * scale,
+                free_fluid * scale)
 
 # --- 可视化模块 ---
 class Visualizer:
@@ -1349,14 +1360,36 @@ class NMRProcessor:
     
     def __init__(self, config=None):
         """初始化NMR处理器"""
-        self.config = config or {}
+        self.config = dict(config or {})
+        defaults = {
+            'porosity_max': 0.4, 'lithology': 'sandstone',
+            't2_cutoff_ms': None, 'legacy_cutoff': False,
+            'clay_cutoff_ms': 1.0, 'sdr_coefficient': 0.01,
+            'coates_coefficient': 1000.0,
+            'surface_relaxivity_um_per_ms': 0.01, 'pore_shape_factor': 2.0,
+            'echo_te_ms': 0.3, 'echo_t2_bins': 48, 'inversion_alpha': 0.0,
+        }
+        for k, v in defaults.items():
+            self.config.setdefault(k, v)
         self.output_dir = Path(self.config.get('output_dir', 'output'))
         self.output_dir.mkdir(exist_ok=True, parents=True)
-        
+
         # 初始化各个模块
         self.data_loader = DataLoader()
         self.data_processor = DataProcessor()
         self.visualizer = Visualizer(str(self.output_dir))
+
+    def _resolve_t2_cutoff(self):
+        """cutoff 优先级：显式 > 岩性默认 > legacy(100ms)。"""
+        cfg = self.config
+        if cfg.get('t2_cutoff_ms') is not None:
+            return float(cfg['t2_cutoff_ms'])
+        if cfg.get('legacy_cutoff'):
+            return 100.0
+        lith = str(cfg.get('lithology', '')).lower()
+        if any(k in lith for k in ('carbonate', 'limestone', 'dolomite', '灰岩', '白云岩', '碳酸盐')):
+            return 92.0
+        return 33.0
     
     def run_workflow(self, file_path=None):
         """
@@ -1365,7 +1398,9 @@ class NMRProcessor:
         try:
             # 1. 加载数据
             logger.info("Step 1: 加载NMR数据")
-            depth, t2_centers, t2_spectra, well_name = self.data_loader.load_nmr_data(file_path)
+            depth, t2_centers, t2_spectra, well_name = self.data_loader.load_nmr_data(
+                file_path, self.config)
+            cutoff_ms = self._resolve_t2_cutoff()
             
             # 2. 计算T1
             logger.info("Step 2: 计算T1值")
@@ -1377,18 +1412,32 @@ class NMRProcessor:
             
             # 4. 计算孔隙度
             logger.info("Step 4: 计算孔隙度")
-            porosity = self.data_processor.calculate_porosity(t2_spectra)
+            porosity = self.data_processor.calculate_porosity(
+                t2_spectra, porosity_max=self.config['porosity_max'])
             # 按T2区间计算孔隙度
-            interval_porosities = self.data_processor.calculate_porosity_by_t2_interval(t2_spectra, t2_centers)
+            interval_porosities = self.data_processor.calculate_porosity_by_t2_interval(
+                t2_spectra, t2_centers, porosity_max=self.config['porosity_max'])
             
             # 5. 计算渗透率
             logger.info("Step 5: 计算渗透率")
-            permeability_sdr = self.data_processor.calculate_permeability_sdr(porosity, t2_spectra, t2_centers)
-            permeability_coates = self.data_processor.calculate_permeability_coates(porosity, t2_spectra, t2_centers)
+            permeability_sdr = self.data_processor.calculate_permeability_sdr(
+                porosity, t2_spectra, t2_centers, coefficient=self.config['sdr_coefficient'])
+            clay_bound_fluid, capillary_bound_fluid, free_fluid = \
+                self.data_processor.calculate_fluid_volumes(
+                    t2_spectra, t2_centers, cutoff_ms=cutoff_ms,
+                    clay_cutoff_ms=self.config['clay_cutoff_ms'],
+                    porosity_max=self.config['porosity_max'])
+            bvi_total = clay_bound_fluid + capillary_bound_fluid
+            permeability_coates = self.data_processor.calculate_permeability_coates(
+                porosity, t2_spectra, t2_centers, bvi=bvi_total,
+                coefficient=self.config['coates_coefficient'], cutoff_ms=cutoff_ms)
+            pore_throat_um = self.data_processor.t2_to_pore_throat(
+                t2_spectra, t2_centers,
+                relaxivity_um_per_ms=self.config['surface_relaxivity_um_per_ms'],
+                shape_factor=self.config['pore_shape_factor'])
             
-            # 6. 计算流体体积
-            logger.info("Step 6: 计算流体体积")
-            clay_bound_fluid, capillary_bound_fluid, free_fluid = self.data_processor.calculate_fluid_volumes(t2_spectra, t2_centers)
+            # 6. 计算流体体积（已与渗透率同 cutoff 一起完成）
+            logger.info("Step 6: 流体体积 / 孔喉")
             
             # 7. 可视化
             logger.info("Step 7: 结果可视化")
@@ -1448,7 +1497,9 @@ class NMRProcessor:
                 'Permeability_Coates': permeability_coates,
                 'Clay_Bound_Fluid': clay_bound_fluid,
                 'Capillary_Bound_Fluid': capillary_bound_fluid,
-                'Free_Fluid': free_fluid
+                'Free_Fluid': free_fluid,
+                'T2_Cutoff_ms': np.full(len(depth), cutoff_ms),
+                'Pore_Throat_um': pore_throat_um
             }
             
             # 添加区间孔隙度
@@ -1469,6 +1520,26 @@ class NMRProcessor:
             df.to_csv(csv_path, index=False, encoding='utf-8')
             print(f"处理结果已保存到: {csv_path}")
             
+            # R150: 方法/参数/质控留痕，供报告与复核消费
+            report = {
+                'well': well_name, 'input': str(file_path),
+                'rows': int(len(depth)), 't2_bins': int(len(t2_centers)),
+                't2_cutoff_ms': cutoff_ms, 'lithology': self.config['lithology'],
+                'sdr_coefficient': self.config['sdr_coefficient'],
+                'coates_coefficient': self.config['coates_coefficient'],
+                'porosity_max': self.config['porosity_max'],
+                'surface_relaxivity_um_per_ms': self.config['surface_relaxivity_um_per_ms'],
+                'pore_shape_factor': self.config['pore_shape_factor'],
+                'inversion': getattr(self.data_loader, 'last_inversion_info', {}),
+                't1_model': 'empirical T1=1.8*T2g（非测量/二维反演）',
+                'diffusion_model': 'empirical（非双TE/D-T2反演）',
+                'csv': csv_path,
+                'time': datetime.now().isoformat(timespec='seconds'),
+            }
+            report_path = os.path.join(str(self.output_dir), '%s_nmr_report.json' % well_name)
+            with open(report_path, 'w', encoding='utf-8') as fh:
+                json.dump(report, fh, ensure_ascii=False, indent=2)
+            
             logger.info("NMR测井数据处理工作流完成")
             return {
                 'depth': depth,
@@ -1482,6 +1553,10 @@ class NMRProcessor:
                 'clay_bound_fluid': clay_bound_fluid,
                 'capillary_bound_fluid': capillary_bound_fluid,
                 'free_fluid': free_fluid,
+                't2_cutoff_ms': cutoff_ms,
+                'pore_throat_um': pore_throat_um,
+                'inversion': getattr(self.data_loader, 'last_inversion_info', {}),
+                'report': report_path,
                 'well_name': well_name
             }
             

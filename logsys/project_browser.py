@@ -39,6 +39,7 @@ import queue
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -60,7 +61,8 @@ from PyQt5.QtWidgets import (
     QMenu, QAction, QListWidget, QListWidgetItem, QAbstractItemView,
     QTextEdit, QShortcut, QTabWidget, QSizePolicy, QToolButton,
     QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView,
-    QDialog, QMessageBox, QColorDialog, QInputDialog,
+    QDialog, QMessageBox, QColorDialog, QFormLayout, QSpinBox,
+    QDoubleSpinBox, QScrollArea,
 )
 
 from logsys import qtgui as _qg
@@ -345,6 +347,728 @@ class _EditInfoDialog(QDialog):
         self.accept()
 
 
+#: 【R150】设置中心：模板文件与 logint.json 的读写辅助
+_SETTINGS_TEMPLATES = ('qlpt.json', 'cmpt.json')
+_SETTINGS_DEAD_PREFIXES = ('visualization', 'formation_age')
+
+
+def _settings_repo_root() -> str:
+    """仓库根目录（本文件位于 <repo>/logsys/）。"""
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _read_json_dict(path: str) -> dict:
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_json_dict_atomic(path: str, data: dict):
+    """原子写回 JSON，保留原文件的缩进风格；失败抛异常。"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write('\n')
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
+
+
+def _settings_template_path(repo_root: str, name: str) -> str:
+    return os.path.join(repo_root, 'templates', name)
+
+
+def _read_pdf_mode(repo_root: str = '') -> str:
+    """读 qlpt/cmpt 的 figure.pdf_mode（qlpt 优先；默认 vector）。"""
+    root = repo_root or _settings_repo_root()
+    for name in _SETTINGS_TEMPLATES:
+        cfg = _read_json_dict(_settings_template_path(root, name))
+        mode = str(((cfg.get('figure') or {}).get('pdf_mode')) or '').strip().lower()
+        if mode in ('vector', 'raster'):
+            return mode
+    return 'vector'
+
+
+def _write_pdf_mode(repo_root: str, mode: str):
+    """把 PDF 输出模式写入两个图版；返回成功写入的文件名列表。"""
+    mode = 'raster' if str(mode).lower() == 'raster' else 'vector'
+    changed = []
+    for name in _SETTINGS_TEMPLATES:
+        path = _settings_template_path(repo_root, name)
+        cfg = _read_json_dict(path)
+        cfg.setdefault('figure', {})['pdf_mode'] = mode
+        _write_json_dict_atomic(path, cfg)
+        changed.append(name)
+    return changed
+
+
+def _flatten_mapping(mapping: dict, prefix: str = '', skip_paths=(),
+                     skip_prefixes=()) -> dict:
+    """把嵌套 dict 展平成“点路径 → 值”，跳过注释键和指定分支。"""
+    out = {}
+    for key, val in (mapping or {}).items():
+        key = str(key)
+        if key.startswith('_'):
+            continue
+        path = ('%s.%s' % (prefix, key)) if prefix else key
+        if path in skip_paths:
+            continue
+        if any(path == p or path.startswith(p + '.') for p in skip_prefixes):
+            continue
+        if isinstance(val, dict):
+            out.update(_flatten_mapping(val, path, skip_paths, skip_prefixes))
+        else:
+            out[path] = val
+    return out
+
+
+def _set_nested_value(mapping: dict, path: str, value):
+    """按点路径写入嵌套 dict；中间层不存在则创建。"""
+    parts = [p for p in str(path or '').split('.') if p]
+    if not parts:
+        return
+    node = mapping
+    for part in parts[:-1]:
+        child = node.get(part)
+        if not isinstance(child, dict):
+            child = {}
+            node[part] = child
+        node = child
+    node[parts[-1]] = value
+
+
+def _cfg_get(mapping: dict, path: str, default=None):
+    node = mapping
+    for part in [p for p in str(path or '').split('.') if p]:
+        if not isinstance(node, dict) or part not in node:
+            return default
+        node = node[part]
+    return node
+
+
+def _coerce_json_text(text: str):
+    """表格文本 → JSON 原类型；无法解析时按普通字符串保存。
+
+    以 ``[`` / ``{`` 开头的值必须是合法 JSON —— 否则静默存成字符串会让
+    下游把“列表/对象”当字符串读，属于隐性坏配置。
+    """
+    t = str(text or '').strip()
+    if not t:
+        return ''
+    try:
+        return json.loads(t)
+    except Exception:
+        if t[:1] in ('[', '{'):
+            raise ValueError('不是合法 JSON：%s' % t[:80])
+        return str(text)
+
+
+class _SettingsDialog(QDialog):
+    """【R150】文件 → 设置：解释前置条件的唯一集中入口。
+
+    设计口径：
+      - 不再用独立的“设置”顶级菜单；本对话框由“文件 → 设置…”打开。
+      - 高频解释前置条件做成表单，写回 ``logint.json``。
+      - 图版（PDF 模式、比例尺、图幅）写回 ``templates/qlpt.json`` /
+        ``templates/cmpt.json``，与 logvis 现有读取路径一致。
+      - 知识库闸门写回 ``logint.json`` 的 ``kb_framework``，由 logInt 的
+        ``kb_cfg()`` / ``kb_gate()`` 直接读取。
+      - “高级参数”表列出 ``logint.json`` 中未被上面各页收编的全部键，
+        保证算法级门槛也能在这里改，不另建第二套配置。
+      - 项目候选源根写回 ``project.json``；井级资料指定仍留在井右键，
+        不把“某口井的主 LAS”误做成全局默认。
+    """
+
+    def __init__(self, parent=None, project_root: str = '', repo_root: str = ''):
+        super().__init__(parent)
+        self.setWindowTitle('设置 —— 解释前置条件与系统基础参数')
+        self.resize(880, 660)
+        self.project_root = os.path.abspath(project_root) if project_root else ''
+        self.repo_root = os.path.abspath(repo_root) if repo_root else _settings_repo_root()
+        self.logint_path = os.path.join(self.repo_root, 'logint.json')
+        self.cfg = _read_json_dict(self.logint_path)
+        self.qlpt = _read_json_dict(_settings_template_path(self.repo_root, 'qlpt.json'))
+        self.cmpt = _read_json_dict(_settings_template_path(self.repo_root, 'cmpt.json'))
+        self.project_cfg = (pcfg.load_config(self.project_root)
+                            if self.project_root else
+                            {'version': 1, 'source_roots': [], 'wells': {}})
+        self._fields = []          # [(path, widget, kind)]
+        self._managed_paths = set()
+        self.saved_message = ''
+
+        lay = QVBoxLayout(self)
+        head = QLabel('设置入口：文件 → 设置…　|　保存即写入 logint.json 与图版；下次解释/出图生效')
+        head.setStyleSheet('color: #555; font-size: 9pt;')
+        head.setWordWrap(True)
+        lay.addWidget(head)
+
+        self.tabs = QTabWidget()
+        lay.addWidget(self.tabs, 1)
+        self._build_preconditions_tab()
+        self._build_knowledge_tab()
+        self._build_drawing_tab()
+        self._build_project_tab()
+        self._build_advanced_tab()
+
+        btn_row = QHBoxLayout()
+        btn_check = QPushButton('检查配置')
+        btn_check.clicked.connect(self._check_config)
+        btn_row.addWidget(btn_check)
+        btn_row.addStretch(1)
+        btn_save = QPushButton('保存设置')
+        btn_save.clicked.connect(self._on_save)
+        btn_cancel = QPushButton('取消')
+        btn_cancel.clicked.connect(self.reject)
+        btn_row.addWidget(btn_save)
+        btn_row.addWidget(btn_cancel)
+        lay.addLayout(btn_row)
+
+    # ------------------------------------------------------------ 表单构件
+    def _form_tab(self, title: str, note: str = ''):
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(8, 8, 8, 8)
+        if note:
+            lab = QLabel(note)
+            lab.setWordWrap(True)
+            lab.setStyleSheet('color: #666; font-size: 9pt;')
+            outer.addWidget(lab)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        inner = QWidget()
+        form = QFormLayout(inner)
+        form.setContentsMargins(4, 4, 10, 4)
+        form.setVerticalSpacing(7)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, 1)
+        self.tabs.addTab(page, title)
+        return form, outer
+
+    def _add_double(self, form, label, path, default=0.0, lo=0.0, hi=1.0,
+                    decimals=3, step=0.01, suffix=''):
+        w = QDoubleSpinBox()
+        w.setDecimals(decimals)
+        w.setRange(float(lo), float(hi))
+        w.setSingleStep(float(step))
+        if suffix:
+            w.setSuffix(suffix)
+        raw = _cfg_get(self.cfg, path, None)
+        if raw is None or raw == '':
+            raw = default
+        try:
+            val = float(raw)
+        except Exception:
+            val = float(default)
+        w.setValue(val)
+        form.addRow(label, w)
+        self._fields.append((path, w, 'double'))
+        self._managed_paths.add(path)
+        return w
+
+    def _add_int(self, form, label, path, default=0, lo=0, hi=100000, suffix=''):
+        w = QSpinBox()
+        w.setRange(int(lo), int(hi))
+        if suffix:
+            w.setSuffix(suffix)
+        raw = _cfg_get(self.cfg, path, None)
+        if raw is None or raw == '':
+            raw = default
+        try:
+            val = int(raw)
+        except Exception:
+            val = int(default)
+        w.setValue(val)
+        form.addRow(label, w)
+        self._fields.append((path, w, 'int'))
+        self._managed_paths.add(path)
+        return w
+
+    def _add_check(self, form, label, path, default=False):
+        w = QCheckBox()
+        val = _cfg_get(self.cfg, path, default)
+        w.setChecked(bool(val) if val is not None else bool(default))
+        form.addRow(label, w)
+        self._fields.append((path, w, 'check'))
+        self._managed_paths.add(path)
+        return w
+
+    def _add_combo(self, form, label, path, items, default=''):
+        w = QComboBox()
+        for text, data in items:
+            w.addItem(text, data)
+        idx = w.findData(_cfg_get(self.cfg, path, default))
+        w.setCurrentIndex(idx if idx >= 0 else 0)
+        form.addRow(label, w)
+        self._fields.append((path, w, 'combo'))
+        self._managed_paths.add(path)
+        return w
+
+    @staticmethod
+    def _note(text: str) -> QLabel:
+        lab = QLabel(text)
+        lab.setWordWrap(True)
+        lab.setStyleSheet('color: #666; font-size: 8.5pt;')
+        return lab
+
+    # ------------------------------------------------------------ 解释前置
+    def _build_preconditions_tab(self):
+        form, _ = self._form_tab(
+            '解释前置',
+            '这些是每次快速解释/综合解释都会先读的门槛。剖面类型留“自动判定”时由曲线形态分段识别；'
+            '砂泥岩与碳酸盐岩混互剖面不要强行钉死。')
+
+        self._add_combo(form, '剖面类型', 'profile_type', (
+            ('自动判定（推荐）', ''),
+            ('砂泥岩剖面', 'sand_shale'),
+            ('碳酸盐岩剖面', 'carbonate'),
+        ), '')
+        self._add_combo(form, '泥质含量方法', 'vsh_method', (
+            ('两者结合（推荐，3）', 3),
+            ('仅 GR 法（1）', 1),
+            ('仅密度-中子交汇（2）', 2),
+            ('元素/综合标定（6，按结合法执行）', 6),
+        ), 3)
+        self._add_double(form, '泥岩判定下限 VSH ≥', 'vsh_threshold.shale_min',
+                         0.6, 0.0, 1.0, 3, 0.01)
+        self._add_double(form, '砂岩判定上限 VSH <', 'vsh_threshold.sand_max',
+                         0.3, 0.0, 1.0, 3, 0.01)
+        self._add_double(form, '孔隙度解释下限 φ', 'porosity_threshold',
+                         0.05, 0.0, 0.5, 3, 0.005)
+        self._add_double(form, '剖面判定电阻率基线 Rt', 'resistivity_threshold',
+                         20.0, 0.0, 100000.0, 1, 1.0, ' Ω·m')
+
+        form.addRow(self._note('阿尔奇参数：Rw 是区域/分井决策，换井必须复核；a/m/n 默认 1/2/2。'))
+        self._add_double(form, '阿尔奇 a', 'archie.a', 1.0, 0.1, 5.0, 3, 0.01)
+        self._add_double(form, '阿尔奇 m', 'archie.m', 2.0, 0.5, 5.0, 3, 0.01)
+        self._add_double(form, '阿尔奇 n', 'archie.n', 2.0, 0.5, 5.0, 3, 0.01)
+        self._add_double(form, '地层水电阻率 Rw', 'archie.Rw',
+                         0.05, 0.0001, 100.0, 4, 0.001, ' Ω·m')
+        self._add_double(form, '泥岩电阻率 Rsh', 'archie.Rsh',
+                         2.0, 0.01, 100.0, 3, 0.01, ' Ω·m')
+
+        form.addRow(self._note('流体结论门槛：先满足孔隙度/泥质，再看 Sw 与 Rt；气层与油层分别设门槛。'))
+        self._add_double(form, '最小解释孔隙度', 'interpretation.min_porosity',
+                         0.08, 0.0, 0.5, 3, 0.005)
+        self._add_double(form, '油气层最大 VSH', 'interpretation.max_vsh_for_oil_gas',
+                         0.5, 0.0, 1.0, 3, 0.01)
+        self._add_double(form, '水层最小 Sw', 'interpretation.min_sw_for_water',
+                         0.6, 0.0, 1.0, 3, 0.01)
+        self._add_double(form, '油层最大 Sw', 'interpretation.max_sw_for_oil',
+                         0.5, 0.0, 1.0, 3, 0.01)
+        self._add_double(form, '气层最大 Sw', 'interpretation.max_sw_for_gas',
+                         0.4, 0.0, 1.0, 3, 0.01)
+        self._add_double(form, '油层最小 Rt', 'interpretation.min_resistivity_for_oil',
+                         20.0, 0.0, 100000.0, 1, 1.0, ' Ω·m')
+        self._add_double(form, '气层最小 Rt', 'interpretation.min_resistivity_for_gas',
+                         50.0, 0.0, 100000.0, 1, 1.0, ' Ω·m')
+        self._add_double(form, '水层最小 Rt', 'interpretation.min_resistivity_for_water',
+                         10.0, 0.0, 100000.0, 1, 1.0, ' Ω·m')
+        self._add_double(form, '相似度阈值', 'interpretation.similarity_threshold',
+                         0.5, 0.0, 1.0, 3, 0.01)
+
+    # ------------------------------------------------------------ 知识库
+    def _build_knowledge_tab(self):
+        form, outer = self._form_tab(
+            '知识库（logknow）',
+            '知识闸门决定“证据够不够解释”：区域标定、机读条款、邻井案例、可校正判据、本井分类知识五项加权，'
+            '低于阈值只报缺口、不硬出结论。')
+
+        self._add_check(form, '启用知识闸门', 'kb_framework.enabled', True)
+        self._add_int(form, '放行阈值（满分 100）', 'kb_framework.gate_min',
+                      55, 0, 100, ' 分')
+        self._add_int(form, '区域标定权重', 'kb_framework.weights.region', 30, 0, 100)
+        self._add_int(form, '机读条款权重', 'kb_framework.weights.clause', 25, 0, 100)
+        self._add_int(form, '邻井案例权重', 'kb_framework.weights.cases', 20, 0, 100)
+        self._add_int(form, '可校正判据权重', 'kb_framework.weights.entry', 15, 0, 100)
+        self._add_int(form, '本井分类知识权重', 'kb_framework.weights.well', 10, 0, 100)
+
+        self.weights_total = QLabel('')
+        self.weights_total.setStyleSheet('color: #1a5c9e; font-weight: bold;')
+        form.addRow('权重合计', self.weights_total)
+
+        self.core_cats_edit = QLineEdit(
+            ','.join(str(x) for x in (_cfg_get(self.cfg, 'kb_framework.core_categories',
+                                               []) or [])))
+        self.core_cats_edit.setPlaceholderText('basic_data,lithology,log_interpretation,testing')
+        form.addRow('解释必需分类', self.core_cats_edit)
+        self._managed_paths.add('kb_framework.core_categories')
+
+        db_path = os.path.join(self.repo_root, 'data', 'kb', 'kb.db')
+        wk_dir = os.path.join(self.repo_root, 'data', 'kb', 'well_knowledge')
+        state = '存在' if os.path.isfile(db_path) else '未找到（可先建库/入库）'
+        form.addRow('知识库文件', self._note('%s（%s）' % (db_path, state)))
+        form.addRow('井知识目录', self._note(wk_dir))
+        form.addRow('知识条目目录', self._note(os.path.join(self.repo_root, 'knowledge', 'entries')))
+
+        btn_open = QPushButton('打开知识库目录')
+        btn_open.clicked.connect(lambda: self._open_path(os.path.dirname(db_path)))
+        form.addRow('', btn_open)
+
+        for path, w, kind in self._fields:
+            if path.startswith('kb_framework.weights.') and kind == 'int':
+                w.valueChanged.connect(self._refresh_weights_total)
+        self._refresh_weights_total()
+
+    def _refresh_weights_total(self):
+        total = 0
+        for path, w, kind in self._fields:
+            if path.startswith('kb_framework.weights.') and kind == 'int':
+                total += int(w.value())
+        self.weights_total.setText('%d / 100' % total)
+        self.weights_total.setStyleSheet(
+            'color: %s; font-weight: bold;' %
+            ('#1d7a3e' if total == 100 else '#b00020'))
+
+    def _open_path(self, path: str):
+        try:
+            os.startfile(path)  # noqa: S606
+        except Exception as e:
+            QMessageBox.warning(self, '打开失败', str(e))
+
+    # ------------------------------------------------------------ 绘图
+    def _build_drawing_tab(self):
+        form, _ = self._form_tab(
+            '绘图（logvis）',
+            '快速解释图与综合图共用 template 设置；PDF 默认矢量，保证岩性纹理不失真。')
+
+        self.pdf_mode_combo = QComboBox()
+        self.pdf_mode_combo.addItem('矢量（默认，纹理不失真）', 'vector')
+        self.pdf_mode_combo.addItem('位图（兼容旧版，文件更小、速度快）', 'raster')
+        idx = self.pdf_mode_combo.findData(_read_pdf_mode(self.repo_root))
+        self.pdf_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        form.addRow('PDF 输出模式', self.pdf_mode_combo)
+
+        self.depth_unit_combo = QComboBox()
+        for text, data in (('自动（按 LAS 单位）', 'auto'),
+                           ('米制 m', 'm'), ('英制 ft', 'ft')):
+            self.depth_unit_combo.addItem(text, data)
+        unit = str(_cfg_get(self.qlpt, 'depth_scale.unit',
+                            _cfg_get(self.cmpt, 'depth_scale.unit', 'auto')) or 'auto')
+        j = self.depth_unit_combo.findData(unit)
+        self.depth_unit_combo.setCurrentIndex(j if j >= 0 else 0)
+        form.addRow('深度单位', self.depth_unit_combo)
+
+        den_m, den_ft = self._template_scale_defaults()
+        self.den_m_spin = QSpinBox()
+        self.den_m_spin.setRange(50, 2000)
+        self.den_m_spin.setValue(den_m)
+        self.den_m_spin.setSuffix('（1:N）')
+        form.addRow('米制比例尺', self.den_m_spin)
+        self.den_ft_spin = QSpinBox()
+        self.den_ft_spin.setRange(50, 2000)
+        self.den_ft_spin.setValue(den_ft)
+        self.den_ft_spin.setSuffix('（1:N）')
+        form.addRow('英制比例尺', self.den_ft_spin)
+
+        self.figwidth_spin = QDoubleSpinBox()
+        self.figwidth_spin.setDecimals(1)
+        self.figwidth_spin.setRange(8.0, 60.0)
+        self.figwidth_spin.setSingleStep(1.0)
+        self.figwidth_spin.setValue(float(_cfg_get(self.qlpt, 'figure.figwidth_inch',
+                                                   _cfg_get(self.cmpt, 'figure.figwidth_inch', 24.0)) or 24.0))
+        self.figwidth_spin.setSuffix(' in')
+        form.addRow('图幅宽度', self.figwidth_spin)
+
+        self.title_h_spin = QDoubleSpinBox()
+        self.title_h_spin.setDecimals(1)
+        self.title_h_spin.setRange(0.5, 10.0)
+        self.title_h_spin.setSingleStep(0.5)
+        self.title_h_spin.setValue(float(_cfg_get(self.qlpt, 'figure.title_height_cm',
+                                                   _cfg_get(self.cmpt, 'figure.title_height_cm', 2.0)) or 2.0))
+        self.title_h_spin.setSuffix(' cm')
+        form.addRow('图名区高度', self.title_h_spin)
+
+        form.addRow(self._note('综合图绘制范围：默认从“有效曲线数 > 门槛”的首个深度开始，'
+                               '避免导管/未测段占用图幅。'))
+        self._add_check(form, '启用有效曲线起点裁剪', 'plot_range.enabled', True)
+        self._add_int(form, '起点最少有效曲线数', 'plot_range.start_min_valid_curves',
+                      3, 1, 20, ' 条')
+        self._add_check(form, '同时裁掉底部无效段', 'plot_range.crop_bottom', False)
+
+    def _template_scale_defaults(self):
+        den_m, den_ft = 200, 240
+        q = _cfg_get(self.qlpt, 'figure.curve_scale_den', None)
+        if isinstance(q, dict):
+            den_m = int(q.get('m') or den_m)
+            den_ft = int(q.get('ft') or den_ft)
+        else:
+            v = _cfg_get(self.qlpt, 'figure.curve_scale.m', '')
+            if isinstance(v, str) and ':' in v:
+                try:
+                    den_m = int(v.split(':')[1])
+                except Exception:
+                    pass
+        c = self.cmpt.get('figure') or {}
+        legacy = c.get('curve_scale_den')
+        if isinstance(legacy, (int, float)):
+            den_ft = int(legacy)
+        cs = str(c.get('curve_scale') or '')
+        if ':' in cs:
+            try:
+                den_m = int(cs.split(':')[1])
+            except Exception:
+                pass
+        return den_m, den_ft
+
+    # ------------------------------------------------------------ 项目资料
+    def _build_project_tab(self):
+        form, _ = self._form_tab(
+            '项目资料',
+            '全局设置只管“解释参数”；每口井的主 LAS、气测、录井图、核磁、电成像仍在该井右键指定，'
+            '避免把一口井的资料误套到别的井。')
+
+        form.addRow('当前项目根', self._note(self.project_root or '（未打开项目）'))
+        form.addRow('项目配置文件', self._note(
+            pcfg.config_path(self.project_root) if self.project_root else '（未打开项目）'))
+
+        self.source_roots_edit = QTextEdit()
+        self.source_roots_edit.setPlaceholderText('每行一个候选原始资料根目录，例如 D:\\360\\Brasil')
+        self.source_roots_edit.setFixedHeight(120)
+        roots = list((self.project_cfg or {}).get('source_roots') or [])
+        self.source_roots_edit.setPlainText('\n'.join(roots))
+        form.addRow('候选原始资料根', self.source_roots_edit)
+
+        form.addRow('井级资料指定', self._note(
+            '主 LAS / 气测 / 甲方出图格式 / 录井图 / 核磁 / 电成像：项目树右键井 → “编辑井信息/资料指定”。'
+            '这些是井级事实，不放在全局设置里。'))
+        form.addRow('区域知识', self._note(
+            '区域流体类型（油/气/油气）、无水层、煤层/碳质泥岩等也按井写在该井 info.json 的“区域知识”组；'
+            '全局设置不做“一刀切”的流体类型，避免 TITAS-31 气田被别的油井口径带偏。'))
+        form.addRow('批量作业', self._note(
+            '项目 → 批量快速解释 / 批量综合解释；作业串行执行，产物落回 output/<井名>/。'))
+
+    # ------------------------------------------------------------ 高级参数
+    def _build_advanced_tab(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(8, 8, 8, 8)
+        note = self._note(
+            '这里列出 logint.json 中未被前面各页收编的全部参数（井筒校正、特殊岩性、成层性、'
+            '流体一致性等）。值按 JSON 语法解析：数字、true/false、null、数组、对象；'
+            '普通字符串直接写。改这里等于改解释算法门槛，建议改前先备份/检查。')
+        lay.addWidget(note)
+
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel('过滤：'))
+        self.adv_filter = QLineEdit()
+        self.adv_filter.setPlaceholderText('输入参数路径关键词，如 casing / seal / gas')
+        self.adv_filter.textChanged.connect(self._filter_advanced)
+        filter_row.addWidget(self.adv_filter, 1)
+        lay.addLayout(filter_row)
+
+        self.adv_table = QTableWidget(0, 2)
+        self.adv_table.setHorizontalHeaderLabels(['参数路径', '值'])
+        self.adv_table.horizontalHeader().setStretchLastSection(True)
+        self.adv_table.verticalHeader().setVisible(False)
+        self.adv_table.setColumnWidth(0, 330)
+        lay.addWidget(self.adv_table, 1)
+        self.tabs.addTab(page, '高级参数')
+
+        flat = _flatten_mapping(self.cfg, skip_paths=self._managed_paths,
+                                skip_prefixes=_SETTINGS_DEAD_PREFIXES)
+        for path in sorted(flat):
+            self._append_advanced_row(path, flat[path])
+
+    def _append_advanced_row(self, path: str, value):
+        r = self.adv_table.rowCount()
+        self.adv_table.insertRow(r)
+        item_path = QTableWidgetItem(path)
+        item_path.setFlags(item_path.flags() & ~Qt.ItemIsEditable)
+        self.adv_table.setItem(r, 0, item_path)
+        if isinstance(value, (dict, list)):
+            text = json.dumps(value, ensure_ascii=False)
+        elif isinstance(value, bool):
+            text = 'true' if value else 'false'
+        elif value is None:
+            text = 'null'
+        else:
+            text = str(value)
+        self.adv_table.setItem(r, 1, QTableWidgetItem(text))
+
+    def _filter_advanced(self, text: str):
+        needle = str(text or '').strip().lower()
+        for r in range(self.adv_table.rowCount()):
+            item = self.adv_table.item(r, 0)
+            path = item.text().lower() if item else ''
+            self.adv_table.setRowHidden(r, bool(needle) and needle not in path)
+
+    # ------------------------------------------------------------ 取值/写回
+    def _collect_fields(self, cfg: dict):
+        for path, w, kind in self._fields:
+            if kind == 'double':
+                val = float(w.value())
+            elif kind == 'int':
+                val = int(w.value())
+            elif kind == 'check':
+                val = bool(w.isChecked())
+            elif kind == 'combo':
+                val = w.currentData()
+                if val is None:
+                    val = ''
+            else:
+                val = w.text()
+            _set_nested_value(cfg, path, val)
+
+    def _field_value(self, path: str, default=None):
+        for p, w, kind in self._fields:
+            if p != path:
+                continue
+            if kind == 'double':
+                return float(w.value())
+            if kind == 'int':
+                return int(w.value())
+            if kind == 'check':
+                return bool(w.isChecked())
+            if kind == 'combo':
+                return w.currentData()
+            return w.text()
+        return default
+
+    def _collect_advanced(self, cfg: dict):
+        for r in range(self.adv_table.rowCount()):
+            item_path = self.adv_table.item(r, 0)
+            item_val = self.adv_table.item(r, 1)
+            path = item_path.text().strip() if item_path else ''
+            if not path:
+                continue
+            try:
+                val = _coerce_json_text(item_val.text() if item_val else '')
+            except Exception as e:
+                raise ValueError('高级参数 %s：%s' % (path, e))
+            _set_nested_value(cfg, path, val)
+
+    def _collect_plot_templates(self):
+        qlpt = json.loads(json.dumps(self.qlpt, ensure_ascii=False))
+        cmpt = json.loads(json.dumps(self.cmpt, ensure_ascii=False))
+        mode = self.pdf_mode_combo.currentData() or 'vector'
+        mode = 'raster' if str(mode).lower() == 'raster' else 'vector'
+        den_m = int(self.den_m_spin.value())
+        den_ft = int(self.den_ft_spin.value())
+        unit = self.depth_unit_combo.currentData() or 'auto'
+        width = float(self.figwidth_spin.value())
+        title_h = float(self.title_h_spin.value())
+
+        for tpl, is_ql in ((qlpt, True), (cmpt, False)):
+            tpl.setdefault('figure', {})['pdf_mode'] = mode
+            tpl['figure']['figwidth_inch'] = width
+            tpl['figure']['title_height_cm'] = title_h
+            tpl.setdefault('depth_scale', {})['unit'] = unit
+            if is_ql:
+                tpl['figure']['curve_scale_den'] = {'m': den_m, 'ft': den_ft}
+                tpl['figure']['curve_scale'] = {'m': '1:%d' % den_m,
+                                                'ft': '1:%d' % den_ft}
+            else:
+                # cmpt 的旧单值形态：curve_scale 是米制分母，curve_scale_den 是英制分母
+                tpl['figure']['curve_scale'] = '1:%d' % den_m
+                tpl['figure']['curve_scale_den'] = den_ft
+        return qlpt, cmpt, mode
+
+    def _collect_project_cfg(self):
+        cfg = dict(self.project_cfg or {})
+        roots = []
+        for line in str(self.source_roots_edit.toPlainText() or '').splitlines():
+            p = line.strip().strip('"').strip("'")
+            if p:
+                roots.append(os.path.abspath(p))
+        cfg['source_roots'] = roots
+        return cfg
+
+    def apply(self):
+        """写回全部配置；返回 (ok, message)。供保存按钮和测试共用。"""
+        try:
+            cfg = json.loads(json.dumps(self.cfg, ensure_ascii=False))
+            self._collect_fields(cfg)
+            self._collect_advanced(cfg)
+            core = [x.strip() for x in str(self.core_cats_edit.text() or '').replace('，', ',').split(',') if x.strip()]
+            _set_nested_value(cfg, 'kb_framework.core_categories', core)
+            qlpt, cmpt, mode = self._collect_plot_templates()
+            proj = self._collect_project_cfg() if self.project_root else None
+
+            _write_json_dict_atomic(self.logint_path, cfg)
+            _write_json_dict_atomic(_settings_template_path(self.repo_root, 'qlpt.json'), qlpt)
+            _write_json_dict_atomic(_settings_template_path(self.repo_root, 'cmpt.json'), cmpt)
+            if proj is not None:
+                if not pcfg.save_config(self.project_root, proj):
+                    return False, '项目配置写入失败：%s' % pcfg.config_path(self.project_root)
+
+            self.cfg = cfg
+            self.qlpt = qlpt
+            self.cmpt = cmpt
+            if proj is not None:
+                self.project_cfg = proj
+        except Exception as e:
+            return False, '设置保存失败：%s' % e
+
+        self.saved_message = ('设置已保存：解释前置/知识库/绘图参数 → %s；'
+                              'PDF=%s；项目源根 %d 个。' %
+                              (os.path.basename(self.logint_path),
+                               '矢量' if mode == 'vector' else '位图',
+                               len((self.project_cfg or {}).get('source_roots') or [])))
+        return True, self.saved_message
+
+    def _check_config(self):
+        issues, notes = [], []
+        try:
+            core = [x.strip() for x in str(self.core_cats_edit.text() or '').replace('，', ',').split(',') if x.strip()]
+            if not core:
+                issues.append('解释必需分类为空。')
+            total = sum(int(w.value()) for path, w, kind in self._fields
+                        if path.startswith('kb_framework.weights.') and kind == 'int')
+            if total != 100:
+                issues.append('知识闸门权重合计 %d，应为 100。' % total)
+            shale = float(self._field_value('vsh_threshold.shale_min', 0.6))
+            sand = float(self._field_value('vsh_threshold.sand_max', 0.3))
+            if shale <= sand:
+                issues.append('泥岩下限应大于砂岩上限（当前 %.2f / %.2f）。' % (shale, sand))
+            if float(self._field_value('archie.Rw', 0.05) or 0.05) <= 0:
+                issues.append('Rw 必须大于 0。')
+            roots = [ln.strip() for ln in str(self.source_roots_edit.toPlainText() or '').splitlines() if ln.strip()]
+            for p in roots:
+                if not os.path.isdir(os.path.expanduser(p)):
+                    notes.append('源根不存在（保存后仍可使用，但扫描会跳过）：%s' % p)
+            bad = []
+            for r in range(self.adv_table.rowCount()):
+                ip, iv = self.adv_table.item(r, 0), self.adv_table.item(r, 1)
+                if not ip or not ip.text().strip():
+                    continue
+                try:
+                    _coerce_json_text(iv.text() if iv else '')
+                except Exception:
+                    bad.append(ip.text().strip())
+            if bad:
+                issues.append('高级参数 JSON 语法错误：%s' % '、'.join(bad[:5]))
+            notes.append('PDF 模式：%s' % ('矢量' if (self.pdf_mode_combo.currentData() or 'vector') == 'vector' else '位图'))
+            notes.append('项目源根：%d 个' % len(roots))
+        except Exception as e:
+            issues.append(str(e))
+        text = []
+        if issues:
+            text.append('需要修正：\n- ' + '\n- '.join(issues))
+        if notes:
+            text.append('提示：\n- ' + '\n- '.join(notes))
+        QMessageBox.information(self, '配置检查', '\n\n'.join(text) or '未发现问题。')
+
+    def _on_save(self):
+        ok, msg = self.apply()
+        if not ok:
+            QMessageBox.critical(self, '设置保存失败', msg)
+            return
+        QMessageBox.information(self, '设置已保存', msg)
+        self.accept()
+
+
+
 #: 【R91】曲线节点在树项里的 UserRole 槽位（存列名，供拖拽 / 双击取用）
 TREE_COLUMN_ROLE = Qt.UserRole + 200
 #: 【R94】数据集节点槽位（存 JSON：{well, path, dtype, columns}，供整份数据拖入绘图）
@@ -367,8 +1091,40 @@ class _ProjectTree(_qc.TreeViewCompat):
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.setDragEnabled(True)
-        self.setDragDropMode(QAbstractItemView.DragOnly)
+        # 【R151】项目树同时接收外部文件拖入：拖 LAS / 气测 / 资料到树上
+        #   即按井名直接建井并入项目，不再要求先右键“添加井”再加载。
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDrop)
         self.setDefaultDropAction(Qt.CopyAction)
+
+    def dragEnterEvent(self, event):
+        """外部文件拖入项目树：接收；树内曲线/数据集拖拽仍走原协议。"""
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        """拖入的文件直接加载：LAS 头井名定井，无井名则新建。"""
+        if event.mimeData().hasUrls():
+            paths = []
+            for u in event.mimeData().urls():
+                p = u.toLocalFile()
+                if p and os.path.isfile(p):
+                    paths.append(p)
+            if paths:
+                browser = getattr(self, 'browser', None)
+                if browser is not None:
+                    browser._direct_load_paths(paths)
+            event.acceptProposedAction()
+            return
+        super().dropEvent(event)
 
     def startDrag(self, supportedActions):
         item = self.currentItem()
@@ -717,11 +1473,13 @@ class ProjectBrowser:
         ll = QVBoxLayout(left)
         ll.setContentsMargins(4, 4, 4, 4)
         cap = self._mk_label('项目浏览器', bold=True)
+        cap.setToolTip('可直接把 LAS / 气测 / 资料文件拖进树：按井名自动建井并加载')
         ll.addWidget(cap)
         tag_colors = dict(COLOR_MAP)
         tag_colors.update(STATUS_TAG)
         self.tree = _ProjectTree(left, columns=('type', 'detail'),
                                  tag_colors=tag_colors)
+        self.tree.browser = self
         self.tree.setAlternatingRowColors(False)
         ll.addWidget(self.tree, 1)
         bl.addWidget(left, 3)
@@ -736,8 +1494,6 @@ class ProjectBrowser:
                 ('电成像处理', self._menu_fmi),
                 ('交互绘图（logvis）…', self._menu_logview),
                 (None, None),
-                ('数据加载（浏览文件）', self._show_func_load),
-                ('数据导入（浏览文件）', self._show_func_import),
                 ('清除资料指定', self._menu_clear_inputs),
                 (None, None),
                 ('打开该井解释', self._menu_open_well),
@@ -758,9 +1514,6 @@ class ProjectBrowser:
                 self.menu.addAction(act)
         self.menu_project = QMenu(self.win)
         for label, slot in (
-                ('添加井到项目…（浏览文件夹）', self._menu_add_well),
-                ('批量添加井…（浏览文件夹）', self._menu_add_wells_batch),
-                (None, None),
                 ('批量快速解释图（待解释井）', lambda: self._run_batch('quicklook')),
                 ('批量综合解释（待解释井）', lambda: self._run_batch('comprehensive')),
                 (None, None),
@@ -1596,18 +2349,127 @@ class ProjectBrowser:
         self._select_well(w.name)
 
     def _menu_add_well(self):
-        """添加井（单个）：浏览文件 → 建井并加载（LAS/气测/资料一次选齐）。"""
-        self._show_func_batch_add()
-        self._batch_browse()
-        if self._batch_files and not self.batch_name_edit.text().strip():
-            g = self._pick_guess_well()
-            if g:
-                self.batch_name_edit.setText(g)
+        """兼容旧入口：等同于“加载数据”。"""
+        self._menu_load_to_project()
+
+    def _menu_load_to_project(self, force_well: str = ''):
+        """【R151】数据 → 加载数据：选文件后**一次完成**建井+加载。
+
+        与旧流程的区别：旧流程要先在属性/项目树“添加井”，再切到数据加载页
+        二次点“启动数据加载”；这里选完文件即按 LAS 头井名（或当前选中井）
+        直接写入 ``sources/<井名>`` 并登记，井不存在就新建，全程只一次操作。
+        """
+        start = (getattr(self, '_last_pick_dir', '')
+                 or getattr(self, '_last_source_dir', '') or self.root_dir)
+        paths = _qg.open_files(
+            title='选择要加载的数据文件（可多选、可多井）',
+            initialdir=start, filetypes=self._LOAD_FILETYPES, parent=self.win)
+        if not paths:
+            return
+        self._last_pick_dir = os.path.dirname(os.path.abspath(paths[0]))
+        self._direct_load_paths(paths, force_well=force_well)
+
+    def _menu_load_into_selected_well(self):
+        """井右键：把所选文件直接加载进当前选中井（不新建同名井）。"""
+        w = self._selected_well()
+        if w is None:
+            self._menu_load_to_project()
+            return
+        self._menu_load_to_project(force_well=w.name)
+
+    def _menu_import_files(self):
+        """数据导入：选文件后直接复制并登记到当前井/当前项目，不再填输入行。"""
+        w = self._selected_well()
+        if w is None:
+            self._menu_load_to_project()
+            return
+        self._menu_load_to_project(force_well=w.name)
+
+    def _group_direct_paths(self, paths: list[str], force_well: str = ''):
+        """把一次选中的文件分成 {井名: [文件]}，用于直接建井/入井。
+
+        规则（与多井加载同一口径，但更偏向“一次选齐一口井的资料”）：
+          - 指定 force_well → 全部进该井；
+          - 只有一个 LAS 井名 → 本次选中的气测/资料/PDF 全部归该井；
+          - 多个 LAS 井名 → 每个 LAS 按头井名，非 LAS 按所在目录/选中井归组；
+          - 没有 LAS → 当前选中井；否则按目录名。
+        """
+        if force_well:
+            return {force_well: list(paths)}
+        las_name: dict[str, str] = {}
+        dir_names: dict[str, set[str]] = {}
+        for p in paths:
+            if os.path.splitext(p)[1].lower() not in ('.las', '.las2'):
+                continue
+            try:
+                n = pm.las_well_name(p) or ''
+            except Exception:
+                n = ''
+            if n:
+                las_name[p] = n
+                dir_names.setdefault(os.path.dirname(os.path.abspath(p)), set()).add(n)
+        uniq = {n.lower(): n for n in las_name.values()}
+        if len(uniq) == 1:
+            return {next(iter(uniq.values())): list(paths)}
+        w = self._selected_well()
+        groups: dict[str, list[str]] = {}
+        for p in paths:
+            if p in las_name:
+                name = las_name[p]
+            else:
+                d = os.path.dirname(os.path.abspath(p))
+                names = dir_names.get(d, set())
+                if len(names) == 1:
+                    name = next(iter(names))
+                elif w is not None:
+                    name = w.name
+                else:
+                    name = self._well_name_of_file(p)
+            groups.setdefault(name, []).append(p)
+        # 已登记井名大小写对齐，避免同一口井出现两个条目
+        known = {k.lower(): k for k in pcfg.registered_wells(self.root_dir)}
+        return {known.get(k.lower(), k): v for k, v in groups.items()}
+
+    def _direct_load_paths(self, paths: list[str], force_well: str = ''):
+        """选完文件立即建井/加载并刷新树（无二次确认、无中间属性页）。"""
+        paths = [os.path.abspath(p) for p in paths if os.path.isfile(p)]
+        if not paths:
+            self._log('没有可加载的文件')
+            return
+        groups = self._group_direct_paths(paths, force_well=force_well)
+        self._log('加载数据：%d 个文件 → %d 口井' % (len(paths), len(groups)))
+        total_ok = total_rep = total_fail = 0
+        loaded_names = []
+        for name, files in sorted(groups.items()):
+            if not name:
+                name = 'WELL'
+            self._log('  %s ← %d 个文件（%s）' % (
+                name, len(files),
+                '；'.join('%s/%s' % (
+                    pcfg.FILE_ROLE_LABELS.get(pcfg.file_role(f), '?'),
+                    os.path.basename(f)) for f in files[:4])
+                + ('…' if len(files) > 4 else '')))
+            ok_n, rep_n, fails = self._load_files_into_well(name, files)
+            self._bind_auto_source(name, os.path.join(self.root_dir, 'sources', name))
+            total_ok += ok_n
+            total_rep += rep_n
+            total_fail += len(fails)
+            if ok_n:
+                loaded_names.append(name)
+                self._log('    已登记 %d 个（替换 %d）%s' % (
+                    ok_n, rep_n, ('，失败 %d' % len(fails)) if fails else ''))
+            else:
+                self._log('    无一成功%s' % (
+                    ('：' + '；'.join(fails[:3])) if fails else ''))
+        self.refresh()
+        if len(loaded_names) == 1:
+            self._select_well(loaded_names[0])
+        self._log('加载完成：成功 %d 个文件（替换 %d），失败 %d 个'
+                  % (total_ok, total_rep, total_fail))
 
     def _menu_add_wells_batch(self):
-        """批量添加井：浏览文件夹 → 扫描其下候选井 → 勾选登记。"""
-        self._show_func_batch_add()
-        self._batch_browse()
+        """批量加载多井：选文件后直接按 LAS 头井名分井建井/加载，无中间页。"""
+        self._menu_load_to_project()
 
     def _roots_reload(self):
         """【R92】源根管理已取消，保留空实现仅为兼容旧调用。"""
@@ -1714,9 +2576,11 @@ class ProjectBrowser:
                              if os.path.normcase(x) != os.path.normcase(p)]
         self._pick_reload_list()
 
-    def _load_files_into_well(self, name: str) -> tuple[int, int, list[str]]:
+    def _load_files_into_well(self, name: str, files=None) -> tuple[int, int, list[str]]:
         """复制已选文件进 ``sources/<井名>`` 并登记（**同类别可多条，数据集名唯一**）。
 
+        ``files`` 为空时沿用 ``self._batch_files``（兼容原“功能页”批处理）；
+        ``_direct_load_paths`` 直接传入本次选中的文件，避免污染界面列表。
         返回 ``(登记成功数, 同名替换数, 失败说明)``。
         【R110】同一口井下允许同类多份数据（两趟测井、多份录井图…），
         数据集名默认取文件名主干；重名同类别按"更新那份数据"替换旧条目，
@@ -1725,7 +2589,8 @@ class ProjectBrowser:
         dest = os.path.join(self.root_dir, 'sources', name)
         os.makedirs(dest, exist_ok=True)
         ok_n, rep_n, fails = 0, 0, []
-        for src in list(self._batch_files):
+        _files = list(self._batch_files if files is None else files)
+        for src in _files:
             if not os.path.isfile(src):
                 fails.append('%s（文件不存在）' % os.path.basename(src))
                 continue
@@ -1805,14 +2670,14 @@ class ProjectBrowser:
             self._log('  没有文件加载成功，请检查上面列出的原因')
 
     def _show_func_batch_add(self):
-        self.func_title.setText('添加井到项目（浏览文件 → 选 LAS / 气测 / 资料 → 加载进井）')
+        self.func_title.setText('加载数据（浏览文件 → 选 LAS / 气测 / 资料 → 一次建井并加载）')
         self.func_stack.setCurrentIndex(3)
         self._func_key = 'batch_add'
         self._func_input_kind = 'batch_add'
         self._pick_reload_list()
         self._rebuild_func_actions([
             ('浏览文件…', self._batch_browse),
-            ('添加井并加载', lambda: self._batch_apply(create_new=True)),
+            ('加载', lambda: self._batch_apply(create_new=True)),
             ('移除所选文件', self._batch_remove),
             ('清空列表', self._batch_clear),
         ])
@@ -1961,11 +2826,12 @@ class ProjectBrowser:
         self._project_save()
 
     def _build_menubar(self):
-        """【R89/R95/R102】菜单栏：文件 / 数据 / 解释处理 / 交互绘图 / 项目 —— 五个同级菜单。
+        """【R89/R95/R102/R150】菜单栏：文件 / 数据 / 解释处理 / 交互绘图 / 项目 —— 五个同级菜单。
 
-        原来排成一排的功能区按钮全部收到菜单里，入口只有一个层级：
-          文件   新建/打开/保存项目、最近项目、退出
-          数据   添加井（单井数据进项目）、数据加载（多井）、清洗、质检、导入、导出、变量库
+        R150 用户定案：取消顶级“设置”菜单，改为“文件 → 设置…”一个选项；
+        解释前置条件、知识库闸门、绘图图版、项目资料与全部高级参数集中在该对话框。
+          文件   新建/打开/保存项目、最近项目、设置…、退出
+          数据   加载数据（单井/多文件/多井自动建井）、清洗、质检、导入、导出、变量库
           解释处理 快速解释、综合解释、气测解释、核磁处理、电成像处理
           交互绘图 打开交互绘图（当前井/选井）、已开图窗列表
           项目   批量添加井、批量快速解释、批量综合解释
@@ -1984,6 +2850,12 @@ class ProjectBrowser:
         self._recent_menu = mfile.addMenu('最近项目')
         self._fill_recent_menu()
         mfile.addSeparator()
+        act_settings = QAction('设置…', self.win)
+        act_settings.setStatusTip('解释前置条件、知识库闸门、绘图图版、项目资料与全部高级参数')
+        act_settings.triggered.connect(self._menu_settings)
+        self._act_settings = act_settings
+        mfile.addAction(act_settings)
+        mfile.addSeparator()
         act_quit = QAction('退出', self.win)
         act_quit.triggered.connect(self._close)
         mfile.addAction(act_quit)
@@ -1991,14 +2863,11 @@ class ProjectBrowser:
         # ---- 数据（含单井 / 多井加载、添加井）----
         mdata = mb.addMenu('数据(&D)')
         for label, tip, slot in (
-                ('添加井…', '浏览文件建井并加载（不存在的井名自动新建）；单井数据统一从这里进项目',
-                 self._menu_add_well),
-                ('数据加载（多井）…', '一次选多口井的文件，按 LAS 头井名自动分井加载',
-                 self._menu_load_multi),
+                ('加载数据…', '浏览文件直接加载：LAS 头井名定井，不存在自动新建；'
+                 '可多选，多口井自动分井', self._menu_load_to_project),
                 (None, '', None),
                 ('数据清洗', '单位归一 + 缺测/非法值 + 深度整理', self._show_func_clean),
                 ('数据质检', '深度/曲线/值域检查并出报告', self._show_func_qc),
-                ('数据导入', '复制外部数据到井资料目录', self._show_func_import),
                 ('数据导出', '曲线集导出 CSV / XLSX / LAS / DLIS', self._show_func_export),
                 ('变量库', '族 → 分支变量 → 图例：增删改与绘图方式',
                  self._show_func_catalog)):
@@ -2023,8 +2892,10 @@ class ProjectBrowser:
                  lambda: self._run_job('gas')),
                 ('核磁处理', 'T2 谱 / 孔隙度 / 渗透率',
                  lambda: self._run_job('nmr')),
-                ('电成像处理', '孔隙 / 溶孔 / 裂缝识别',
-                 lambda: self._run_job('fmi'))):
+                ('电成像处理', '归一化 / 倾角 / 裂缝 / 崩落',
+                 lambda: self._run_job('fmi')),
+                ('声成像处理', 'UBI 幅度 / 传播时间 / 裂缝 / 崩落',
+                 lambda: self._run_job('ubi'))):
             act = QAction(label, self.win)
             act.setStatusTip(tip)
             act.triggered.connect(lambda _c=False, f=slot: f())
@@ -2046,19 +2917,9 @@ class ProjectBrowser:
             act.triggered.connect(lambda _c=False, f=slot: f())
             mvis.addAction(act)
 
-        # ---- 设置 ----
-        mset = mb.addMenu('设置(&S)')
-        act_pdf = QAction('PDF 输出模式…（当前：%s）' % self._pdf_output_mode_cn(),
-                          self.win)
-        self._act_pdf_mode = act_pdf
-        act_pdf.setStatusTip('快速解释图/综合图统一设置：矢量（默认）或位图')
-        act_pdf.triggered.connect(self._menu_pdf_output_mode)
-        mset.addAction(act_pdf)
-
         # ---- 项目（批量）----
         mproj = mb.addMenu('项目(&P)')
         for label, tip, slot in (
-                ('批量添加井…', '按文件批量登记多口井', self._menu_add_wells_batch),
                 ('批量快速解释', '对待解释井批量 QuickLook',
                  lambda: self._run_batch('quicklook')),
                 ('批量综合解释', '对待解释井批量综合解释',
@@ -2070,56 +2931,22 @@ class ProjectBrowser:
 
     def _pdf_output_mode(self):
         """读模板里的 PDF 输出模式（qlpt 优先，cmpt 兜底；默认 vector）。"""
-        _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        for _name in ('qlpt.json', 'cmpt.json'):
-            try:
-                _p = os.path.join(_root, 'templates', _name)
-                with open(_p, encoding='utf-8') as _f:
-                    _m = ((json.load(_f) or {}).get('figure') or {}).get('pdf_mode')
-                if str(_m or '').strip().lower() in ('vector', 'raster'):
-                    return str(_m).strip().lower()
-            except Exception:
-                continue
-        return 'vector'
+        return _read_pdf_mode()
 
     def _pdf_output_mode_cn(self):
         return '矢量' if self._pdf_output_mode() == 'vector' else '位图'
 
-    def _menu_pdf_output_mode(self):
-        _cur = self._pdf_output_mode()
-        _items = ['矢量（默认，纹理不失真）', '位图（兼容旧版，速度快）']
-        _idx = 0 if _cur == 'vector' else 1
-        _txt, _ok = QInputDialog.getItem(
-            self.win, 'PDF 输出设置', '快速解释图/综合图统一输出模式：',
-            _items, _idx, False)
-        if not _ok:
+    def _menu_settings(self):
+        """文件 → 设置：解释前置/知识库/绘图/项目资料/高级参数集中入口。"""
+        dlg = _SettingsDialog(self.win, project_root=self.root_dir)
+        if dlg.exec_() != QDialog.Accepted:
             return
-        _mode = 'vector' if _txt.startswith('矢量') else 'raster'
-        _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        _changed = []
-        for _name in ('qlpt.json', 'cmpt.json'):
-            _p = os.path.join(_root, 'templates', _name)
-            try:
-                with open(_p, encoding='utf-8') as _f:
-                    _d = json.load(_f)
-                _d.setdefault('figure', {})['pdf_mode'] = _mode
-                with open(_p, 'w', encoding='utf-8') as _f:
-                    json.dump(_d, _f, ensure_ascii=False, indent=2)
-                _changed.append(_name)
-            except Exception as _e:
-                self._log('写入 %s 失败：%s' % (_name, _e))
-        self._log('PDF 输出模式已设为 %s（%s）' %
-                  ('矢量' if _mode == 'vector' else '位图', ', '.join(_changed)))
+        self._log(dlg.saved_message or '设置已保存')
+        # 源根可能变化：刷新项目树让新增资料根的井立即可见；解释参数下次作业生效。
         try:
-            self._act_pdf_mode.setText(
-                'PDF 输出模式…（当前：%s）' %
-                ('矢量' if _mode == 'vector' else '位图'))
-        except Exception:
-            pass
-        QMessageBox.information(
-            self.win, 'PDF 输出设置',
-            '已设为 %s，并写入模板；下次快速解释/综合图生效。' %
-            ('矢量' if _mode == 'vector' else '位图'))
+            self.refresh()
+        except Exception as e:
+            self._log('刷新项目树失败（设置已保存）：%s' % e)
 
     def _menu_open_root_dir(self):
         try:
@@ -2549,12 +3376,12 @@ class ProjectBrowser:
         return head
 
     def _menu_load_single(self):
-        """菜单：数据 → 数据加载（单井）。"""
-        self._show_func_load(multi=False)
+        """菜单：数据 → 加载数据（单井/单项目）：直接选文件并加载。"""
+        self._menu_load_to_project()
 
     def _menu_load_multi(self):
-        """菜单：数据 → 数据加载（多井）。"""
-        self._show_func_load(multi=True)
+        """菜单：批量加载多井：直接选文件，按 LAS 头井名自动分井，无中间页。"""
+        self._menu_load_to_project()
 
     def _show_func_load(self, multi: bool = False):
         """【R94/R95】数据加载：浏览**文件**（不是扫描目录）。
@@ -2565,7 +3392,7 @@ class ProjectBrowser:
         self._pick_multi = bool(multi)
         self.func_title.setText(
             '数据加载·多井（浏览文件 → 按 LAS 头井名自动分井加载）' if multi else
-            '数据加载（浏览文件 → 选 LAS / 气测 / 录井图 / 测试数据 → 加载进井）')
+            '数据加载（浏览文件 → 直接加载；井名不存在自动新建）')
         self.func_stack.setCurrentIndex(3)
         self._func_key = 'load'
         self._func_input_kind = 'load'
@@ -2582,7 +3409,7 @@ class ProjectBrowser:
              ('移除所选文件', self._batch_remove),
              ('清空列表', self._batch_clear)] if multi else
             [('浏览文件…', self._batch_browse),
-             ('启动数据加载', self._batch_apply),
+             ('加载', lambda: self._batch_apply(create_new=True)),
              ('移除所选文件', self._batch_remove),
              ('打开数据目录', self._menu_open_dir),
              ('交互绘图', self._show_func_logview)])
@@ -3086,7 +3913,7 @@ class ProjectBrowser:
         """项目内作业：对选中井跑综合解释。"""
         self._run_job('comprehensive')
 
-    # R86：三个专用处理作业（气测 / 核磁 / 电成像）
+    # R86/R150：四个专用处理作业（气测 / 核磁 / 电成像 / 声成像）
     def _menu_gas(self):
         self._run_job('gas')
 
@@ -3095,6 +3922,9 @@ class ProjectBrowser:
 
     def _menu_fmi(self):
         self._run_job('fmi')
+
+    def _menu_ubi(self):
+        self._run_job('ubi')
 
     def _menu_logview(self):
         """【R85】交互绘图直达入口——选中井点按钮/双击/右键，均走这里。
