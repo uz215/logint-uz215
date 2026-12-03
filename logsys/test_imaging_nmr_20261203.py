@@ -250,9 +250,69 @@ def test_logvis_unified_plots():
                'PROJ_nmr_2d_chart.png'}.issubset(set(n2)), n2)
 
 
+def test_nmr_real_las_reference():
+    """R167: WPHI 窗口谱 + 仪器参考曲线（逐点 cutoff / MRP / KSDR）。"""
+    from NMR20260318 import NMRProcessor
+    with tempfile.TemporaryDirectory() as td:
+        cwd = os.getcwd()
+        os.chdir(td)
+        try:
+            n = 24
+            dep = 6400 + np.arange(n) * 0.15
+            df = pd.DataFrame({'DEPT': dep})
+            for j in range(8):
+                df['WPHI[%d]' % (j + 1)] = np.full(n, 5.0 + 0.1 * j)
+            df['T2LM_DI'] = np.full(n, 80.0)
+            df['T2CUTOFF'] = np.full(n, 45.0)
+            df['KSDR'] = np.full(n, 2.0)
+            df['MRP'] = np.full(n, 12.0)
+            df['CALI'] = np.full(n, 12.1)
+            src = os.path.join(td, 'REALREF.csv')
+            df.to_csv(src, index=False)
+            res = NMRProcessor({'output_dir': os.path.join(td, 'out')}).run_workflow(src)
+            check('NMR WPHI 识别为 8 个 bin', res and len(res['t2_centers']) == 8,
+                  None if not res else len(res['t2_centers']))
+            check('NMR 采纳逐点 T2CUTOFF',
+                  res and np.all(np.asarray(res['t2_cutoff_used']) == 45.0))
+            check('NMR 近似 WPHI bin 不标定 SDR',
+                  res and not res['sdr_coefficient_calibrated_by_ksdr'])
+            files = [os.path.join(td, 'output', 'nmr', f)
+                     for f in os.listdir(os.path.join(td, 'output', 'nmr'))]
+            out = pd.read_csv(max(files, key=os.path.getmtime))
+            need = {'T2_Cutoff_Tool_ms', 'MRP_Tool', 'KSDR_Tool_mD', 'CALI_Tool'}
+            check('NMR 实测参考曲线写入 CSV', need.issubset(out.columns), list(out.columns))
+        finally:
+            os.chdir(cwd)
+
+
+def test_nmr_real_dlis_reader():
+    """R167: 4-SPS-112 CMR-B DLIS 真 bin 中心与仪器参考曲线（有数据才跑）。"""
+    src = (r'F:/360/Brasil/4-SPS-112/4-SPS-112_20250310-wireline-01/'
+           r'4-SPS-112_DDP_Cabo_12a_GR-DEN-NEU-NMR-LITHspec_campo.dlis')
+    if not os.path.isfile(src):
+        print('  SKIP 实测 DLIS 不存在')
+        return
+    from NMR20260318 import DataLoader
+    loader = DataLoader()
+    dep, bins, spec, _ = loader.load_nmr_data(src, {})
+    refs = loader.last_reference
+    check('实测 DLIS 读出 64 bin T2 谱',
+          len(bins) == 64 and spec.shape == (len(dep), 64),
+          (len(bins), spec.shape))
+    check('实测 DLIS 深度升序且单位正确',
+          np.all(np.diff(dep) >= 0) and 6410 < dep[0] < 6420 and 6710 < dep[-1] < 6730,
+          (dep[0], dep[-1]))
+    check('实测 DLIS 仪器参考曲线齐备',
+          {'t2_cutoff', 't2lm', 'ksdr', 'mrp'}.issubset(refs), sorted(refs))
+    gm = np.exp((spec * np.log(bins)[None, :]).sum(1) / np.maximum(spec.sum(1), 1e-12))
+    diff = float(np.nanmax(np.abs(gm - np.asarray(refs['t2lm'], dtype=float))))
+    check('实测 T2GM 与仪器 T2LM 一致', diff < 1.0, diff)
+
+
 def main():
     for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
-               test_nmr_models, test_nmr_workflow, test_acoustic_workflow,
+               test_nmr_models, test_nmr_workflow, test_nmr_real_las_reference,
+               test_nmr_real_dlis_reader, test_acoustic_workflow,
                test_logvis_unified_plots):
         print('\n==', fn.__name__, '==')
         try:
