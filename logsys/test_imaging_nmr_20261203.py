@@ -195,9 +195,65 @@ def test_acoustic_workflow():
                                           'ubi_amplitude_traveltime.png')))
 
 
+def test_logvis_unified_plots():
+    """R166：处理模块不得自带 plt，图形统一由 logvis 生成。"""
+    import logvis
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for name in ('NMR20260318.py', 'microresistivity_imaging.py',
+                 'acoustic_imaging.py'):
+        src = open(os.path.join(root, name), encoding='utf-8').read()
+        check('%s 不再直接调用 matplotlib' % name,
+              'plt.' not in src and 'matplotlib.pyplot' not in src)
+    for fn in ('visualize_nmr_spectrum', 'visualize_nmr_1d_chart',
+               'visualize_nmr_2d_chart', 'visualize_nmr_results',
+               'visualize_fmi_results', 'visualize_electrical_image',
+               'visualize_acoustic_image', 'visualize_nmr_project'):
+        check('logvis 提供 %s' % fn, hasattr(logvis, fn))
+    with tempfile.TemporaryDirectory() as td:
+        dep = np.linspace(2800.0, 2820.0, 40)
+        cen = np.logspace(np.log10(0.3), np.log10(3000.0), 24)
+        spec = (np.abs(np.sin(np.linspace(0, 6, 40))[:, None])
+                * np.exp(-(np.log(cen[None, :] / 30.0)) ** 2) + 0.1)
+        zones = [spec[:, i] for i in range(7)]
+        made = logvis.visualize_nmr_results(
+            dep, cen, spec, 'TEST', td,
+            t1_values=np.full(40, 60.0), d_values=np.full(40, 1e-9),
+            t2_values=np.full(40, 30.0), interval_porosities=zones,
+            porosity=spec.sum(axis=1) * 0.1,
+            clay_bound=zones[0] * 0.1, bvi=zones[1] * 0.1, ffi=zones[2] * 0.1,
+            permeability_sdr=np.full(40, 10.0),
+            permeability_coates=np.full(40, 20.0),
+            pore_throat=np.full(40, 1.0), t2_cutoff=33, dpi=80)
+        names = [os.path.basename(p) for p in (made or [])]
+        check('logvis 核磁谱图输出', 'TEST_t2_spectra_depth.png' in names, names)
+        check('logvis 一维解释图版输出', 'TEST_nmr_1d_chart.png' in names, names)
+        check('logvis 二维解释图版输出', 'TEST_nmr_2d_chart.png' in names, names)
+        check('logvis 核磁图集合并 PDF', 'TEST_nmr_charts.pdf' in names, names)
+        check('logvis 产出文件均非空',
+              all(os.path.getsize(p) > 1000 for p in (made or [])))
+        # 项目产物入口：processed + nmr latest CSV 直接出图
+        pd.DataFrame({'MD': dep, 'T2LM': np.full(40, 30.0),
+                      'TCMR': np.full(40, 0.2), 'BVI': np.full(40, 0.1),
+                      'FFI': np.full(40, 0.1)}).to_csv(
+            os.path.join(td, 'PROJ_processed.csv'), index=False)
+        pd.DataFrame({'Depth': dep, 'T1': np.full(40, 60.0),
+                      'D': np.full(40, 1e-9),
+                      **{'%s-%sms' % (lo, hi): zones[i] for i, (lo, hi) in enumerate(
+                          [('0.3', '1'), ('1', '10'), ('10', '33'), ('33', '100'),
+                           ('100', '300'), ('300', '1000'), ('1000', '3000')])}}).to_csv(
+            os.path.join(td, 'PROJ_nmr_results_latest.csv'), index=False)
+        made2 = logvis.visualize_nmr_project(
+            'PROJ', out_dir=td, output_dir=os.path.join(td, 'proj'), dpi=80)
+        n2 = [os.path.basename(p) for p in (made2 or [])]
+        check('项目产物入口生成谱图/一二维图版',
+              {'PROJ_t2_spectra_depth.png', 'PROJ_nmr_1d_chart.png',
+               'PROJ_nmr_2d_chart.png'}.issubset(set(n2)), n2)
+
+
 def main():
     for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
-               test_nmr_models, test_nmr_workflow, test_acoustic_workflow):
+               test_nmr_models, test_nmr_workflow, test_acoustic_workflow,
+               test_logvis_unified_plots):
         print('\n==', fn.__name__, '==')
         try:
             fn()

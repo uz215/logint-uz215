@@ -1,6 +1,5 @@
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 from scipy import ndimage
 from scipy.ndimage import binary_dilation, binary_erosion
 from skimage import filters, measure
@@ -393,28 +392,14 @@ class MicroresistivityImagingProcessor:
 
         viz_dir = self.output_dir / 'visualization'
         viz_dir.mkdir(exist_ok=True, parents=True)
-        fig, ax = plt.subplots(figsize=(14, 9))
-        ax.imshow(norm, aspect='auto', cmap='gray', vmin=0, vmax=1)
-        ok = np.isfinite(dip)
-        if ok.any():
-            ax.scatter(np.where(ok)[0], dip[ok], c=dip_az[ok], cmap='hsv', s=8,
-                       label='Dip / azimuth')
-            ax.legend(loc='upper right', fontsize=8)
-        bo = bflag.astype(bool)
-        if bo.any():
-            ax.scatter(np.where(bo)[0], np.full(int(bo.sum()), norm.shape[1] - 2),
-                       c='red', marker='s', s=6, label='Breakout')
-        ax.set_xlabel('Borehole azimuth (pixels)')
-        ax.set_ylabel('Depth index')
-        ax.set_title('FMI normalized image / dip / breakout')
-        fig.tight_layout()
-        img_path = viz_dir / 'fmi_advanced_image.png'
-        fig.savefig(img_path, dpi=120)
-        plt.close(fig)
-        self.results['image_path'] = str(img_path)
+        import logvis
+        img_path = logvis.visualize_electrical_image(
+            norm, depth, dip, dip_az, bflag.astype(bool),
+            well_name='FMI', output_dir=str(self.output_dir))
+        self.results['image_path'] = str(img_path) if img_path else ''
         np.save(str(viz_dir / 'fmi_normalized_image.npy'), norm)
         logger.info('电成像进阶处理完成：%s，倾角拾取 %d 点，崩落 %d 点',
-                    img_path, int(ok.sum()), int(bo.sum()))
+                    img_path, int(np.isfinite(dip).sum()), int(np.asarray(bflag).sum()))
         return self.results
 
     def process_all_depths(self):
@@ -472,79 +457,27 @@ class MicroresistivityImagingProcessor:
             return None
     
     def visualize_results(self):
-        """可视化结果"""
+        """R166：绘图全部委托 logvis，本处仅整理代表深度样本。"""
         if not self.results and not hasattr(self, 'processed_data'):
             logger.error("无结果可可视化")
             return None
-        
-        # 创建输出目录
-        viz_dir = self.output_dir / 'visualization'
-        viz_dir.mkdir(exist_ok=True)
-        
+        samples = []
         if 'depth' in self.results:
-            # 处理深度数据
-            # 1. 孔隙度随深度变化图
-            fig, ax = plt.subplots(figsize=(10, 12))
-            ax.plot(self.results['porosity'], self.results['depth'])
-            ax.set_xlabel('Porosity')
-            ax.set_ylabel('Depth (m)')
-            ax.set_title('Porosity vs Depth')
-            ax.invert_yaxis()  # 深度向下增加
-            plt.tight_layout()
-            porosity_plot_path = viz_dir / 'porosity_depth.png'
-            plt.savefig(porosity_plot_path)
-            plt.close()
-            
-            # 2. 孔隙和裂缝数量随深度变化图
-            fig, ax = plt.subplots(figsize=(10, 12))
-            ax.plot(self.results['pore_count'], self.results['depth'], label='Pore Count')
-            ax.plot(self.results['fracture_count'], self.results['depth'], label='Fracture Count')
-            ax.set_xlabel('Count')
-            ax.set_ylabel('Depth (m)')
-            ax.set_title('Pore and Fracture Count vs Depth')
-            ax.invert_yaxis()
-            ax.legend()
-            plt.tight_layout()
-            count_plot_path = viz_dir / 'pore_fracture_count.png'
-            plt.savefig(count_plot_path)
-            plt.close()
-            
-            # 3. 示例深度的成像图和识别结果
-            # 选择几个代表性深度
-            sample_indices = [0, len(self.results['depth'])//4, len(self.results['depth'])//2, 3*len(self.results['depth'])//4, -1]
-            
-            for i in sample_indices:
-                if i < len(self.results['depth']):
-                    depth = self.results['depth'][i]
-                    result = self.identify_features(i)
-                    
-                    if result:
-                        fig, axes = plt.subplots(1, 2, figsize=(15, 5))
-                        
-                        # 原始电阻率图像
-                        im1 = axes[0].imshow(result['image'], cmap='gray', vmin=0, vmax=1)
-                        axes[0].set_title(f'Original Resistivity Image (Depth: {depth:.2f}m)')
-                        plt.colorbar(im1, ax=axes[0])
-                        
-                        # 识别结果
-                        im2 = axes[1].imshow(result['binary_image'], cmap='binary')
-                        axes[1].set_title(f'Pores and Fractures (Porosity: {result["porosity"]:.4f})')
-                        plt.colorbar(im2, ax=axes[1])
-                        
-                        plt.tight_layout()
-                        sample_plot_path = viz_dir / f'sample_{i}_depth_{depth:.2f}.png'
-                        plt.savefig(sample_plot_path)
-                        plt.close()
-        
-        if 'color_img' in self.results:
-            # 处理图像数据
-            output_image_path = viz_dir / 'processed_image.png'
-            cv2.imwrite(str(output_image_path), self.results['color_img'])
-            logger.info(f"处理完成，结果已保存至: {output_image_path}")
-        
-        logger.info(f"可视化结果保存至: {viz_dir}")
-        return str(viz_dir)
-    
+            dep = self.results['depth']
+            n = len(dep)
+            for i in sorted({0, n // 4, n // 2, 3 * n // 4, n - 1}):
+                if 0 <= i < n:
+                    res = self.identify_features(i)
+                    if res is not None:
+                        samples.append((dep[i], res['image'],
+                                        res['binary_image'], res['porosity']))
+        import logvis
+        made = logvis.visualize_fmi_results(
+            self.results, str(self.output_dir), samples=samples,
+            color_img=self.results.get('color_img'))
+        logger.info("电成像可视化完成：%d 张图均由 logvis 生成", len(made or []))
+        return str(self.output_dir / 'visualization')
+
     def run_workflow(self, file_path):
         """运行完整工作流"""
         logger.info("开始微电阻率成像处理工作流")

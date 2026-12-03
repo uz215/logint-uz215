@@ -20,7 +20,6 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
@@ -180,26 +179,10 @@ class AcousticImagingProcessor:
 
         viz_dir = self.output_dir / 'visualization'
         viz_dir.mkdir(exist_ok=True, parents=True)
-        fig, axes = plt.subplots(1, 2, figsize=(14, 10), sharey=True)
-        axes[0].imshow(amp_n, aspect='auto', cmap='gray')
-        axes[0].set_title('UBI amplitude (normalized)')
-        axes[1].imshow(tt_n, aspect='auto', cmap='viridis')
-        axes[1].set_title('UBI transit time (normalized)')
-        ok = np.isfinite(dip)
-        if ok.any():
-            y = np.where(ok)[0]
-            axes[0].scatter(np.zeros(int(ok.sum())), y, c=dip_az[ok], cmap='hsv', s=8)
-        if bflag.any():
-            y = np.where(bflag)[0]
-            axes[0].scatter(np.full(int(bflag.sum()), amp_n.shape[1] - 1), y,
-                            c='red', marker='s', s=6)
-        axes[0].set_xlabel('azimuth (pixel)')
-        axes[1].set_xlabel('azimuth (pixel)')
-        axes[0].set_ylabel('depth index (top → bottom)')
-        fig.tight_layout()
-        img_path = viz_dir / 'ubi_amplitude_traveltime.png'
-        fig.savefig(img_path, dpi=120)
-        plt.close(fig)
+        import logvis
+        img_path = logvis.visualize_acoustic_image(
+            amp_n, tt_n, dip, dip_az, bflag,
+            well_name=well, output_dir=str(self.output_dir))
 
         self.results = {
             'well': well, 'csv': str(csv_path), 'image': str(img_path),
@@ -209,7 +192,7 @@ class AcousticImagingProcessor:
             'time': datetime.now().isoformat(timespec='seconds'),
         }
         logger.info('声成像处理完成：%s（%d 点，倾角 %d，崩落 %d）',
-                    csv_path, len(depth), int(ok.sum()), int(bflag.sum()))
+                    csv_path, len(depth), int(np.isfinite(dip).sum()), int(bflag.sum()))
         return self.results
 
 

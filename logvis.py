@@ -265,6 +265,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+def read_las_sanitized(path):
+    """LAS 读取统一入口：优先复用气测模块的错误记号清洗，缺失时回退 lasio。"""
+    try:
+        from gas_constraint import _read_las_sanitized as _reader
+        return _reader(path)
+    except Exception:
+        import lasio
+        return lasio.read(path)
+
 # ========== 岩性符号图片系统 ==========
 SYMBOL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'symbol')
 _lithology_symbol_cache = {}
@@ -2469,6 +2479,14 @@ def _ql_vtable(fig, x_left, x_right, y_top, y_bottom, rows, fontsize=6.5,
     return y_mid, y_bottom
 
 
+# 【R165】列名存在性判定。原先定义在文件末尾（GUI 类之后），而 __main__ 的
+#   自检块在 8314 行就执行，走到综合图渲染时 _any_col 尚未定义 → NameError。
+#   这里提前到首次使用（_render_log_plot）之前，保证脚本自检与 GUI 共用一份。
+def _any_col(cols: list[str], names: list[str]) -> bool:
+    upper = {str(c).upper() for c in cols}
+    return any(n.upper() in upper for n in names)
+
+
 def _ql_rotated_header(rows1, rows2, well_name, title_text, scale_text,
                        company_logo, contractor_logo, bh_rows=None,
                        cs_rows=None, disclaimer='', legend_title='',
@@ -4560,7 +4578,11 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             # 模板缺 track.layout 时回落到内置兜底（数值与原硬编码逐一对齐）。
             _flags = {'has_res_trad': bool(trad_res_cols),
                       'has_res_array': bool(array_res_cols),
-                      'has_gas': bool(has_gas)}
+                      'has_gas': bool(has_gas),
+                      'has_calib': bool(_any_col(
+                          list(getattr(data, 'columns', [])),
+                          ['XRD_CAL', 'XRD_DOL', 'XRD_QTZ', 'XRF_AL',
+                           'CORE_LITH', 'CALC_LIME_CO2', 'CALC_DOL_CO2']))}
             _q_layout, _from_tpl_layout = resolve_track_layout(
                 _tpl, 'qlpt', _flags, gas_track_width=min(gas_track_width, 1.6))
             # 【R109】地层道：录井图读出的 FORMATION 列单独开一道画出来。
@@ -4585,7 +4607,7 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             IDX_DEPTH = _q_map['DEPTH']
             IDX_POR = _q_map['POR']
             IDX_SW = _q_map['SW']
-            IDX_POR2 = _q_map['POR2']
+            IDX_POR2 = _q_map.get('POR2')
             IDX_PROFILE = _q_map['PROFILE']
             IDX_INTERP = _q_map['INTERP']
             # 【2026-10-22】quicklook 新增独立气测道
@@ -4603,7 +4625,11 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             # 【R80】同 quicklook：道布局由模板解析，与交互画布同源。
             _flags = {'has_res_trad': bool(trad_res_cols),
                       'has_res_array': bool(array_res_cols),
-                      'has_gas': bool(has_gas)}
+                      'has_gas': bool(has_gas),
+                      'has_calib': bool(_any_col(
+                          list(getattr(data, 'columns', [])),
+                          ['XRD_CAL', 'XRD_DOL', 'XRD_QTZ', 'XRF_AL',
+                           'CORE_LITH', 'CALC_LIME_CO2', 'CALC_DOL_CO2']))}
             _layout, _from_tpl_layout = resolve_track_layout(
                 _tpl, 'cmpt', _flags, gas_track_width=gas_track_width)
             logger.info("综合图道布局来源：%s，共 %d 道：%s",
@@ -5253,7 +5279,7 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
         # ========== 孔隙度/渗透率道（quick look 正图第6道） ==========
         # 【2026-10-15 用户要求】综合图孔隙度已并入第5道（Sw+PHI 合并道），
         # 本道仅 quick look 保留：优先画渗透率（PERM），无渗透率列时回退 PHI。
-        if quicklook:
+        if quicklook and IDX_POR2 is not None:
             ax6 = axes[IDX_POR2]
             _setup_track_with_header(ax6, depth_max, depth_min, curve_height_ratio, header_bottom_y, header_top_y)
 
@@ -7807,6 +7833,10 @@ def _setup_interpretation_track(ax, data, depth, depth_min, depth_max, curve_hei
             'GAS_POSSIBLE': '#ff00ff',
             'OIL_PROBABLE': '#22b14c',
             'GAS_PROBABLE': '#ff5500',
+            # 【R166】跨结论合并层
+            'OIL_WATER': '#2aa198',
+            'OIL_GAS': '#b5732a',
+            'GAS_WATER': '#8e6fb0',
             'Undefined': 'gray',
             'Oil': '#006400',
             'Gas': '#ff0000',
@@ -7873,6 +7903,41 @@ def _setup_interpretation_track(ax, data, depth, depth_min, depth_max, curve_hei
         # 根因：逐点 INTERPRETATION 分组被 NonReservoir/DRY 逐点噪声切碎，
         # 一个 7m 的含气砂层只画出 1m 宽的框（RP-13 层1 = 3726-3727 GAS）。
         merged_segments = _fuse_fluid_segments_by_reservoir_unit(merged_segments, data)
+
+        # 【R163】图面解释道与解释层表同口径：层表已把“同岩性、无隔层、
+        # 仅低孔致密段分开”的小层并成一层，并回写了 LAYER_ID/LAYER_LABEL。
+        # 图面不能再按逐点 INTERPRETATION 自行切段（否则层表 8 层、图面 17 个框）。
+        if 'LAYER_ID' in data.columns:
+            _lidv = pd.to_numeric(data['LAYER_ID'], errors='coerce')
+            if _lidv.notna().any():
+                _segs = []
+                for _v in sorted(_lidv.dropna().unique()):
+                    _idx = data.index[_lidv == _v]
+                    if len(_idx) == 0:
+                        continue
+                    _s = float(pd.to_numeric(data.loc[_idx, 'MD'],
+                                             errors='coerce').min())
+                    _e = float(pd.to_numeric(data.loc[_idx, 'MD'],
+                                             errors='coerce').max())
+                    if _e - _s <= 0.05:
+                        continue
+                    if 'LAYER_LABEL' in data.columns:
+                        _labs = (data.loc[_idx, 'LAYER_LABEL'].astype(str)
+                                 .str.strip().value_counts())
+                        _lab = str(_labs.index[0]) if len(_labs) else ''
+                    else:
+                        _labs = (data.loc[_idx, 'INTERPRETATION'].astype(str)
+                                 .str.strip().value_counts())
+                        _lab = str(_labs.index[0]) if len(_labs) else ''
+                    if _lab.upper() in ('', 'NAN', 'NONE', 'UNDEFINED',
+                                        'NONRESERVOIR', 'NON-RESERVOIR',
+                                        'DRY', 'TIGHT'):
+                        continue
+                    _segs.append((_s, _e, _lab))
+                if _segs:
+                    _segs.sort(key=lambda _x: _x[0])
+                    merged_segments = _segs
+                    logger.info('R163 图面解释道按层表出框: %d 段', len(_segs))
 
         # 第三步：绘制合并后的段，油气水层从顶到底统一编号
         # NonReservoir段留白不绘制（作为分隔屏障阻止合并，但不绘制任何色块/线）
@@ -8258,7 +8323,13 @@ def _find_gas_columns(gas_data):
     return found_cols
 
 
-if __name__ == "__main__":
+def _run_selftest_main():
+    """【R165】原 ``if __name__ == "__main__":`` 自检/示例块。
+
+    该块原先落在文件中部（GUI 类之前），其中调用的 _any_col / resolve_track_layout
+    等函数定义在它后面，`python logvis.py --selftest` 走到综合图渲染即 NameError。
+    改为函数，在文件末尾统一调用，保证所有定义先就绪。
+    """
     # 构造更有真实地质意义的模拟数据
     test_depth = np.arange(1000, 1200, 0.1)
     n_test = len(test_depth)
@@ -8594,10 +8665,14 @@ def cjk_table_family():
 FLUID_CLASS = {
     'OIL':            ['Oil', 'OIL', 'oil'],
     'GAS':            ['Gas', 'GAS', 'gas'],
-    'OIL_POSSIBLE':   ['OIL_POSSIBLE', 'Poor Oil', 'PoorOil', 'Oil_Water'],
+    'OIL_POSSIBLE':   ['OIL_POSSIBLE', 'Poor Oil', 'PoorOil'],
     'GAS_POSSIBLE':   ['GAS_POSSIBLE', 'Possible Gas'],
     'WATER':          ['Water', 'WATER', 'Water_Bearing', 'Oil-Bearing Water'],
     'DRY':            ['Dry', 'DRY', 'Tight'],
+    # 【R166】跨结论合并层（油+水/油+气/气+水）
+    'OIL_WATER':      ['OIL_WATER', 'Oil_Water', 'OIL-WATER', '油水同层'],
+    'OIL_GAS':        ['OIL_GAS', 'Oil_Gas', 'OIL-GAS', '油气同层'],
+    'GAS_WATER':      ['GAS_WATER', 'Gas_Water', 'GAS-WATER', '气水同层'],
 }
 FLUID_COLOR = {
     'OIL':          '#1a9850',   # 绿
@@ -8606,6 +8681,10 @@ FLUID_COLOR = {
     'GAS_POSSIBLE': '#fc8d59',   # 橙
     'WATER':        '#00a8f8',   # 蓝——取自 symbol/water.png 水层符号主色(用户2026-10-09)
     'DRY':          '#bdbdbd',   # 灰
+    # 【R166】合并层配色=两侧流体色相过渡，保证与单流体区分
+    'OIL_WATER':    '#2aa198',   # 油水同层：青绿偏蓝
+    'OIL_GAS':      '#b5732a',   # 油气同层：橙棕
+    'GAS_WATER':    '#8e6fb0',   # 气水同层：紫
 }
 FLUID_LABEL_CN = {
     'OIL': '油层',
@@ -8615,6 +8694,9 @@ FLUID_LABEL_CN = {
     'WATER': '水层',
     'DRY': '致密/干层',
     'OTHER': '非储层',
+    'OIL_WATER': '油水同层',
+    'OIL_GAS': '油气同层',
+    'GAS_WATER': '气水同层',
 }
 _LOOKUP = {}
 for _k, _v in FLUID_CLASS.items():
@@ -9200,11 +9282,13 @@ TRACK_CONDITIONS = {
     'RES_TRAD':  'has_res_trad',
     'RES_ARRAY': 'has_res_array',
     'GAS':       'has_gas',
+    'CALIB':     'has_calib',
 }
 
 #: 硬编码兜底布局：与 logvis.py 中 quicklook / composite 两处构造逐一对齐。
 #: 仅当模板缺失 track.layout 时使用，保证老模板出图结果完全不变。
-#: 注意：quicklook 含 CALIB（标定道，2026-11-02 加入），不可遗漏。
+#: 注意：quicklook 默认不再含 POR2（PHI_DISP 已在第5道重复绘制）
+#: 与 CALIB（3-SPS-109 无 XRD/XRF/CORE 曲线，空道应舍去）。
 FALLBACK_LAYOUT: dict[str, list] = {
     'qlpt': [
         ('LITHO', 1.2),
@@ -9213,8 +9297,6 @@ FALLBACK_LAYOUT: dict[str, list] = {
         ('POR', 1.0),
         ('DEPTH', 0.30),
         ('SW', 0.6),
-        ('POR2', 0.6),
-        ('CALIB', 0.9),
         ('GAS', 'gas'),
         ('PROFILE', 1.0),
         ('INTERP', 0.42),
@@ -9563,6 +9645,9 @@ def save_static_logvis_layout(well_name: str, output_dir, data, quicklook: bool,
             'has_res_array': bool(_any_col(cols, ['AT10', 'AT20', 'AT30', 'AT60', 'AT90',
                                                   'M2R1', 'AF10'])),
             'has_gas': bool(_any_col(cols, ['TG', 'C1TG', 'GAS', 'TOTAL_GAS'])),
+            'has_calib': bool(_any_col(cols, ['XRD_CAL', 'XRD_DOL', 'XRD_QTZ',
+                                              'XRF_AL', 'CORE_LITH',
+                                              'CALC_LIME_CO2', 'CALC_DOL_CO2'])),
         }
         kind = 'qlpt' if quicklook else 'cmpt'
         tracks = build_tracks(tpl if tpl is not None else load_plot_template(kind),
@@ -10243,8 +10328,7 @@ def load_well_data(well_name: str, out_dir: str = '', source_dir: str = '',
 
     if df is None and las_file and os.path.exists(las_file):
         try:
-            import lasio
-            las = lasio.read(las_file)
+            las = read_las_sanitized(las_file)
             df = las.df().reset_index()
             wd.note = '曲线来自原始 LAS（无解释曲线集）'
         except Exception as e:
@@ -10637,13 +10721,17 @@ class HeaderSectionSpec:
     rows: list = field(default_factory=list)
     align: str = 'label_value'
     bold_rows: list = field(default_factory=list)
+    # 【R165】跨列合并：[(row, col_start, span), ...]，用于表3 把 BOREHOLE RECORD /
+    #   CASING RECORD 两条记录并成一张 6 列表（各跨 3 列、标题居中）。
+    merges: list = field(default_factory=list)
 
     def ncols(self) -> int:
         return max((len(r) for r in (self.rows or [])), default=0)
 
     def to_dict(self) -> dict:
         return {'title': self.title, 'rows': [list(r) for r in (self.rows or [])],
-                'align': self.align, 'bold_rows': list(self.bold_rows or [])}
+                'align': self.align, 'bold_rows': list(self.bold_rows or []),
+                'merges': [list(m) for m in (self.merges or [])]}
 
     @classmethod
     def from_dict(cls, d) -> 'HeaderSectionSpec':
@@ -10654,7 +10742,11 @@ class HeaderSectionSpec:
                          for r in (d.get('rows') or []) if isinstance(r, (list, tuple))],
                    align=str(d.get('align') or 'label_value'),
                    bold_rows=[int(x) for x in (d.get('bold_rows') or [])
-                              if str(x).lstrip('-').isdigit()])
+                              if str(x).lstrip('-').isdigit()],
+                   merges=[[int(m[0]), int(m[1]), int(m[2])]
+                           for m in (d.get('merges') or [])
+                           if isinstance(m, (list, tuple)) and len(m) >= 3
+                           and all(str(v).lstrip('-').isdigit() for v in m[:3])])
 
 
 @dataclass
@@ -10727,7 +10819,55 @@ class HeaderBlockSpec:
             obj.title = obj.title.strip().upper()
             if not obj.subtitle.strip() and obj.scale:
                 obj.subtitle = obj.scale
+            _migrate_quicklook_t3(obj)
         return obj
+
+
+def _migrate_quicklook_t3(block) -> None:
+    """【R165】旧布局的表3 是「BOREHOLE / CASING 两段纵向堆叠」的 3 列表，
+    载入时自动并成一张 6 列表（两段表名各跨 3 列、数据左右并列）。
+
+    只迁移明确是旧形态的表（无 merges、含两段表名、列数 ≤3），
+    已存在的数据行原样带回，人工改过的值不丢。
+    """
+    for sec in (getattr(block, 'sections', []) or []):
+        rows = list(getattr(sec, 'rows', []) or [])
+        if not rows or (getattr(sec, 'merges', []) or []):
+            continue
+        if max((len(r) for r in rows), default=0) > 3:
+            continue
+        idx_bh = idx_cs = -1
+        for i, r in enumerate(rows):
+            head = str(r[0]).strip().upper() if r else ''
+            if head == 'BOREHOLE RECORD' and idx_bh < 0:
+                idx_bh = i
+            elif head == 'CASING RECORD' and idx_cs < 0:
+                idx_cs = i
+        if idx_bh < 0 or idx_cs < 0 or idx_cs < idx_bh:
+            continue
+
+        def _take(i0, i1):
+            out = []
+            for r in rows[i0:i1]:
+                head = str(r[0]).strip().upper() if r else ''
+                if head in ('SIZE(IN)', 'SIZE', 'FROM', 'TO'):
+                    continue
+                cells = [str(x) for x in list(r)] + ['', '', '']
+                out.append(cells[:3])
+            return out
+
+        bh = _take(idx_bh + 1, idx_cs)
+        cs = _take(idx_cs + 1, len(rows))
+        n = max(len(bh), len(cs), 1)
+        bh += [['', '', ''] for _ in range(n - len(bh))]
+        cs += [['', '', ''] for _ in range(n - len(cs))]
+        new_rows = [['BOREHOLE RECORD', '', '', 'CASING RECORD', '', ''],
+                    ['Size(in)', 'From', 'To', 'Size(in)', 'From', 'To']]
+        new_rows += [a + b for a, b in zip(bh, cs)]
+        sec.rows = new_rows
+        sec.align = 'grid'
+        sec.bold_rows = [0, 1]
+        sec.merges = [[0, 0, 3], [0, 3, 3]]
 
 
 @dataclass
@@ -10967,20 +11107,25 @@ def default_header_block(info: dict, kind: str = 'qlpt', well_name: str = '',
                 row.extend([a, b])
             rows.append(row)
         return rows
-    t3 = [['BOREHOLE RECORD', '', ''], ['Size(in)', 'From', 'To']]
-    for row in _wellinfo_rec_rows(flat.get('borehole_record', '')):
-        t3.append([str(row.get('size', '')), str(row.get('from', '')),
-                   str(row.get('to', ''))])
-    t3.append(['CASING RECORD', '', ''])
-    t3.append(['Size(in)', 'From', 'To'])
-    for row in _wellinfo_rec_rows(flat.get('casing_record', '')):
-        t3.append([str(row.get('size', '')), str(row.get('from', '')),
-                   str(row.get('to', ''))])
+    # 【R165】表3 钻头/套管合并成一张表：BOREHOLE | CASING 两个表名各跨 3 列、
+    #   两组 Size/From/To 数据左右并列（原来两段纵向堆叠，表名挤在第一列）。
+    _bh_rows = [[str(r.get('size', '')), str(r.get('from', '')), str(r.get('to', ''))]
+                for r in _wellinfo_rec_rows(flat.get('borehole_record', ''))]
+    _cs_rows = [[str(r.get('size', '')), str(r.get('from', '')), str(r.get('to', ''))]
+                for r in _wellinfo_rec_rows(flat.get('casing_record', ''))]
+    _n_data = max(len(_bh_rows), len(_cs_rows), 1)
+    _bh_rows += [['', '', ''] for _ in range(_n_data - len(_bh_rows))]
+    _cs_rows += [['', '', ''] for _ in range(_n_data - len(_cs_rows))]
+    t3 = [['BOREHOLE RECORD', '', '', 'CASING RECORD', '', ''],
+          ['Size(in)', 'From', 'To', 'Size(in)', 'From', 'To']]
+    for _b, _c in zip(_bh_rows, _cs_rows):
+        t3.append(_b + _c)
     block.sections = [
         HeaderSectionSpec(title='表1  井位信息', rows=_pair_rows(t1, 2)),
         HeaderSectionSpec(title='表2  钻井液 / 测量参数', rows=_pair_rows(t2, 2)),
         HeaderSectionSpec(title='表3  井眼 / 套管记录', rows=t3,
-                          align='grid', bold_rows=[0, 3]),
+                          align='grid', bold_rows=[0, 1],
+                          merges=[[0, 0, 3], [0, 3, 3]]),
     ]
     block.font_size = 5.6
     block.legend_cols = 2
@@ -11838,11 +11983,11 @@ class TrackCanvas(FigureCanvasQTAgg):
         ncols = max(int(sec.ncols()), 1)
         rows = list(sec.rows or [])
         cell_w = max((x1 - x0) / ncols, 1e-6)
-        # 标题条
+        # 标题条：【R165】表名在面板内居中（原左对齐在 x0+0.002）
         title_h = min(0.018, max(y_top - y_bottom, 0.001))
         if sec.title:
-            self.figure.text(x0 + 0.002, y_top - 0.002, str(sec.title),
-                             ha='left', va='top', fontsize=size + 0.5,
+            self.figure.text((x0 + x1) / 2.0, y_top - 0.002, str(sec.title),
+                             ha='center', va='top', fontsize=size + 0.5,
                              weight='bold', color='black')
             if show_border:
                 self.figure.add_artist(Line2D([x0, x1], [y_top - title_h, y_top - title_h],
@@ -11850,37 +11995,83 @@ class TrackCanvas(FigureCanvasQTAgg):
                                               transform=self.figure.transFigure))
         body_top = y_top - title_h
         cell_h = (body_top - y_bottom) / max(max_rows, 1)
+        # 【R165】跨列合并：row → [(起始列, 跨列数)]，用于表3 的 BOREHOLE/CASING 表名
+        merges: dict = {}
+        for item in (getattr(sec, 'merges', []) or []):
+            try:
+                _r, _c, _sp = int(item[0]), int(item[1]), int(item[2])
+            except Exception:
+                continue
+            if _sp > 1 and 0 <= _c < ncols:
+                merges.setdefault(_r, []).append((_c, min(_sp, ncols - _c)))
         for r, row in enumerate(rows):
             bold = r in set(getattr(sec, 'bold_rows', []) or [])
             y = body_top - (r + 0.5) * cell_h
-            for c in range(ncols):
-                val = str(row[c]) if c < len(row) else ''
-                ha = 'left'
-                weight = 'normal'
-                if getattr(sec, 'align', 'label_value') == 'grid':
+            covered: dict = {}
+            for _c, _sp in merges.get(r, []):
+                for _k in range(_c, _c + _sp):
+                    covered[_k] = (_c, _sp)
+            c = 0
+            while c < ncols:
+                if c in covered:
+                    cc, sp = covered[c]
+                else:
+                    cc, sp = c, 1
+                c = cc + sp
+                val = str(row[cc]) if cc < len(row) else ''
+                span_w = cell_w * sp
+                if sp > 1:
+                    # 合并表名：整段居中加粗
+                    ha, weight = 'center', 'bold'
+                elif getattr(sec, 'align', 'label_value') == 'grid':
                     ha = 'center'
                     weight = 'bold' if bold or r == 0 else 'normal'
                 else:
                     # 【R125】字段名靠左，字段值居中；值仍加粗
-                    ha = 'left' if c % 2 == 0 else 'center'
-                    weight = 'bold' if (c % 2 == 1 or bold) else 'normal'
-                max_chars = max(int(cell_w * fig_w * 72 / max(size * 0.53, 1.0)), 3)
-                self.figure.text(x0 + c * cell_w + (0.0015 if ha == 'left' else cell_w / 2),
-                                 y, self._wrap_text(val, max_chars, 2),
-                                 ha=ha, va='center', fontsize=size,
+                    ha = 'left' if cc % 2 == 0 else 'center'
+                    weight = 'bold' if (cc % 2 == 1 or bold) else 'normal'
+                max_chars = max(int(span_w * fig_w * 72 / max(size * 0.53, 1.0)), 3)
+                _lines = self._wrap_text(val, max_chars, 2)
+                # 【R165】两行文字超出单行高时按比例缩字号（下限 0.78×），
+                #   避免像 "Density / Viscosity" 这类长标签压到相邻行
+                _fs = size
+                _nl = str(_lines).count('\n') + 1
+                if _nl > 1 and cell_h > 0:
+                    _need = _nl * size * 1.06 / 72.0
+                    if _need > cell_h:
+                        _fs = max(size * cell_h / _need, size * 0.78)
+                self.figure.text(x0 + cc * cell_w + (0.0015 if ha == 'left' else span_w / 2),
+                                 y, _lines,
+                                 ha=ha, va='center', fontsize=_fs,
                                  weight=weight, color='black', clip_on=False,
                                  linespacing=0.92)
             if show_border:
                 self.figure.add_artist(Line2D([x0, x1], [body_top - (r + 1) * cell_h] * 2,
                                               color='black', linewidth=0.3,
                                               transform=self.figure.transFigure))
-        # 竖向网格
+        # 竖向网格：按行画，跳过被合并掉的列间分隔线（空白区画满网格）
         if show_border:
-            for c in range(1, ncols):
-                xx = x0 + c * cell_w
-                self.figure.add_artist(Line2D([xx, xx], [y_bottom, body_top],
-                                              color='black', linewidth=0.3,
-                                              transform=self.figure.transFigure))
+            n_drawn = min(len(rows), max_rows)
+            for r in range(n_drawn):
+                skip = set()
+                for _c, _sp in merges.get(r, []):
+                    skip.update(range(_c + 1, _c + _sp))
+                ry0 = body_top - (r + 1) * cell_h
+                ry1 = body_top - r * cell_h
+                for c in range(1, ncols):
+                    if c in skip:
+                        continue
+                    xx = x0 + c * cell_w
+                    self.figure.add_artist(Line2D([xx, xx], [ry0, ry1],
+                                                  color='black', linewidth=0.3,
+                                                  transform=self.figure.transFigure))
+            if n_drawn < max_rows:
+                y_lo = body_top - n_drawn * cell_h
+                for c in range(1, ncols):
+                    xx = x0 + c * cell_w
+                    self.figure.add_artist(Line2D([xx, xx], [y_bottom, y_lo],
+                                                  color='black', linewidth=0.3,
+                                                  transform=self.figure.transFigure))
 
     def _draw_header_legend(self, b, x0, y_top, x1, y_bottom, hf, x1_fig, size):
         from matplotlib.lines import Line2D
@@ -12752,23 +12943,37 @@ class TrackCanvas(FigureCanvasQTAgg):
         if not np.isfinite(step) or step <= 0:
             step = 1.0
 
-        def _band(xl, xr, lname, zorder=2):
+        def _band(xl, xr, lname, zorder=2, md_seg=None):
+            """填一条矿物/岩性带。
+
+            【R152】余量带是按“岩性游程”切片传入的（xl/xr 只有该段长度），
+            若仍用整段 md 调 fill_betweenx，就会出现
+            ``'y' has size 1976, but 'x1' has an unequal size of 9``。
+            这里统一用与 xl/xr 等长的深度段 md_seg，长度不一致时按最短截齐。
+            """
             if lname is None or str(lname).strip() == '':
                 return
-            if float(np.nanmax(xr - xl)) < 1e-4:
+            _md = np.asarray(md if md_seg is None else md_seg, dtype=float)
+            _xl = np.asarray(xl, dtype=float)
+            _xr = np.asarray(xr, dtype=float)
+            _n = min(_md.size, _xl.size, _xr.size)
+            if _n == 0:
+                return
+            _md, _xl, _xr = _md[:_n], _xl[:_n], _xr[:_n]
+            if float(np.nanmax(_xr - _xl)) < 1e-4:
                 return
             color = _lith_bg_color(lname)
-            ax.fill_betweenx(md, xl, xr, color=color, alpha=1.0, lw=0,
+            ax.fill_betweenx(_md, _xl, _xr, color=color, alpha=1.0, lw=0,
                              zorder=zorder)
             # 与岩性道/图例共用统一符号；整段一次画，用逐点边界多边形裁切，
             # 保证锯齿边界、符号不越进孔隙度留白，也不逐块重置相位。
             if (draw_lithology_pattern is not None
-                    and float(np.nanmax(xr - xl)) >= 0.012):
+                    and float(np.nanmax(_xr - _xl)) >= 0.012):
                 try:
-                    clip = _lith_clip_path(md, xl, xr, ax)
+                    clip = _lith_clip_path(_md, _xl, _xr, ax)
                     draw_lithology_pattern(
-                        ax, lname, float(md[0]), float(md[-1] + step),
-                        x0=float(np.nanmin(xl)), x1=float(np.nanmax(xr)),
+                        ax, lname, float(_md[0]), float(_md[-1] + step),
+                        x0=float(np.nanmin(_xl)), x1=float(np.nanmax(_xr)),
                         fill_bg=False, zorder=zorder + 1,
                         tile_origin=float(self.top), clip_patch=clip)
                 except Exception:
@@ -12791,7 +12996,8 @@ class TrackCanvas(FigureCanvasQTAgg):
                    and liths[i1 + 1] == li
                    and xRr[i1 + 1] - xLr[i1 + 1] >= 1e-4):
                 i1 += 1
-            _band(xLr[i0:i1 + 1], xRr[i0:i1 + 1], li)
+            _band(xLr[i0:i1 + 1], xRr[i0:i1 + 1], li,
+                  md_seg=md[i0:i1 + 1])
             i0 = i1 + 1
 
     def _draw_interp_track(self, ax):
@@ -14494,6 +14700,18 @@ class LogViewWindow(QMainWindow):
                 row.pop()
             rows.append(row)
         b.sections[index].rows = rows
+        # 【R165】表里增删行列后，越界的跨列合并直接丢弃，避免画出错位网格
+        _ncol = max((len(r) for r in rows), default=0)
+        _keep = []
+        for m in (b.sections[index].merges or []):
+            try:
+                _er, _ec, _esp = int(m[0]), int(m[1]), int(m[2])
+            except Exception:
+                continue
+            if 0 <= _er < len(rows) and 0 <= _ec < _ncol and _esp > 1 \
+                    and _ec + _esp <= _ncol:
+                _keep.append([_er, _ec, _esp])
+        b.sections[index].merges = _keep
 
     def _load_header_section(self, index):
         b = getattr(self, 'header_block', None)
@@ -14634,6 +14852,9 @@ class LogViewWindow(QMainWindow):
             'has_res_array': bool(_any_col(cols, ['AT10', 'AT20', 'AT30', 'AT60', 'AT90',
                                                   'M2R1', 'AF10'])),
             'has_gas': bool(_any_col(cols, ['TG', 'C1TG', 'GAS', 'TOTAL_GAS'])),
+            'has_calib': bool(_any_col(cols, ['XRD_CAL', 'XRD_DOL', 'XRD_QTZ',
+                                              'XRF_AL', 'CORE_LITH',
+                                              'CALC_LIME_CO2', 'CALC_DOL_CO2'])),
         }
         fam_map = {it.column: it.family for it in self.catalog}
         if tpl:
@@ -14852,8 +15073,7 @@ class LogViewWindow(QMainWindow):
                                 % os.path.basename(path))
             return []
         try:
-            import lasio
-            las = lasio.read(path)
+            las = read_las_sanitized(path)
         except Exception as e:
             self.status.setText('LAS 读取失败：%s（%s）' % (os.path.basename(path), e))
             return []
@@ -14865,8 +15085,7 @@ class LogViewWindow(QMainWindow):
         import numpy as np
         try:
             import pandas as pd
-            import lasio
-            las = lasio.read(path)
+            las = read_las_sanitized(path)
             df = las.df().reset_index()
         except Exception as e:
             self.status.setText('LAS 读取失败：%s（%s）' % (os.path.basename(path), e))
@@ -15658,9 +15877,7 @@ class LogViewWindow(QMainWindow):
 # 辅助
 # --------------------------------------------------------------------------
 
-def _any_col(cols: list[str], names: list[str]) -> bool:
-    upper = {str(c).upper() for c in cols}
-    return any(n.upper() in upper for n in names)
+# 【R165】_any_col 已提前定义在 _ql_rotated_header 之前（见文件上部），此处不再重复。
 
 
 def _ad_hoc_curve_item(column: str) -> CurveItem | None:
@@ -15712,6 +15929,781 @@ def open_logview(master, well_name: str, out_dir: str = '', source_dir: str = ''
     win.raise_()
     win.activateWindow()
     return win
+
+
+
+# =============================================================================
+# 【R166 2026-12-03】处理成果统一可视化入口
+#   目标：电成像 / 核磁 / 声成像的处理模块只产数据（CSV/JSON/NPY），
+#         所有图形统一由 logvis 生成，避免各模块自带 plt.* 造成版式分叉。
+#   提供：
+#     visualize_nmr_spectrum        T2 谱随深度伪彩 + 单深度柱状图（谱图显示）
+#     visualize_nmr_1d_chart        一维核磁解释图版（多道深度剖面）
+#     visualize_nmr_2d_chart        二维核磁解释图版（交会/矩阵谱）
+#     visualize_nmr_results         核磁全套出图（兼容旧 PNG 文件名）
+#     visualize_fmi_results         电成像图/孔隙度/孔缝计数/样本对照
+#     visualize_acoustic_image      声成像幅度+传播时间双通道图
+#   说明：本块只做展示，不做任何反演/计算；所有科普性标注沿用处理模块报告口径
+#   （T1/D 为经验模拟、二维矩阵需实测 T1-T2 或 D-T2 数据）。
+# =============================================================================
+
+
+_NMPT_DEFAULTS = {
+    'figure': {'dpi': 200, 'spectrum_figsize': [16, 8], 'depth_figsize': [12, 10],
+               'chart_track_width': 2.6, 'depth_major': 50.0, 'depth_minor': 10.0},
+    'colors': {'spectrum': 'viridis', 't2lm': '#1f77b4', 'porosity': '#2ca02c',
+               'cbw': '#1f77b4', 'bvi': '#2ca02c', 'ffi': '#d62728',
+               'perm_sdr': '#d62728', 'perm_coates': '#ff7f0e',
+               'pore_throat': '#9467bd', 'crossplot': 'jet', 'matrix': 'jet'},
+    'fluid_refs': {'water_t1_t2': 1.0, 'oil_t1_t2': 1.8, 'gas_t1_t2': 2.5},
+    'intervals': [
+        {'label': '0.3-1 ms', 'color': 'black'},
+        {'label': '1-10 ms', 'color': 'red'},
+        {'label': '10-33 ms', 'color': 'darkgreen'},
+        {'label': '33-100 ms', 'color': 'blue'},
+        {'label': '100-300 ms', 'color': 'lightblue'},
+        {'label': '300-1000 ms', 'color': 'purple'},
+        {'label': '1000-3000 ms', 'color': 'yellow'},
+    ],
+}
+
+
+def _nmpt():
+    """核磁图版（templates/nmpt.json），缺失/损坏时用内置默认；mtime 自动重载。"""
+    tpl = load_plot_template('nmpt') or {}
+    out = dict(_NMPT_DEFAULTS)
+    for k, v in tpl.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = dict(out[k], **v)
+        else:
+            out[k] = v
+    return out
+
+
+def _proc_dpi(dpi=200):
+    try:
+        return max(72, int(dpi))
+    except Exception:
+        return 200
+
+
+def _proc_dir(output_dir):
+    d = str(output_dir or 'output')
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _proc_save(fig, path, dpi=200):
+    """统一保存并关闭 figure，返回绝对路径字符串。"""
+    fig.savefig(str(path), dpi=_proc_dpi(dpi), bbox_inches='tight')
+    plt.close(fig)
+    return os.path.abspath(str(path))
+
+
+def _proc_setup():
+    try:
+        setup_chinese_font()
+    except Exception:
+        pass
+
+
+def _proc_depth_axis(ax, depth, ylabel='深度 (m)', major=None, minor=None):
+    """测井深度轴：向下增大 + 主/次刻度，供所有解释图版共用。"""
+    d = np.asarray(depth, dtype=float)
+    d = d[np.isfinite(d)]
+    if d.size == 0:
+        return
+    if major is None or minor is None:
+        _nf = _nmpt()['figure']
+        major = float(_nf.get('depth_major', 50.0))
+        minor = float(_nf.get('depth_minor', 10.0))
+    ax.set_ylabel(ylabel)
+    ax.set_ylim(float(d.min()), float(d.max()))
+    ax.invert_yaxis()
+    try:
+        lo = float(np.floor(d.min()))
+        hi = float(np.ceil(d.max()))
+        if major > 0:
+            step_major = major if hi - lo > major else max((hi - lo) / 5.0, 1.0)
+            step_minor = minor if hi - lo > minor else step_major / 5.0
+            ax.set_yticks(np.arange(lo, hi + step_major, step_major))
+            ax.set_yticks(np.arange(lo, hi + step_minor, step_minor), minor=True)
+    except Exception:
+        pass
+    ax.grid(True, alpha=0.3)
+
+
+def _proc_valid(*arrays):
+    """按元素同步剔除 NaN/Inf/非正（对二维矩阵只取一维掩码）。"""
+    arrs = [np.asarray(a, dtype=float) for a in arrays]
+    n = min(len(a) for a in arrs)
+    mask = np.ones(n, dtype=bool)
+    for a in arrs:
+        v = a[:n]
+        if v.ndim > 1:
+            v = np.nanmean(v, axis=tuple(range(1, v.ndim)))
+        mask &= np.isfinite(v)
+    return mask, arrs
+
+
+def visualize_nmr_spectrum(depth, t2_centers, t2_spectra, well_name='NMR',
+                           output_dir='output', target_depth=None, dpi=200):
+    """【R166】核磁 T2 谱图：左侧深度-弛豫时间伪彩，右侧指定深度的 bin 谱。
+
+    输入 t2_spectra 形状 (n_depth, n_bin)，与 t2_centers(ms)、depth 对应。
+    输出 <well_name>_t2_spectra_depth.png，文件名与 R150 前兼容。
+    """
+    d = np.asarray(depth, dtype=float)
+    c = np.asarray(t2_centers, dtype=float)
+    s = np.asarray(t2_spectra, dtype=float)
+    if d.size == 0 or c.size == 0 or s.size == 0:
+        logger.warning('核磁谱图输入为空，跳过：%s', well_name)
+        return None
+    _proc_setup()
+    s = np.clip(s, 0, None)
+    vmax = float(np.max(s)) if np.max(s) > 0 else 1.0
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=tuple(_nmpt()['figure']['spectrum_figsize']),
+        gridspec_kw={'width_ratios': [1.25, 1]})
+    try:
+        pc = ax1.pcolormesh(c, d, s, cmap=plt.get_cmap(_nmpt()['colors']['spectrum']),
+                            norm=matplotlib.colors.LogNorm(
+                                vmin=max(vmax * 1e-5, 1e-10), vmax=vmax),
+                            shading='auto')
+        ax1.set_xscale('log')
+        ax1.set_xlim(float(np.min(c)), float(np.max(c)))
+        ax1.set_xlabel('T2 弛豫时间 (ms)')
+        ax1.set_title('%s - T2 谱随深度分布' % well_name)
+        _proc_depth_axis(ax1, d)
+        fig.colorbar(pc, ax=ax1, label='信号幅度 (a.u.)')
+
+        if target_depth is None:
+            target_depth = d[len(d) // 2]
+        idx = int(np.argmin(np.abs(d - float(target_depth))))
+        idx = int(np.clip(idx, 0, s.shape[0] - 1))
+        widths = np.diff(np.log10(c))
+        width = (widths[0] * np.log(10) * c * 0.8) if widths.size else (0.1 * c)
+        ax2.bar(c, s[idx], width=width, color='#2b7bba', edgecolor='none')
+        ax2.set_xscale('log')
+        ax2.set_xlabel('T2 弛豫时间 (ms)')
+        ax2.set_ylabel('信号幅度 (a.u.)')
+        ax2.set_title('T2 谱 (深度 %.2f m)' % float(d[idx]))
+        ax2.grid(True, which='both', ls='--', c='0.7')
+    except Exception as exc:
+        plt.close(fig)
+        logger.warning('核磁谱图绘制失败：%s', exc)
+        return None
+    fig.tight_layout()
+    out = os.path.join(_proc_dir(output_dir), '%s_t2_spectra_depth.png' % well_name)
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_nmr_1d_chart(depth, t2_values=None, porosity=None,
+                           clay_bound=None, bvi=None, ffi=None,
+                           permeability_sdr=None, permeability_coates=None,
+                           pore_throat=None, t2_cutoff=None,
+                           well_name='NMR', output_dir='output', dpi=180):
+    """【R166】一维核磁解释图版：T2LM / TCMR / CBW-BVI-FFI / 渗透率 / 孔喉。
+
+    输出 <well_name>_nmr_1d_chart.png；缺失的量自动跳过对应道。
+    """
+    d = np.asarray(depth, dtype=float)
+    if d.size == 0:
+        return None
+    _proc_setup()
+    series = [
+        ('T2LM (ms)', t2_values, _nmpt()['colors']['t2lm'], True),
+        ('TCMR', porosity, _nmpt()['colors']['porosity'], False),
+        ('CBW/BVI/FFI', None, '#7f7f7f', False),
+        ('渗透率 (mD)', permeability_sdr, _nmpt()['colors']['perm_sdr'], True),
+        ('孔喉 (um)', pore_throat, _nmpt()['colors']['pore_throat'], True),
+    ]
+    avail = [0, 1, 3, 4] if bvi is not None and ffi is not None else [0, 1, 3, 4]
+    avail = [i for i in avail if series[i][1] is not None]
+    if bvi is not None and ffi is not None:
+        avail.insert(2, 2)
+    if not avail:
+        return None
+    fig, axes = plt.subplots(1, len(avail), figsize=(2.6 * len(avail) + 2, 10),
+                             sharey=True)
+    if len(avail) == 1:
+        axes = [axes]
+    for ax, si in zip(np.atleast_1d(axes), avail):
+        title, vals, color, is_log = series[si]
+        if si == 2:
+            cb = np.nan_to_num(np.asarray(clay_bound, dtype=float))
+            bv = np.nan_to_num(np.asarray(bvi, dtype=float))
+            ff = np.nan_to_num(np.asarray(ffi, dtype=float))
+            left = np.zeros_like(d, dtype=float)
+            for part, col, lab in ((cb, _nmpt()['colors']['cbw'], 'CBW'),
+                                   (bv, _nmpt()['colors']['bvi'], 'BVI'),
+                                   (ff, _nmpt()['colors']['ffi'], 'FFI')):
+                ax.fill_betweenx(d, left, left + part, color=col, alpha=0.55, label=lab)
+                left = left + part
+            ax.plot(left, d, 'k', lw=1.2, label='总孔隙度')
+            if t2_cutoff is not None:
+                ax.text(0.02, 0.01, 'T2 cutoff = %s ms' % t2_cutoff,
+                        transform=ax.transAxes, fontsize=8, color='#444444')
+            ax.legend(loc='upper right', fontsize=7)
+            ax.set_xlim(left=0)
+        else:
+            v = np.asarray(vals, dtype=float)
+            ax.plot(v, d, color=color, lw=1.2)
+            if is_log:
+                ax.set_xscale('log')
+            if title.startswith('渗透率') and permeability_coates is not None:
+                ax.plot(np.asarray(permeability_coates, dtype=float), d,
+                        color=_nmpt()['colors']['perm_coates'], lw=1.0, ls='--', label='Coates')
+                ax.legend(loc='upper right', fontsize=7)
+        if title.startswith('T2LM') and t2_cutoff:
+            ax.axvline(float(t2_cutoff), color='k', ls=':', lw=1)
+        ax.set_title(title, fontsize=10)
+        ax.set_xlabel(title, fontsize=8)
+        _proc_depth_axis(ax, d, major=0, minor=0)
+    fig.suptitle('%s - 一维核磁解释图版' % well_name, fontsize=13)
+    fig.tight_layout()
+    out = os.path.join(_proc_dir(output_dir), '%s_nmr_1d_chart.png' % well_name)
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_nmr_2d_chart(depth, t2_values=None, t1_values=None, d_values=None,
+                           bvi=None, ffi=None, porosity=None,
+                           permeability_sdr=None, permeability_coates=None,
+                           pore_throat=None, t1_t2_matrix=None, t1_axis=None,
+                           d_t2_matrix=None, d_axis=None,
+                           well_name='NMR', output_dir='output', dpi=180):
+    """【R166】二维核磁解释图版：T1/T2、D-T2、BVI-FFI、phi-k、T2-孔喉。
+
+    若传入实测 T1-T2 或 D-T2 二维矩阵（形状 (n_axis, n_t2)），追加真二维
+    弛豫时间分布面板；否则用逐深度标量交会并标明 T1/D 为经验模拟。
+    输出 <well_name>_nmr_2d_chart.png。
+    """
+    _proc_setup()
+    panels = []
+    if t2_values is not None and t1_values is not None:
+        panels.append(('T1/T2 vs T2', np.asarray(t2_values, dtype=float),
+                       np.asarray(t1_values, dtype=float) /
+                       np.where(np.asarray(t2_values, dtype=float) > 0,
+                                np.asarray(t2_values, dtype=float), np.nan),
+                       'T2 (ms)', 'T1/T2',
+                       _nmpt()['colors']['crossplot'], True))
+    if t2_values is not None and d_values is not None:
+        panels.append(('D vs T2', np.asarray(t2_values, dtype=float),
+                       np.asarray(d_values, dtype=float),
+                       'T2 (ms)', 'D (m2/s)', 'viridis', True))
+    if bvi is not None and ffi is not None:
+        panels.append(('FFI vs BVI', np.asarray(bvi, dtype=float),
+                       np.asarray(ffi, dtype=float),
+                       'BVI', 'FFI', 'viridis', False))
+    if porosity is not None and permeability_sdr is not None:
+        panels.append(('K vs phi', np.asarray(porosity, dtype=float),
+                       np.asarray(permeability_sdr, dtype=float),
+                       '孔隙度', 'K_SDR (mD)', 'plasma', True))
+    if porosity is not None and permeability_coates is not None:
+        panels.append(('K_Coates vs phi', np.asarray(porosity, dtype=float),
+                       np.asarray(permeability_coates, dtype=float),
+                       '孔隙度', 'K_Coates (mD)', 'plasma', True))
+    if t2_values is not None and pore_throat is not None:
+        panels.append(('孔喉 vs T2LM', np.asarray(t2_values, dtype=float),
+                       np.asarray(pore_throat, dtype=float),
+                       'T2LM (ms)', '孔喉半径 (um)', 'cividis', True))
+    matrix = None
+    if t1_t2_matrix is not None and t1_axis is not None:
+        matrix = (np.asarray(t1_t2_matrix, dtype=float), np.asarray(t1_axis, dtype=float),
+                  'T1-T2 二维谱', 'T1 (ms)')
+    elif d_t2_matrix is not None and d_axis is not None:
+        matrix = (np.asarray(d_t2_matrix, dtype=float), np.asarray(d_axis, dtype=float),
+                  'D-T2 二维谱', 'D (m2/s)')
+    n = len(panels) + (1 if matrix is not None else 0)
+    if n == 0:
+        return None
+    cols = 3 if n >= 4 else 2
+    rows = int(np.ceil(n / float(cols)))
+    fig, axes = plt.subplots(rows, cols, figsize=(5.0 * cols, 4.4 * rows))
+    axes = np.atleast_1d(axes).ravel()
+    for ax in axes:
+        ax.axis('off')
+    for ax, (title, x, y, xlab, ylab, cmap, ylog) in zip(axes, panels):
+        m, _ = _proc_valid(x, y)
+        if not m.any():
+            continue
+        sc = ax.scatter(x[:len(m)][m], y[:len(m)][m],
+                        c=np.arange(int(m.sum())), cmap=cmap, s=12, alpha=0.65)
+        ax.set_xscale('log')
+        if ylog:
+            ax.set_yscale('log')
+        ax.set_xlabel(xlab)
+        ax.set_ylabel(ylab)
+        ax.set_title(title, fontsize=10)
+        ax.grid(True, alpha=0.25)
+        fig.colorbar(sc, ax=ax, label='深度序号')
+    if matrix is not None:
+        ax = axes[len(panels)]
+        mat, axis_vals, title, ylab = matrix
+        mat = np.clip(mat, 0, None)
+        vmax = float(np.max(mat)) if np.max(mat) > 0 else 1.0
+        with np.errstate(divide='ignore', invalid='ignore'):
+            norm = matplotlib.colors.LogNorm(vmin=max(vmax * 1e-5, 1e-10), vmax=vmax)
+        pc = ax.pcolormesh(t2_values if t2_values is not None else
+                           np.arange(mat.shape[1]), axis_vals, mat,
+                           cmap=_nmpt()['colors']['matrix'], norm=norm, shading='auto')
+        ax.set_xscale('log')
+        ax.set_xlabel('T2 (ms)')
+        ax.set_ylabel(ylab)
+        ax.set_title(title + '（实测矩阵）', fontsize=10)
+        fig.colorbar(pc, ax=ax, label='幅度')
+    fig.suptitle('%s - 二维核磁解释图版（T1/D 未实测时为经验模拟）' % well_name,
+                 fontsize=13)
+    fig.tight_layout()
+    out = os.path.join(_proc_dir(output_dir), '%s_nmr_2d_chart.png' % well_name)
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_nmr_results(depth, t2_centers, t2_spectra, well_name='NMR',
+                          output_dir='output', t1_values=None, d_values=None,
+                          t2_values=None, interval_porosities=None, porosity=None,
+                          clay_bound=None, bvi=None, ffi=None,
+                          permeability_sdr=None, permeability_coates=None,
+                          pore_throat=None, t2_cutoff=None,
+                          t1_t2_matrix=None, t1_axis=None,
+                          d_t2_matrix=None, d_axis=None, dpi=200,
+                          make_pdf=True):
+    """【R166】核磁全套可视化总入口（处理模块唯一需要调用的绘图函数）。
+
+    产出：兼容旧文件名的 7 张 PNG + 一维/二维解释图版 + 合并 PDF。
+    返回生成的 PNG/PDF 绝对路径列表；单项失败只记 warning，不影响其它图。
+    """
+    d = np.asarray(depth, dtype=float)
+    out_dir = _proc_dir(output_dir)
+    made = []
+
+    def _add(fn, *args, **kwargs):
+        try:
+            p = fn(*args, **kwargs)
+            if p:
+                made.append(p)
+        except Exception as exc:
+            logger.warning('核磁图版 %s 生成失败：%s', getattr(fn, '__name__', fn), exc)
+
+    _add(visualize_nmr_spectrum, d, t2_centers, t2_spectra, well_name, out_dir,
+         dpi=dpi)
+    _add(visualize_nmr_t1t2_section, t1_values, t2_values, d, well_name, out_dir, dpi=dpi)
+    _add(visualize_nmr_t2d_section, t2_values, d_values, d, well_name, out_dir, dpi=dpi)
+    _add(visualize_nmr_porosity_stack, d, interval_porosities, well_name, out_dir, dpi=dpi)
+    _add(visualize_nmr_fluid_volumes, d, clay_bound, bvi, ffi, well_name, out_dir, dpi=dpi)
+    _add(visualize_nmr_permeability, d, permeability_sdr, permeability_coates,
+         well_name, out_dir, dpi=dpi)
+    _add(visualize_nmr_interval_porosity, d, interval_porosities, well_name, out_dir, dpi=dpi)
+    _add(visualize_nmr_1d_chart, d, t2_values=t2_values, porosity=porosity,
+         clay_bound=clay_bound, bvi=bvi, ffi=ffi,
+         permeability_sdr=permeability_sdr, permeability_coates=permeability_coates,
+         pore_throat=pore_throat, t2_cutoff=t2_cutoff,
+         well_name=well_name, output_dir=out_dir, dpi=dpi)
+    _add(visualize_nmr_2d_chart, d, t2_values=t2_values, t1_values=t1_values,
+         d_values=d_values, bvi=bvi, ffi=ffi, porosity=porosity,
+         permeability_sdr=permeability_sdr, permeability_coates=permeability_coates,
+         pore_throat=pore_throat, t1_t2_matrix=t1_t2_matrix, t1_axis=t1_axis,
+         d_t2_matrix=d_t2_matrix, d_axis=d_axis,
+         well_name=well_name, output_dir=out_dir, dpi=dpi)
+
+    if make_pdf and made:
+        try:
+            from PIL import Image as _PILImage
+            imgs = [_PILImage.open(p).convert('RGB') for p in made
+                    if str(p).lower().endswith('.png')]
+            if imgs:
+                pdf = os.path.join(out_dir, '%s_nmr_charts.pdf' % well_name)
+                imgs[0].save(pdf, 'PDF', resolution=float(dpi),
+                             save_all=True, append_images=imgs[1:])
+                made.append(os.path.abspath(pdf))
+        except Exception as exc:
+            logger.warning('核磁图版 PDF 合并失败：%s', exc)
+    return made
+
+
+def visualize_nmr_t1t2_section(t1_values, t2_values, depth, well_name='NMR',
+                               output_dir='output', dpi=200):
+    """T1/T2 比值的 T2-深度剖面（兼容 <well>_t1_t2_crossplot.png）。"""
+    t1 = np.asarray(t1_values, dtype=float)
+    t2 = np.asarray(t2_values, dtype=float)
+    d = np.asarray(depth, dtype=float)
+    mask, _ = _proc_valid(t1, t2, d)
+    mask &= (t2[:len(mask)] > 0)
+    if not mask.any():
+        return None
+    _proc_setup()
+    fig, ax = plt.subplots(figsize=(12, 10))
+    ratio = (t1 / np.where(t2 > 0, t2, np.nan))[:len(mask)][mask]
+    sc = ax.scatter(t2[:len(mask)][mask], d[:len(mask)][mask], c=ratio,
+                    cmap='jet', alpha=0.5, s=20)
+    fig.colorbar(sc, ax=ax, label='T1/T2 比值')
+    xlo = max(0.1, float(np.min(t2[:len(mask)][mask])) * 0.9)
+    xhi = float(np.max(t2[:len(mask)][mask])) * 1.1
+    ylo = float(np.min(d[:len(mask)][mask]))
+    yhi = float(np.max(d[:len(mask)][mask]))
+    ax.plot([xlo, xhi], [ylo, ylo], 'b--',
+            label='水线 T1/T2≈%s' % _nmpt()['fluid_refs'].get('water_t1_t2', 1.0))
+    ax.plot([xlo, xhi], [ylo + (yhi - ylo) * 0.3, ylo + (yhi - ylo) * 0.3],
+            'g--', label='油线 T1/T2≈%s' % _nmpt()['fluid_refs'].get('oil_t1_t2', 1.8))
+    ax.plot([xlo, xhi], [ylo + (yhi - ylo) * 0.6, ylo + (yhi - ylo) * 0.6],
+            'r--', label='气线 T1/T2≈%s' % _nmpt()['fluid_refs'].get('gas_t1_t2', 2.5))
+    ax.set_xscale('log')
+    ax.set_xlim(xlo, xhi)
+    ax.set_xlabel('T2 (ms)')
+    ax.set_title('%s - T1/T2 交汇剖面（深度）' % well_name)
+    _proc_depth_axis(ax, d[:len(mask)][mask])
+    ax.legend(loc='upper right', fontsize=8)
+    fig.tight_layout()
+    out = os.path.join(_proc_dir(output_dir), '%s_t1_t2_crossplot.png' % well_name)
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_nmr_t2d_section(t2_values, d_values, depth, well_name='NMR',
+                              output_dir='output', dpi=200):
+    """D 着色的 T2-深度剖面（兼容 <well>_t2_d_crossplot.png）。"""
+    t2 = np.asarray(t2_values, dtype=float)
+    dv = np.asarray(d_values, dtype=float)
+    dd = np.asarray(depth, dtype=float)
+    mask, _ = _proc_valid(t2, dv, dd)
+    mask &= (t2[:len(mask)] > 0)
+    if not mask.any():
+        return None
+    _proc_setup()
+    fig, ax = plt.subplots(figsize=(12, 10))
+    sc = ax.scatter(t2[:len(mask)][mask], dd[:len(mask)][mask],
+                    c=dv[:len(mask)][mask], cmap='jet', alpha=0.5, s=20)
+    fig.colorbar(sc, ax=ax, label='D (m2/s)')
+    xlo = max(0.1, float(np.min(t2[:len(mask)][mask])) * 0.9)
+    xhi = float(np.max(t2[:len(mask)][mask])) * 1.1
+    ax.set_xscale('log')
+    ax.set_xlim(xlo, xhi)
+    ax.set_xlabel('T2 (ms)')
+    ax.set_title('%s - T2/D 交汇剖面（D 为经验模拟）' % well_name)
+    _proc_depth_axis(ax, dd[:len(mask)][mask])
+    fig.tight_layout()
+    out = os.path.join(_proc_dir(output_dir), '%s_t2_d_crossplot.png' % well_name)
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_nmr_porosity_stack(depth, interval_porosities, well_name='NMR',
+                                 output_dir='output', dpi=200):
+    """7 个 T2 区间孔隙度随深度堆叠图（兼容 <well>_porosity_stack.png）。"""
+    d = np.asarray(depth, dtype=float)
+    if d.size == 0 or interval_porosities is None or len(interval_porosities) == 0:
+        return None
+    _proc_setup()
+    _iv = _nmpt()['intervals']
+    colors = [v.get('color', 'gray') for v in _iv]
+    labels = [v.get('label', '') for v in _iv]
+    fig, ax = plt.subplots(figsize=(12, 10))
+    left = np.zeros_like(d, dtype=float)
+    for i in range(min(len(interval_porosities), len(colors))):
+        part = np.nan_to_num(np.asarray(interval_porosities[i], dtype=float))
+        ax.fill_betweenx(d, left, left + part, color=colors[i], alpha=0.5,
+                         label=labels[i])
+        left = left + part
+    ax.plot(left, d, 'k', lw=2, label='总孔隙度')
+    ax.set_xlim(0, max(float(np.max(left)) * 1.1, 1e-6))
+    ax.set_xlabel('孔隙度')
+    ax.set_title('%s - T2 区间孔隙度堆叠图' % well_name)
+    _proc_depth_axis(ax, d)
+    ax.legend(loc='upper right', fontsize=8)
+    fig.tight_layout()
+    out = os.path.join(_proc_dir(output_dir), '%s_porosity_stack.png' % well_name)
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_nmr_fluid_volumes(depth, clay_bound, bvi, ffi, well_name='NMR',
+                                output_dir='output', dpi=200):
+    """CBW/BVI/FFI 三类流体体积堆叠图（兼容 <well>_fluid_volumes.png）。"""
+    d = np.asarray(depth, dtype=float)
+    parts = [np.asarray(a, dtype=float) if a is not None else np.zeros_like(d)
+             for a in (clay_bound, bvi, ffi)]
+    if d.size == 0:
+        return None
+    _proc_setup()
+    fig, ax = plt.subplots(figsize=(12, 10))
+    left = np.zeros_like(d, dtype=float)
+    for part, col, lab in zip(parts, [_nmpt()['colors']['cbw'],
+                                  _nmpt()['colors']['bvi'],
+                                  _nmpt()['colors']['ffi']],
+                              ['CBW 黏土束缚水', 'BVI 毛管束缚水', 'FFI 可动流体']):
+        ax.fill_betweenx(d, left, left + np.nan_to_num(part),
+                         color=col, alpha=0.5, label=lab)
+        left = left + np.nan_to_num(part)
+    ax.plot(left, d, 'k', lw=2, label='总流体')
+    ax.set_xlim(0, max(float(np.max(left)) * 1.1, 1e-6))
+    ax.set_xlabel('流体体积')
+    ax.set_title('%s - 核磁流体体积随深度变化' % well_name)
+    _proc_depth_axis(ax, d)
+    ax.legend(loc='upper right', fontsize=8)
+    fig.tight_layout()
+    out = os.path.join(_proc_dir(output_dir), '%s_fluid_volumes.png' % well_name)
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_nmr_permeability(depth, permeability_sdr, permeability_coates,
+                               well_name='NMR', output_dir='output', dpi=200):
+    """SDR/Coates 渗透率深度曲线（兼容 <well>_permeability_depth.png）。"""
+    d = np.asarray(depth, dtype=float)
+    if d.size == 0:
+        return None
+    _proc_setup()
+    fig, ax = plt.subplots(figsize=(12, 10))
+    if permeability_sdr is not None:
+        ax.plot(np.asarray(permeability_sdr, dtype=float), d, 'b', lw=1.5,
+                label='K_SDR')
+    if permeability_coates is not None:
+        ax.plot(np.asarray(permeability_coates, dtype=float), d, 'r', lw=1.5,
+                label='K_Coates')
+    ax.set_xscale('log')
+    ax.set_xlabel('渗透率 (mD)')
+    ax.set_title('%s - 核磁渗透率随深度变化' % well_name)
+    _proc_depth_axis(ax, d)
+    ax.legend(loc='upper right', fontsize=8)
+    fig.tight_layout()
+    out = os.path.join(_proc_dir(output_dir), '%s_permeability_depth.png' % well_name)
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_nmr_interval_porosity(depth, interval_porosities, well_name='NMR',
+                                    output_dir='output', dpi=200):
+    """100-300 ms 自由流体区间孔隙度深度曲线（兼容旧文件名）。
+
+    R166 修正：旧版标题写 100-1000ms 却取索引 4（实际 100-300 ms），
+    这里按区间定义取索引 4 并如实标注；若需 300-1000 ms 请用索引 5。
+    """
+    d = np.asarray(depth, dtype=float)
+    if d.size == 0 or interval_porosities is None or len(interval_porosities) < 5:
+        return None
+    _proc_setup()
+    v = np.nan_to_num(np.asarray(interval_porosities[4], dtype=float))
+    fig, ax = plt.subplots(figsize=(12, 10))
+    ax.plot(v, d, 'green', lw=1.5, label='100-300ms 孔隙度')
+    ax.set_xlim(0, max(float(np.max(v)) * 1.1, 1e-6))
+    ax.set_xlabel('孔隙度')
+    ax.set_title('%s - 100-300ms 区间孔隙度随深度变化' % well_name)
+    _proc_depth_axis(ax, d)
+    ax.legend(loc='upper right', fontsize=8)
+    fig.tight_layout()
+    out = os.path.join(_proc_dir(output_dir), '%s_porosity_100_1000.png' % well_name)
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_fmi_results(results, output_dir='output', samples=None,
+                          color_img=None, dpi=180):
+    """【R166】电成像成果图：孔隙度、孔缝计数、代表深度原图/二值对照。
+
+    samples: 可选 [(深度, 原图 ndarray, 二值图 ndarray, 孔隙度), ...]
+    output_dir/visualization 下文件名与 R150 保持一致。
+    """
+    r = results or {}
+    d = np.asarray(r.get('depth', []), dtype=float)
+    viz = os.path.join(_proc_dir(output_dir), 'visualization')
+    os.makedirs(viz, exist_ok=True)
+    made = []
+    _proc_setup()
+    if d.size:
+        if r.get('porosity') is not None:
+            fig, ax = plt.subplots(figsize=(10, 12))
+            ax.plot(np.asarray(r['porosity'], dtype=float), d, color='#1f77b4')
+            ax.set_xlabel('Porosity')
+            ax.set_title('孔隙度随深度变化（电成像）')
+            _proc_depth_axis(ax, d)
+            fig.tight_layout()
+            made.append(_proc_save(fig, os.path.join(viz, 'porosity_depth.png'), dpi))
+        if r.get('pore_count') is not None or r.get('fracture_count') is not None:
+            fig, ax = plt.subplots(figsize=(10, 12))
+            if r.get('pore_count') is not None:
+                ax.plot(np.asarray(r['pore_count'], dtype=float), d, label='溶孔')
+            if r.get('fracture_count') is not None:
+                ax.plot(np.asarray(r['fracture_count'], dtype=float), d, label='裂缝')
+            ax.set_xlabel('Count')
+            ax.set_title('溶孔/裂缝计数随深度变化')
+            _proc_depth_axis(ax, d)
+            ax.legend(loc='upper right', fontsize=8)
+            fig.tight_layout()
+            made.append(_proc_save(fig, os.path.join(viz, 'pore_fracture_count.png'), dpi))
+        for i, (dep, img, binary, poro) in enumerate(samples or []):
+            fig, axes = plt.subplots(1, 2, figsize=(15, 5))
+            axes[0].imshow(np.asarray(img), cmap='gray', vmin=0, vmax=1)
+            axes[0].set_title('原始电阻率成像 (深度 %.2f m)' % float(dep))
+            axes[1].imshow(np.asarray(binary), cmap='binary')
+            axes[1].set_title('孔缝识别 (孔隙度 %.4f)' % float(poro))
+            for ax in axes:
+                ax.set_xticks([])
+                ax.set_yticks([])
+            fig.tight_layout()
+            made.append(_proc_save(
+                fig, os.path.join(viz, 'sample_%d_depth_%.2f.png' % (i, float(dep))), dpi))
+    if color_img is not None:
+        out_img = os.path.join(viz, 'processed_image.png')
+        try:
+            import cv2
+            cv2.imwrite(out_img, np.asarray(color_img))
+            made.append(os.path.abspath(out_img))
+        except Exception as exc:
+            logger.warning('电成像标注图导出失败：%s', exc)
+    return made
+
+
+def visualize_electrical_image(image, depth, dip=None, dip_az=None,
+                               breakout_flag=None, well_name='FMI',
+                               output_dir='output', dpi=160):
+    """【R166】电成像归一化图 + 倾角方位拾取 + 崩落标记（统一走 logvis）。"""
+    img = np.asarray(image)
+    if img.ndim != 2 or img.size == 0:
+        return None
+    _proc_setup()
+    fig, ax = plt.subplots(figsize=(14, 9))
+    ax.imshow(img, aspect='auto', cmap='gray', vmin=0, vmax=1)
+    ok = np.isfinite(np.asarray(dip, dtype=float)) if dip is not None else np.zeros(img.shape[0], bool)
+    if ok.any():
+        ax.scatter(np.where(ok)[0], np.asarray(dip)[ok],
+                   c=np.asarray(dip_az)[ok], cmap='hsv', s=8, label='倾角/方位')
+    bo = np.asarray(breakout_flag, dtype=bool) if breakout_flag is not None else np.zeros(img.shape[0], bool)
+    if bo.any():
+        ax.scatter(np.where(bo)[0], np.full(int(bo.sum()), img.shape[1] - 2),
+                   c='red', marker='s', s=6, label='崩落')
+    ax.set_xlabel('Borehole azimuth (pixels)')
+    ax.set_ylabel('Depth index')
+    ax.set_title('%s 归一化成像 / 倾角 / 崩落' % well_name)
+    if ok.any() or bo.any():
+        ax.legend(loc='upper right', fontsize=8)
+    fig.tight_layout()
+    viz = os.path.join(_proc_dir(output_dir), 'visualization')
+    os.makedirs(viz, exist_ok=True)
+    out = os.path.join(viz, 'fmi_advanced_image.png')
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_acoustic_image(amplitude_image, traveltime_image, dip=None,
+                             dip_az=None, breakout_flag=None, well_name='UBI',
+                             output_dir='output', dpi=160):
+    """【R166】声成像幅度 + 传播时间双通道图（统一走 logvis）。"""
+    a = np.asarray(amplitude_image)
+    t = np.asarray(traveltime_image)
+    if a.ndim != 2 or t.ndim != 2:
+        return None
+    _proc_setup()
+    fig, axes = plt.subplots(1, 2, figsize=(14, 10), sharey=True)
+    axes[0].imshow(a, aspect='auto', cmap='gray')
+    axes[0].set_title('UBI 幅度（归一化）')
+    axes[1].imshow(t, aspect='auto', cmap='viridis')
+    axes[1].set_title('UBI 传播时间（归一化）')
+    ok = np.isfinite(np.asarray(dip, dtype=float)) if dip is not None else np.zeros(a.shape[0], bool)
+    if ok.any():
+        axes[0].scatter(np.zeros(int(ok.sum())), np.where(ok)[0],
+                        c=np.asarray(dip_az)[ok], cmap='hsv', s=8)
+    bo = np.asarray(breakout_flag, dtype=bool) if breakout_flag is not None else np.zeros(a.shape[0], bool)
+    if bo.any():
+        axes[0].scatter(np.full(int(bo.sum()), a.shape[1] - 1), np.where(bo)[0],
+                        c='red', marker='s', s=6)
+    axes[0].set_xlabel('方位（像素）')
+    axes[1].set_xlabel('方位（像素）')
+    axes[0].set_ylabel('深度索引（自上而下）')
+    fig.tight_layout()
+    viz = os.path.join(_proc_dir(output_dir), 'visualization')
+    os.makedirs(viz, exist_ok=True)
+    out = os.path.join(viz, 'ubi_amplitude_traveltime.png')
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_nmr_project(well_name, out_dir='', source_dir='',
+                          processed_csv='', nmr_csv='', output_dir='',
+                          dpi=180):
+    """【R166】从项目产物直接生成核磁谱图与一/二维解释图版（供 logInt/GUI 调用）。
+
+    读取 <井名>_nmr_results_latest.csv（Depth + 7 个区间列）作 T2 谱近似，
+    读取 <井名>_processed.csv 的 T2LM/TCMR/BVI/FFI 等标量作解释图版。
+    """
+    _proc_setup()
+    base = str(out_dir or '')
+    target = str(output_dir or base or 'output')
+    p_csv = str(processed_csv or os.path.join(base, '%s_processed.csv' % well_name))
+    n_csv = str(nmr_csv or os.path.join(base, '%s_nmr_results_latest.csv' % well_name))
+    if not os.path.exists(p_csv) and not os.path.exists(n_csv):
+        logger.warning('核磁项目出图：找不到 %s / %s', p_csv, n_csv)
+        return []
+    scalars = {}
+    if os.path.exists(p_csv):
+        try:
+            pdf = pd.read_csv(p_csv, encoding='utf-8-sig')
+            dep_col = next((c for c in ('MD', 'DEPTH', 'Depth') if c in pdf.columns), None)
+            if dep_col:
+                scalars['depth'] = pd.to_numeric(pdf[dep_col], errors='coerce').values
+                for key, src in (('t2_values', 'T2LM'), ('porosity', 'TCMR'),
+                                 ('bvi', 'BVI'), ('ffi', 'FFI'),
+                                 ('permeability_sdr', 'NMR_PERM_SDR'),
+                                 ('permeability_coates', 'NMR_PERM_COATES'),
+                                 ('pore_throat', 'NMR_PORE_THROAT')):
+                    if src in pdf.columns:
+                        scalars[key] = pd.to_numeric(pdf[src], errors='coerce').values
+        except Exception as exc:
+            logger.warning('读取处理曲线失败：%s', exc)
+    if os.path.exists(n_csv):
+        try:
+            ndf = pd.read_csv(n_csv, encoding='utf-8-sig')
+            dep_col = next((c for c in ('Depth', 'DEPTH', 'MD') if c in ndf.columns), None)
+            if dep_col:
+                dep = pd.to_numeric(ndf[dep_col], errors='coerce').values
+                scalars['depth'] = dep
+                for key, src in (('t1_values', 'T1'), ('d_values', 'D')):
+                    if src in ndf.columns:
+                        scalars[key] = pd.to_numeric(ndf[src], errors='coerce').values
+                cols = [c for c in ndf.columns if re.match(r'^[\d.]+-[\d.]+ms$', str(c).strip())]
+                if cols:
+                    cols.sort(key=lambda c: float(str(c).split('-')[0]))
+                    centers = np.array([float(str(c).split('-')[0]) for c in cols])
+                    spec = np.column_stack([
+                        pd.to_numeric(ndf[c], errors='coerce').values for c in cols])
+                    scalars['t2_centers'] = centers
+                    scalars['t2_spectra'] = spec
+                    scalars['interval_porosities'] = [spec[:, i] for i in range(spec.shape[1])]
+        except Exception as exc:
+            logger.warning('读取核磁区间谱失败：%s', exc)
+    if 'depth' not in scalars:
+        return []
+    made = []
+    if 't2_spectra' in scalars:
+        p = visualize_nmr_spectrum(scalars['depth'], scalars['t2_centers'],
+                                   scalars['t2_spectra'], well_name, target, dpi=dpi)
+        if p:
+            made.append(p)
+    p = visualize_nmr_1d_chart(scalars['depth'],
+                               t2_values=scalars.get('t2_values'),
+                               porosity=scalars.get('porosity'),
+                               bvi=scalars.get('bvi'), ffi=scalars.get('ffi'),
+                               permeability_sdr=scalars.get('permeability_sdr'),
+                               permeability_coates=scalars.get('permeability_coates'),
+                               pore_throat=scalars.get('pore_throat'),
+                               well_name=well_name, output_dir=target, dpi=dpi)
+    if p:
+        made.append(p)
+    p = visualize_nmr_2d_chart(scalars['depth'],
+                               t2_values=scalars.get('t2_values'),
+                               t1_values=scalars.get('t1_values'),
+                               d_values=scalars.get('d_values'),
+                               bvi=scalars.get('bvi'), ffi=scalars.get('ffi'),
+                               porosity=scalars.get('porosity'),
+                               permeability_sdr=scalars.get('permeability_sdr'),
+                               permeability_coates=scalars.get('permeability_coates'),
+                               pore_throat=scalars.get('pore_throat'),
+                               well_name=well_name, output_dir=target, dpi=dpi)
+    if p:
+        made.append(p)
+    return made
+
+
+PLOT_FORMATS.update({
+    'nmr_spectrum': '核磁 T2 谱图（深度伪彩 + 单深度谱）',
+    'nmr_1d': '一维核磁解释图版（多道深度剖面）',
+    'nmr_2d': '二维核磁解释图版（交会/矩阵谱）',
+})
+
+if __name__ == "__main__":
+    # 【R165】入口统一放在文件末尾：所有函数/类定义就绪后再跑自检，避免 NameError
+    _run_selftest_main()
 
 
 

@@ -1,0 +1,40 @@
+{
+  "schema": "nmpt-v1",
+  "name": "核磁 T2 谱图与解释图版（R166）",
+  "figure": {
+    "dpi": 200,
+    "spectrum_figsize": [16, 8],
+    "depth_figsize": [12, 10],
+    "chart_track_width": 2.6,
+    "depth_major": 50.0,
+    "depth_minor": 10.0
+  },
+  "colors": {
+    "spectrum": "viridis",
+    "t2lm": "#1f77b4",
+    "porosity": "#2ca02c",
+    "cbw": "#1f77b4",
+    "bvi": "#2ca02c",
+    "ffi": "#d62728",
+    "perm_sdr": "#d62728",
+    "perm_coates": "#ff7f0e",
+    "pore_throat": "#9467bd",
+    "crossplot": "jet",
+    "matrix": "jet"
+  },
+  "fluid_refs": {
+    "water_t1_t2": 1.0,
+    "oil_t1_t2": 1.8,
+    "gas_t1_t2": 2.5,
+    "note": "T1/T2 参考线为经验值；无双 TW/TE 实测数据时 T1/D 均为模拟量"
+  },
+  "intervals": [
+    {"label": "0.3-1 ms", "color": "black"},
+    {"label": "1-10 ms", "color": "red"},
+    {"label": "10-33 ms", "color": "darkgreen"},
+    {"label": "33-100 ms", "color": "blue"},
+    {"label": "100-300 ms", "color": "lightblue"},
+    {"label": "300-1000 ms", "color": "purple"},
+    {"label": "1000-3000 ms", "color": "yellow"}
+  ]
+}

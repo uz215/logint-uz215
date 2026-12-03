@@ -1,6 +1,4 @@
 import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.colors import LogNorm, Normalize
 import pandas as pd
 from logsys import qtgui as _qtgui  # R83 GUI: PyQt5 统一
 import os
@@ -917,442 +915,55 @@ class DataProcessor:
         return (clay_bound_fluid * scale, capillary_bound_fluid * scale,
                 free_fluid * scale)
 
-# --- 可视化模块 ---
+# --- 可视化模块（R166：绘图统一委托 logvis）---
 class Visualizer:
-    """可视化类"""
-    
+    """核磁成果可视化薄包装：仅保留旧方法签名，所有图形由 logvis 生成。"""
+
     def __init__(self, output_dir='output'):
-        """初始化可视化器"""
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(exist_ok=True, parents=True)
-    
+
+    @staticmethod
+    def _lv():
+        import logvis
+        return logvis
+
+    def visualize_all(self, depth, t2_centers, t2_spectra, well_name, **kwargs):
+        """一次性生成核磁谱图 + 一维/二维解释图版（含兼容旧文件名的分图）。"""
+        return self._lv().visualize_nmr_results(
+            depth, t2_centers, t2_spectra, well_name, str(self.output_dir), **kwargs)
+
     def plot_t2_spectra_depth(self, depth, t2_spectra, t2_centers, well_name):
-        """
-        绘制T2谱随深度变化图（伪彩图）和单个深度点的Bin谱
-        """
-        # 检查输入数组是否为空
-        if len(depth) == 0 or t2_spectra.size == 0 or len(t2_centers) == 0:
-            print("输入数组为空，无法绘制T2谱随深度变化图")
-            return
-        
-        print(f"调用plot_t2_spectra_depth函数，井名: {well_name}")
-        # 创建图形布局 (1行2列)
-        fig = plt.figure(figsize=(16, 8))
+        return self._lv().visualize_nmr_spectrum(
+            depth, t2_centers, t2_spectra, well_name, str(self.output_dir))
 
-        # --- 子图1: T2 BIN 显示谱图 (随深度变化的图像) ---
-        ax1 = plt.subplot(1, 2, 1)
-
-        # 使用pcolormesh创建伪彩图
-        # 创建网格
-        X, Y = np.meshgrid(t2_centers, depth)
-
-        # 处理无效值（负值）
-        t2_spectra = np.clip(t2_spectra, 0, None) # 将负值设置为0
-
-        # 绘制伪彩图
-        max_amplitude = np.max(t2_spectra)
-        min_amplitude = np.min(t2_spectra)
-        # 确保最小值大于0，且最大值大于最小值
-        if min_amplitude == 0:
-            min_amplitude = 1e-10
-        if max_amplitude == 0:
-            max_amplitude = 1e-9
-
-        # 使用更专业的颜色映射
-        # 选择viridis颜色映射，它是一个从蓝色到绿色到黄色的渐变色，非常适合显示数据的动态范围
-        cmap = plt.cm.viridis
-
-        pc = ax1.pcolormesh(X, Y, t2_spectra, cmap=cmap, norm=LogNorm(vmin=min_amplitude, vmax=max_amplitude), shading='auto')
-
-        # 设置轴属性
-        ax1.set_xscale('log')
-        ax1.set_xlabel('T2 弛豫时间 (ms)')
-        ax1.set_ylabel('深度 (m)')
-        ax1.set_title(f'{well_name} - T2 Bin谱随深度变化 (伪彩图)')
-        ax1.set_xlim(min(t2_centers), max(t2_centers))
-        ax1.set_ylim(min(depth), max(depth))
-        ax1.invert_yaxis() # 通常深度增加向下
-
-        # 添加颜色条
-        cbar1 = plt.colorbar(pc, ax=ax1)
-        cbar1.set_label('信号幅度 (a.u.)')
-
-        # 添加网格
-        ax1.grid(True, which='both', linestyle='--', alpha=0.3)
-
-
-        # --- 子图2: 单个深度点的T2 Bin谱 (柱状图) ---
-        ax2 = plt.subplot(1, 2, 2)
-
-        # 选择数据中的中间深度点
-        target_depth = depth[len(depth)//2]
-        idx = np.argmin(np.abs(depth - target_depth))
-
-        # 绘制T2 Bin谱柱状图
-        # 计算宽度，确保np.diff结果不为空
-        t2_diff = np.diff(np.log10(t2_centers))
-        if len(t2_diff) > 0:
-            width = t2_diff[0] * np.log(10) * t2_centers * 0.8
-        else:
-            width = 0.1 * t2_centers  # 使用默认宽度
-        ax2.bar(t2_centers, t2_spectra[idx, :], width=width)
-        ax2.set_xscale('log')
-        ax2.set_xlabel('T2 弛豫时间 (ms)')
-        ax2.set_ylabel('信号幅度 (a.u.)')
-        ax2.set_title(f'{well_name} - T2 Bin谱 (深度: {depth[idx]:.2f} m)')
-        ax2.grid(True, which="both", ls="--", c='0.7')
-
-        # 调整布局并保存
-        plt.tight_layout()
-
-        # 保存T2谱随深度变化图
-        output_path = self.output_dir / f'{well_name}_t2_spectra_depth.png'
-        plt.savefig(output_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        print(f"T2谱随深度变化图已保存至: {output_path}")
-    
     def plot_t1_t2_crossplot(self, T1_values, T2_values, depth, well_name):
-        """
-        绘制T1/T2交汇图，纵轴为深度，包含油气水线
-        """
-        if len(T1_values) == 0 or len(T2_values) == 0 or len(depth) == 0:
-            print("输入数组为空，无法绘制T1/T2交汇图")
-            return
-        
-        # 处理NaN值
-        valid_mask = ~np.isnan(T2_values) & ~np.isinf(T2_values) & (T2_values > 0)
-        if not np.any(valid_mask):
-            print("T2_values中没有有效的值，无法绘制T1/T2交汇图")
-            return
-        
-        T2_values_valid = T2_values[valid_mask]
-        T1_values_valid = T1_values[valid_mask]
-        depth_valid = depth[valid_mask]
-        
-        fig, ax = plt.subplots(figsize=(12, 10))
-        
-        # 绘制散点图，深度作为纵轴
-        scatter = ax.scatter(T2_values_valid, depth_valid, c=T1_values_valid/T2_values_valid, cmap='jet', alpha=0.5, s=20)
-        
-        # 添加颜色条，显示T1/T2比值
-        cbar = plt.colorbar(scatter, ax=ax)
-        cbar.set_label('T1/T2 比值')
-        
-        # 添加油气水线（参考值，实际应用中可能需要调整）
-        # 水线: T1/T2 ≈ 1.0-1.2
-        # 油线: T1/T2 ≈ 1.5-2.0
-        # 气线: T1/T2 ≈ 2.0-3.0
-        
-        # 计算T1/T2比值
-        t1_t2_ratio = T1_values_valid / T2_values_valid
-        
-        # 设置x轴范围
-        x_min = max(0.1, np.min(T2_values_valid) * 0.9)
-        x_max = np.max(T2_values_valid) * 1.1
-        
-        # 绘制水线 (T1 = T2)
-        ax.plot([x_min, x_max], [min(depth_valid), min(depth_valid)], 'b--', label='水线 (T1=T2)')
-        
-        # 绘制油线 (T1 = 1.8 * T2)
-        ax.plot([x_min, x_max], [max(depth_valid)*0.7, max(depth_valid)*0.7], 'g--', label='油线 (T1=1.8*T2)')
-        
-        # 绘制气线 (T1 = 2.5 * T2)
-        ax.plot([x_min, x_max], [max(depth_valid)*0.4, max(depth_valid)*0.4], 'r--', label='气线 (T1=2.5*T2)')
-        
-        # 设置轴属性
-        ax.set_xscale('log')
-        ax.set_xlabel('T2 (ms)')
-        ax.set_ylabel('深度 (m)')
-        ax.set_title(f'{well_name} - T1/T2 交汇图 (按深度顺序)')
-        ax.set_xlim(x_min, x_max)
-        ax.set_ylim(min(depth_valid), max(depth_valid))
-        ax.invert_yaxis()  # 深度增加向下
-        
-        # 设置深度轴刻度，每50米显示一个数字，每10米一个刻度
-        depth_min = np.floor(min(depth_valid))
-        depth_max = np.ceil(max(depth_valid))
-        # 主刻度（每50米）
-        major_ticks = np.arange(depth_min, depth_max + 50, 50)
-        # 次刻度（每10米）
-        minor_ticks = np.arange(depth_min, depth_max + 10, 10)
-        ax.set_yticks(major_ticks)
-        ax.set_yticks(minor_ticks, minor=True)
-        
-        ax.grid(True, alpha=0.3)
-        ax.legend()
-        
-        # 调整布局并保存
-        plt.tight_layout()
-        output_path = self.output_dir / f'{well_name}_t1_t2_crossplot.png'
-        plt.savefig(output_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        print(f"T1/T2交汇图已保存至: {output_path}")
-    
+        return self._lv().visualize_nmr_t1t2_section(
+            T1_values, T2_values, depth, well_name, str(self.output_dir))
+
     def plot_t2_d_crossplot(self, T2_values, D_values, depth, well_name):
-        """
-        绘制T2/D交汇图，纵轴为深度
-        """
-        if len(T2_values) == 0 or len(D_values) == 0 or len(depth) == 0:
-            print("输入数组为空，无法绘制T2/D交汇图")
-            return
-        
-        # 处理NaN值
-        valid_mask = ~np.isnan(T2_values) & ~np.isinf(T2_values) & (T2_values > 0) & ~np.isnan(D_values) & ~np.isinf(D_values)
-        if not np.any(valid_mask):
-            print("T2_values或D_values中没有有效的值，无法绘制T2/D交汇图")
-            return
-        
-        T2_values_valid = T2_values[valid_mask]
-        D_values_valid = D_values[valid_mask]
-        depth_valid = depth[valid_mask]
-        
-        fig, ax = plt.subplots(figsize=(12, 10))
-        
-        # 绘制散点图，深度作为纵轴
-        scatter = ax.scatter(T2_values_valid, depth_valid, c=D_values_valid, cmap='jet', alpha=0.5, s=20)
-        
-        # 添加颜色条，显示D值
-        cbar = plt.colorbar(scatter, ax=ax)
-        cbar.set_label('D (m²/s)')
-        
-        # 设置x轴范围
-        x_min = max(0.1, np.min(T2_values_valid) * 0.9)
-        x_max = np.max(T2_values_valid) * 1.1
-        
-        # 设置轴属性
-        ax.set_xscale('log')
-        ax.set_xlabel('T2 (ms)')
-        ax.set_ylabel('深度 (m)')
-        ax.set_title(f'{well_name} - T2/D 交汇图 (按深度顺序)')
-        ax.set_xlim(x_min, x_max)
-        ax.set_ylim(min(depth_valid), max(depth_valid))
-        ax.invert_yaxis()  # 深度增加向下
-        
-        # 设置深度轴刻度，每50米显示一个数字，每10米一个刻度
-        depth_min = np.floor(min(depth_valid))
-        depth_max = np.ceil(max(depth_valid))
-        # 主刻度（每50米）
-        major_ticks = np.arange(depth_min, depth_max + 50, 50)
-        # 次刻度（每10米）
-        minor_ticks = np.arange(depth_min, depth_max + 10, 10)
-        ax.set_yticks(major_ticks)
-        ax.set_yticks(minor_ticks, minor=True)
-        
-        ax.grid(True, alpha=0.3)
-        
-        # 调整布局并保存
-        plt.tight_layout()
-        output_path = self.output_dir / f'{well_name}_t2_d_crossplot.png'
-        plt.savefig(output_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        print(f"T2/D交汇图已保存至: {output_path}")
-    
+        return self._lv().visualize_nmr_t2d_section(
+            T2_values, D_values, depth, well_name, str(self.output_dir))
+
     def plot_porosity_stack(self, depth, interval_porosities, well_name):
-        """
-        绘制孔隙度堆叠图，按照0.3-1，1-10，10-33等区间堆叠，不同区间使用不同颜色
-        """
-        if len(depth) == 0 or len(interval_porosities) == 0:
-            print("输入数组为空，无法绘制孔隙度堆叠图")
-            return
-        
-        fig, ax = plt.subplots(figsize=(12, 10))
-        
-        # 定义孔隙度区间和对应的颜色（使用用户指定的颜色，确保强区分度）
-        intervals_info = [('black', '0.3-1 ms'),
-                         ('red', '1-10 ms'),
-                         ('darkgreen', '10-33 ms'),
-                         ('blue', '33-100 ms'),
-                         ('lightblue', '100-300 ms'),
-                         ('purple', '300-1000 ms'),
-                         ('yellow', '1000-3000 ms')]
-        
-        # 计算累积孔隙度，用于堆叠显示
-        cumulative_porosity = np.zeros_like(depth, dtype=np.float64)
-        
-        # 绘制每个区间的堆叠区域
-        for i, (color, label) in enumerate(intervals_info):
-            if i < len(interval_porosities):
-                interval_porosity = interval_porosities[i]
-                # 绘制当前区间的堆叠区域
-                ax.fill_betweenx(depth, cumulative_porosity, cumulative_porosity + interval_porosity, 
-                               color=color, alpha=0.5, label=label)
-                # 更新累积孔隙度
-                cumulative_porosity += interval_porosity
-        
-        # 绘制总孔隙度曲线
-        total_porosity = np.sum(interval_porosities, axis=0)
-        ax.plot(total_porosity, depth, 'black', linewidth=2, label='总孔隙度')
-        
-        # 设置轴属性
-        ax.set_xlabel('孔隙度')
-        ax.set_ylabel('深度 (m)')
-        ax.set_title(f'{well_name} - 孔隙度堆叠图')
-        ax.set_xlim(0, np.max(total_porosity) * 1.1)
-        ax.set_ylim(min(depth), max(depth))
-        ax.invert_yaxis() # 通常深度增加向下
-        
-        # 设置深度轴刻度，每50米显示一个数字，每10米一个刻度
-        depth_min = np.floor(min(depth))
-        depth_max = np.ceil(max(depth))
-        # 主刻度（每50米）
-        major_ticks = np.arange(depth_min, depth_max + 50, 50)
-        # 次刻度（每10米）
-        minor_ticks = np.arange(depth_min, depth_max + 10, 10)
-        ax.set_yticks(major_ticks)
-        ax.set_yticks(minor_ticks, minor=True)
-        
-        ax.grid(True, alpha=0.3)
-        ax.legend()
-        
-        # 调整布局并保存
-        plt.tight_layout()
-        output_path = self.output_dir / f'{well_name}_porosity_stack.png'
-        plt.savefig(output_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        print(f"孔隙度堆叠图已保存至: {output_path}")
-    
-    def plot_fluid_volumes(self, depth, clay_bound_fluid, capillary_bound_fluid, free_fluid, well_name):
-        """
-        绘制三种流体体积随深度变化的面积堆叠图
-        """
-        if len(depth) == 0 or len(clay_bound_fluid) == 0 or len(capillary_bound_fluid) == 0 or len(free_fluid) == 0:
-            print("输入数组为空，无法绘制流体体积图")
-            return
-        
-        fig, ax = plt.subplots(figsize=(12, 10))
-        
-        # 定义流体类型和对应的颜色
-        fluids = [(clay_bound_fluid, 'blue', 'Clay Bound Fluid'),
-                  (capillary_bound_fluid, 'green', 'Capillary Bound Fluid'),
-                  (free_fluid, 'red', 'Free Fluid')]
-        
-        # 计算累积流体体积，用于堆叠显示
-        cumulative_fluid = np.zeros_like(depth, dtype=np.float64)
-        
-        # 绘制每个流体的堆叠区域
-        for fluid, color, label in fluids:
-            ax.fill_betweenx(depth, cumulative_fluid, cumulative_fluid + fluid, 
-                           color=color, alpha=0.5, label=label)
-            # 更新累积流体体积
-            cumulative_fluid += fluid
-        
-        # 绘制总流体体积曲线
-        total_fluid = clay_bound_fluid + capillary_bound_fluid + free_fluid
-        ax.plot(total_fluid, depth, 'black', linewidth=2, label='总流体体积')
-        
-        # 设置轴属性
-        ax.set_xlabel('流体体积')
-        ax.set_ylabel('深度 (m)')
-        ax.set_title(f'{well_name} - 流体体积随深度变化图')
-        ax.set_xlim(0, np.max(total_fluid) * 1.1)
-        ax.set_ylim(min(depth), max(depth))
-        ax.invert_yaxis() # 通常深度增加向下
-        
-        # 设置深度轴刻度，每50米显示一个数字，每10米一个刻度
-        depth_min = np.floor(min(depth))
-        depth_max = np.ceil(max(depth))
-        # 主刻度（每50米）
-        major_ticks = np.arange(depth_min, depth_max + 50, 50)
-        # 次刻度（每10米）
-        minor_ticks = np.arange(depth_min, depth_max + 10, 10)
-        ax.set_yticks(major_ticks)
-        ax.set_yticks(minor_ticks, minor=True)
-        
-        ax.grid(True, alpha=0.3)
-        ax.legend()
-        
-        # 调整布局并保存
-        plt.tight_layout()
-        output_path = self.output_dir / f'{well_name}_fluid_volumes.png'
-        plt.savefig(output_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        print(f"流体体积随深度变化图已保存至: {output_path}")
-    
-    def plot_permeability_depth(self, depth, permeability_sdr, permeability_coates, well_name):
-        """
-        绘制两种渗透率随深度变化的图
-        """
-        if len(depth) == 0 or len(permeability_sdr) == 0 or len(permeability_coates) == 0:
-            print("输入数组为空，无法绘制渗透率图")
-            return
-        
-        fig, ax = plt.subplots(figsize=(12, 10))
-        
-        # 绘制渗透率曲线
-        ax.plot(permeability_sdr, depth, 'blue', linewidth=2, label='渗透率 (SDR)')
-        ax.plot(permeability_coates, depth, 'red', linewidth=2, label='渗透率 (Coates)')
-        
-        # 设置轴属性
-        ax.set_xlabel('渗透率 (mD)')
-        ax.set_ylabel('深度 (m)')
-        ax.set_title(f'{well_name} - 渗透率随深度变化图')
-        ax.set_xscale('log')  # 渗透率通常使用对数刻度
-        ax.set_ylim(min(depth), max(depth))
-        ax.invert_yaxis() # 通常深度增加向下
-        
-        # 设置深度轴刻度，每50米显示一个数字，每10米一个刻度
-        depth_min = np.floor(min(depth))
-        depth_max = np.ceil(max(depth))
-        # 主刻度（每50米）
-        major_ticks = np.arange(depth_min, depth_max + 50, 50)
-        # 次刻度（每10米）
-        minor_ticks = np.arange(depth_min, depth_max + 10, 10)
-        ax.set_yticks(major_ticks)
-        ax.set_yticks(minor_ticks, minor=True)
-        
-        ax.grid(True, alpha=0.3)
-        ax.legend()
-        
-        # 调整布局并保存
-        plt.tight_layout()
-        output_path = self.output_dir / f'{well_name}_permeability_depth.png'
-        plt.savefig(output_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        print(f"渗透率随深度变化图已保存至: {output_path}")
-    
+        return self._lv().visualize_nmr_porosity_stack(
+            depth, interval_porosities, well_name, str(self.output_dir))
+
+    def plot_fluid_volumes(self, depth, clay_bound_fluid, capillary_bound_fluid,
+                           free_fluid, well_name):
+        return self._lv().visualize_nmr_fluid_volumes(
+            depth, clay_bound_fluid, capillary_bound_fluid, free_fluid,
+            well_name, str(self.output_dir))
+
+    def plot_permeability_depth(self, depth, permeability_sdr,
+                                permeability_coates, well_name):
+        return self._lv().visualize_nmr_permeability(
+            depth, permeability_sdr, permeability_coates, well_name,
+            str(self.output_dir))
+
     def plot_porosity_100_1000(self, depth, interval_porosities, well_name):
-        """
-        绘制100-1000区间孔隙度随深度变化图
-        """
-        if len(depth) == 0 or len(interval_porosities) < 5:
-            print("输入数组为空，无法绘制100-1000区间孔隙度图")
-            return
-        
-        # 100-1000ms区间是第5个区间（索引4）
-        porosity_100_1000 = interval_porosities[4]
-        
-        fig, ax = plt.subplots(figsize=(12, 10))
-        
-        # 绘制100-1000ms区间孔隙度曲线
-        ax.plot(porosity_100_1000, depth, 'green', linewidth=2, label='100-1000ms 孔隙度')
-        
-        # 设置轴属性
-        ax.set_xlabel('孔隙度')
-        ax.set_ylabel('深度 (m)')
-        ax.set_title(f'{well_name} - 100-1000ms区间孔隙度随深度变化图')
-        ax.set_xlim(0, np.max(porosity_100_1000) * 1.1)
-        ax.set_ylim(min(depth), max(depth))
-        ax.invert_yaxis() # 通常深度增加向下
-        
-        # 设置深度轴刻度，每50米显示一个数字，每10米一个刻度
-        depth_min = np.floor(min(depth))
-        depth_max = np.ceil(max(depth))
-        # 主刻度（每50米）
-        major_ticks = np.arange(depth_min, depth_max + 50, 50)
-        # 次刻度（每10米）
-        minor_ticks = np.arange(depth_min, depth_max + 10, 10)
-        ax.set_yticks(major_ticks)
-        ax.set_yticks(minor_ticks, minor=True)
-        
-        ax.grid(True, alpha=0.3)
-        ax.legend()
-        
-        # 调整布局并保存
-        plt.tight_layout()
-        output_path = self.output_dir / f'{well_name}_porosity_100_1000.png'
-        plt.savefig(output_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        print(f"100-1000ms区间孔隙度随深度变化图已保存至: {output_path}")
+        return self._lv().visualize_nmr_interval_porosity(
+            depth, interval_porosities, well_name, str(self.output_dir))
 
 # --- 主处理类 ---
 class NMRProcessor:
@@ -1443,7 +1054,7 @@ class NMRProcessor:
             logger.info("Step 7: 结果可视化")
             
             # 6.1 绘制T2谱随深度变化图
-            self.visualizer.plot_t2_spectra_depth(depth, t2_spectra, t2_centers, well_name)
+            # 【R166】所有核磁图形统一由 logvis 生成（见本步骤末尾 visualize_all）
             
             # 7.2 绘制T1/T2交汇图
             # 计算每个深度点的T2几何平均值
@@ -1460,22 +1071,24 @@ class NMRProcessor:
                 T2_values.append(t2g)
             T2_values = np.array(T2_values)
             
-            self.visualizer.plot_t1_t2_crossplot(T1_values, T2_values, depth, well_name)
             
             # 7.3 绘制T2/D交汇图
-            self.visualizer.plot_t2_d_crossplot(T2_values, D_values, depth, well_name)
             
             # 7.4 绘制孔隙度堆叠图
-            self.visualizer.plot_porosity_stack(depth, interval_porosities, well_name)
             
             # 7.5 绘制流体体积随深度变化图
-            self.visualizer.plot_fluid_volumes(depth, clay_bound_fluid, capillary_bound_fluid, free_fluid, well_name)
             
             # 7.6 绘制渗透率随深度变化图
-            self.visualizer.plot_permeability_depth(depth, permeability_sdr, permeability_coates, well_name)
             
             # 7.7 绘制100-1000区间孔隙度随深度变化图
-            self.visualizer.plot_porosity_100_1000(depth, interval_porosities, well_name)
+            self.visualizer.visualize_all(
+                depth, t2_centers, t2_spectra, well_name,
+                t1_values=T1_values, d_values=D_values, t2_values=T2_values,
+                interval_porosities=interval_porosities, porosity=porosity,
+                clay_bound=clay_bound_fluid, bvi=capillary_bound_fluid,
+                ffi=free_fluid, permeability_sdr=permeability_sdr,
+                permeability_coates=permeability_coates,
+                pore_throat=pore_throat_um, t2_cutoff=cutoff_ms)
             
             # 保存处理结果到CSV文件
             import pandas as pd
@@ -1566,10 +1179,6 @@ class NMRProcessor:
             logger.error(f"详细错误: {traceback.format_exc()}")
             return None
 
-# 设置matplotlib中文字体支持
-plt.rcParams['font.sans-serif'] = ['SimHei', 'WenQuanYi Micro Hei', 'Heiti TC', 'Arial Unicode MS', 'DejaVu Sans'] # 中文字体
-plt.rcParams['axes.unicode_minus'] = False # 解决负号显示问题
-plt.rcParams['mathtext.default'] = 'regular' # 确保数学符号正确显示
 
 # --- 主函数 ---
 if __name__ == "__main__":

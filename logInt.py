@@ -407,11 +407,34 @@ def setup_logging():
     
     # 文件日志处理器（按大小轮换）
     log_file = log_dir / "well_log_processor.log"
-    file_handler = RotatingFileHandler(
+
+    class _TolerantRotatingFileHandler(RotatingFileHandler):
+        """多进程共用同一个日志文件时，轮换/写入被 Windows 文件锁挡住不致命。
+
+        quicklook、主流程、工作台子进程会同时写 well_log_processor.log；
+        轮换时 rename 被另一个进程占用会抛 PermissionError。原生 handler
+        会把异常抛给 logging，logging 再打印“--- Logging error ---”到 stderr，
+        工作台会把它当成处理失败。这里吞掉文件锁冲突，继续写当前文件。
+        """
+
+        def emit(self, record):
+            try:
+                super().emit(record)
+            except (PermissionError, OSError):
+                pass
+
+        def doRollover(self):
+            try:
+                super().doRollover()
+            except (PermissionError, OSError):
+                pass
+
+    file_handler = _TolerantRotatingFileHandler(
         log_file,
         maxBytes=10*1024*1024,  # 10MB
         backupCount=5,
-        encoding='utf-8'
+        encoding='utf-8',
+        delay=True,
     )
     file_handler.setLevel(logging.DEBUG)
     file_handler.setFormatter(file_formatter)
@@ -422,6 +445,14 @@ def setup_logging():
     console_handler.setLevel(logging.INFO)
     console_handler.setFormatter(console_formatter)
     logger.addHandler(console_handler)
+
+    # 【R157】第三方库的 DEBUG 日志会淹没文件日志并触发轮换锁冲突。
+    # matplotlib 每次 findfont 会按字体逐条打 score(...)=...（单次出图几万行），
+    # 正是 14:19 日志瞬间冲到 10MB、随后轮换失败打印“Logging error”的来源。
+    # 这些库只在 WARNING 及以上才有价值，统一压到 WARNING。
+    for _noisy in ('matplotlib', 'matplotlib.font_manager', 'matplotlib.pyplot',
+                   'fontTools', 'PIL', 'PIL.Image', 'urllib3', 'numexpr'):
+        logging.getLogger(_noisy).setLevel(logging.WARNING)
     
     # 【R90】启动横幅只写文件日志；GUI（项目工作台）启动时控制台保持安静，
     # 只有主进程跑解释流程的 CLI 通道才在控制台打横幅。
@@ -874,6 +905,69 @@ json.dump({'sem': sem, 'bits': bits}, open(meta, 'w', encoding='utf-8'), ensure_
             pass
 
 
+_LAS_TEXT_ERROR_TOKENS = ('#DIV/0!', '#VALUE!', '#N/A', '#NAME?',
+                          '#REF!', '#NUM!', '#NULL!')
+
+# 保存 lasio 原始 read，供清洗函数内部调用；模块加载末尾会把 lasio.read
+# 统一替换为清洗入口，避免任何子模块绕过（R156）。
+_LASIO_READ_ORIGINAL = lasio.read
+
+
+def read_las_sanitized(path, **kwargs):
+    """读取 LAS 前把数据段里的 Excel 错误记号替换为 LAS 空值 -999.25。
+
+    【R153】巴西 3-SPS-109D 气测 LAS 的 BH/CH/C1C2…SECGAS 8 条曲线含
+    ``#DIV/0!``（Excel 除零），lasio 遇到非数值记号会把整条曲线保留为字符串，
+    并刷 8 条 "Could not convert curve #73…" 警告，后续比值道无法计算。
+    这里只在 ``~A`` 数据段替换，不碰表头文字；替换后 lasio 正常转 float，
+    ``-999.25`` 再按 LAS 空值策略转 NaN。
+    """
+    from io import StringIO
+    text = Path(path).read_text(encoding='utf-8', errors='replace')
+    lines = text.splitlines()
+    start = 0
+    for i, line in enumerate(lines):
+        if line.strip().upper().startswith('~A'):
+            start = i + 1
+            break
+    n_fix = 0
+    for i in range(start, len(lines)):
+        line = lines[i]
+        for tok in _LAS_TEXT_ERROR_TOKENS:
+            if tok in line:
+                n_fix += line.count(tok)
+                line = line.replace(tok, '-999.25')
+        lines[i] = line
+    if n_fix:
+        logger.info("LAS 数据段 Excel 错误记号替换: %d 个 → -999.25/NaN (%s)",
+                    n_fix, os.path.basename(str(path)))
+    return _LASIO_READ_ORIGINAL(StringIO('\n'.join(lines)), **kwargs)
+
+
+def _install_lasio_sanitized_read():
+    """把 lasio.read 全进程替换为清洗入口（R156）。
+
+    3-SPS-109D 气测 LAS 的 #DIV/0! 会在多个模块被读取（logInt 主流程、
+    gas_constraint、Gas.py、logvis、知识入库等）。逐个改调用点容易漏，
+    这里在 logInt 导入时统一接管；非路径参数（如 StringIO）仍走原始 read。
+    """
+    if getattr(lasio, '_logint_sanitized_read', False):
+        return
+    _orig = lasio.read
+
+    def _read(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)):
+            return read_las_sanitized(path, *args, **kwargs)
+        return _orig(path, *args, **kwargs)
+
+    lasio._logint_original_read = _LASIO_READ_ORIGINAL
+    lasio.read = _read
+    lasio._logint_sanitized_read = True
+
+
+_install_lasio_sanitized_read()
+
+
 class DataLoader:
     """数据加载类"""
     
@@ -902,7 +996,7 @@ class DataLoader:
                 self.las_info = None
             elif file_ext == '.las':
                 try:
-                    las = lasio.read(file_path)
+                    las = read_las_sanitized(file_path)
                     self.data = las.df().reset_index()
                     # 【2026-10-15 用户要求】元素测井 VOL_* 交付为干重（质量分数），
                     # 原始LAS加载后立即转换为体积分数（程序输出CSV/LAS已是体积，勿重复转换）
@@ -968,15 +1062,38 @@ class DataLoader:
                     _dtu = 'us/ft'
                     try:
                         for _c in las.curves:
-                            if str(getattr(_c, 'mnemonic', '') or '').strip().upper() \
-                                    in ('DT', 'DTC', 'AC', 'DT4', 'DTS'):
+                            _mn = str(getattr(_c, 'mnemonic', '') or '').strip().upper()
+                            if _mn in ('DT', 'DTC', 'DTCO', 'AC', 'DT4', 'DTS',
+                                       'DTSM', 'DTMN', 'DTP', 'DT1', 'DT2', 'DT3'):
                                 _cu_dt = str(getattr(_c, 'unit', '') or '')
                                 if _cu_dt.strip():
                                     _dtu = set_dt_curve_unit(_cu_dt)
                                 break
                     except Exception:
                         pass
-                    logger.info('声波DT曲线单位: %s（骨架AC特征值按该单位换算）', _dtu)
+                    # 【R154】声波单位必须统一到骨架表口径 us/ft。
+                    # 3-SPS-109 输入曲线是 DTCO，单位 us/m（实测 173 us/m≈
+                    # 52.8 us/ft），旧逻辑只认 DT/DTC，漏掉 DTCO → 仍按 us/ft
+                    # 处理：灰岩 must DT<85 / 白云岩 DT<74 / 硬石膏 DT<62 全部
+                    # 失败，而泥岩 core DT>85 全中 → 碳酸盐井被兜底成砂泥岩。
+                    # 这里先把数据换算成 us/ft，再让 DT_CURVE_UNIT=us/ft，
+                    # 保证规则阈值、骨架表、导出数据三者同一单位。
+                    if _dtu == 'us/m':
+                        _n_dt_conv = 0
+                        for _c0 in list(self.data.columns):
+                            if str(_c0).upper() in (
+                                    'DT', 'DTC', 'DTCO', 'AC', 'DT4', 'DTS',
+                                    'DTSM', 'DTMN', 'DTP', 'DT1', 'DT2', 'DT3'):
+                                self.data[_c0] = pd.to_numeric(
+                                    self.data[_c0], errors='coerce') / _AC_USFT_TO_USM
+                                _n_dt_conv += 1
+                        set_dt_curve_unit('us/ft')
+                        self.data.attrs['dt_unit_source'] = 'us/m'
+                        logger.info('声波DT源单位为us/m，已换算为us/ft'
+                                    '（%d 列，×%.5f）；岩性规则统一按 us/ft 判定',
+                                    _n_dt_conv, 1.0 / _AC_USFT_TO_USM)
+                    logger.info('声波DT内部口径: %s（源单位=%s；骨架/岩性规则/导出统一用该口径）',
+                                DT_CURVE_UNIT, _dtu)
                 except ImportError:
                     logger.error("需要安装lasio库: pip install lasio")
                     return None
@@ -1049,6 +1166,9 @@ class DataLoader:
                 self.data, context=os.path.basename(str(file_path)),
                 descriptions=getattr(self, 'curve_descriptions', None),
                 bit_sizes=getattr(self, 'bit_sizes', None))
+            # 【R162】元素铁→DWFE/DXFE 合成：必须在无效曲线剔除/岩性识别前，
+            # 否则 ECS[1] 被质检删掉后深部火成岩证据无从计算。
+            self.data = synthesize_iron_indices(self.data)
             # 岩心/XRD/XRF 标定：按同井目录挂接（无资料则跳过）
             try:
                 from logsys.core_calib import attach_core_calibration
@@ -3009,7 +3129,7 @@ class DataLoader:
                 gas_df = read_gas_text_table(str(file_path))
             elif file_ext == '.las':
                 try:
-                    las = lasio.read(file_path)
+                    las = read_las_sanitized(file_path)
                     gas_df = las.df().reset_index()
                 except ImportError:
                     logger.error("需要安装lasio库: pip install lasio")
@@ -4389,6 +4509,87 @@ def apply_special_intervals(data, intervals):
     return n
 
 
+def synthesize_iron_indices(data):
+    """合成 DWFE_WALK2 / DXFE_WALK2（铁干重/铁体积），供火成岩识别与成果导出。
+
+    【R162】3-SPS-109 的 ECS 只有 `ECS-QUANTIELANPROFILE[1]`（Fe 干重分数）
+    可用，FEPPM 仅 4 个点；原 R149 只认现成的 DWFE_WALK2，导致深部
+    `铁质火成岩证据: 0 点`。这里在 LAS 加载后统一补：
+      DWFE = ECS[1]（无则 FEPPM/1e6）
+      DXFE = DWFE × 密度（RHOZ→RHOB→DEN）
+    已有真实 DWFE/DXFE（如 1-SPS-108）不覆盖。
+    """
+    if data is None or len(data) == 0:
+        return data
+    if 'DWFE_WALK2' in data.columns and 'DXFE_WALK2' in data.columns:
+        return data
+    try:
+        _fe_src = None
+        for _c in ('ECS-QUANTIELANPROFILE[1]', 'ECS_QUANTIELANPROFILE[1]',
+                   'FEPPM'):
+            if _c not in data.columns:
+                continue
+            _s = pd.to_numeric(data[_c], errors='coerce')
+            if _s.notna().sum() >= max(5, int(len(data) * 0.02)):
+                _fe_src = _c
+                break
+        if _fe_src is not None and 'DWFE_WALK2' not in data.columns:
+            _dwfe = pd.to_numeric(data[_fe_src], errors='coerce')
+            if _fe_src == 'FEPPM':
+                _dwfe = _dwfe / 1e6
+            data['DWFE_WALK2'] = _dwfe
+            logger.info('合成 DWFE_WALK2 ← %s（%d 点有效）',
+                        _fe_src, int(_dwfe.notna().sum()))
+        if 'DXFE_WALK2' not in data.columns and 'DWFE_WALK2' in data.columns:
+            _den = None
+            for _c in ('RHOZ', 'RHOB', 'DEN'):
+                if _c in data.columns:
+                    _den = pd.to_numeric(data[_c], errors='coerce')
+                    if _den.notna().sum() >= max(5, int(len(data) * 0.02)):
+                        break
+            if _den is not None:
+                data['DXFE_WALK2'] = (
+                    pd.to_numeric(data['DWFE_WALK2'], errors='coerce') * _den)
+                logger.info('合成 DXFE_WALK2 = DWFE × 密度（%d 点有效）',
+                            int(data['DXFE_WALK2'].notna().sum()))
+    except Exception as _e:
+        logger.warning('合成 DWFE/DXFE 失败（跳过）: %s', _e)
+    return data
+
+
+def attach_raw_curves(data, raw, names=('DWFE_WALK2', 'DXFE_WALK2')):
+    """把被矿物计算丢弃的原始曲线按深度插回成果表。
+
+    【R149b】四同步要求 LAS/DLIS/PDF/logvis 共用同一份成果。矿物计算会把
+    DWFE/DXFE 这类“非矿物”曲线丢掉；若只在判决时临时从 self.raw 读，
+    导出的 LAS/DLIS 就没有 DxFE，后续换软件/复算会丢证据。这里按 MD 线性
+    插值补回，只补缺失列，不覆盖成果表已有列。
+    """
+    if data is None or len(data) == 0 or raw is None \
+            or 'MD' not in data.columns or 'MD' not in raw.columns:
+        return data
+    _md_d = pd.to_numeric(data['MD'], errors='coerce').values
+    _md_r = pd.to_numeric(raw['MD'], errors='coerce').values
+    _ok_r = np.isfinite(_md_r)
+    if not _ok_r.any():
+        return data
+    _md_r = _md_r[_ok_r]
+    _order = np.argsort(_md_r)
+    _md_r = _md_r[_order]
+    for _nm in names:
+        if _nm in data.columns or _nm not in raw.columns:
+            continue
+        _v = pd.to_numeric(raw[_nm], errors='coerce').values[_ok_r][_order]
+        try:
+            data[_nm] = np.interp(_md_d, _md_r, _v,
+                                  left=np.nan, right=np.nan)
+            logger.info('成果表补回原始曲线: %s（%d 点有效）',
+                        _nm, int(np.isfinite(data[_nm]).sum()))
+        except Exception as _e:
+            logger.warning('成果表补回曲线 %s 失败: %s', _nm, _e)
+    return data
+
+
 # 【R59b 修复】模块级显式 Archie 覆盖。run_workflow 从 <井名>info.json「archie」
 # 组加载 Rw 后写入本全局；calculate_saturation 无论被哪个对象（主处理器 / 矿物
 # 分析器子对象——二者 config 不共享）调用，都强制采用显式 Rw 并禁用自动检测。
@@ -4521,6 +4722,9 @@ CURVE_PROTECTED_COLUMNS = {
     'LITH_MC_WHY', 'IS_CASING', 'GAS_SHOW', 'OIL_SHOW', 'FLUOR',
     'GAS_ANOMALY', 'CGI', 'RTI', 'NDI', 'GSI', 'TEMP_C', 'RW_USED',
     'SW_DISP', 'LAYER_ID', 'LAYER_LABEL', 'GROUP_ID', 'GROUP_NAME',
+    # 【R162】证据/工程曲线不按"直线"删除：DWFE/DXFE 绝对量小但深部变化
+    # 有意义；CALI 在 8.5in 井眼内变化仅 0.2in；BS 为设计常数。
+    'DWFE_WALK2', 'DXFE_WALK2', 'CALI', 'BS',
 }
 
 
@@ -4680,6 +4884,181 @@ def latest_date_in_text(text, prefer_tail=True, exclude_events=True):
             'excluded_event': _excluded}
 
 
+import re as _re_hdr
+
+_HEADER_DATE_RE = _re_hdr.compile(
+    r'(?<!\d)(?:'
+    r'\d{4}[-/.]\d{1,2}[-/.]\d{1,2}'
+    r'|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}'
+    r'|\d{1,2}[- ][A-Za-z]{3,9}[- .]\d{2,4}'
+    r'|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}'
+    r')(?!\d)')
+
+
+def _extract_header_date(value):
+    """只取日期 token；无日期返回空串（R159）。
+
+    录井图首页是多栏并排表格，按行 join 后 "SPUD DATE:" 右边紧邻的
+    往往是 "SEDIMENTARY BASIN: SANTOS"（3-SPS-109 实测），整段 tail
+    当日期的旧逻辑会把盆地名写进 Date Spudded。
+    """
+    if value is None:
+        return ''
+    m = _HEADER_DATE_RE.search(str(value))
+    return m.group(0).strip() if m else ''
+
+
+def _header_date_is_valid(value):
+    """日期 token 的真实有效性校验：拒绝 XX/XX/YYYY、13/45/2023。
+
+    不仅看"像日期"，还要按日历验证年月日；无年份/占位直接判无效。
+    """
+    _s = _extract_header_date(value)
+    if not _s:
+        return ''
+    import datetime as _dt
+    _raw = str(_s).strip()
+    _mon = {'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
+            'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12}
+    # 18-Mar-2023 / 18 March 2023 / March 18, 2023
+    _m = re.match(r'^(\d{1,2})[- ]([A-Za-z]{3,9})[- .](\d{2,4})$', _raw)
+    if _m:
+        _d, _mo, _y = int(_m.group(1)), _mon.get(_m.group(2)[:3].lower()), int(_m.group(3))
+        _y = _y + 2000 if _y < 100 else _y
+        try:
+            _dt.date(_y, _mo, _d)
+            return _raw
+        except Exception:
+            return ''
+    _m = re.match(r'^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})$', _raw)
+    if _m:
+        _mo, _d, _y = _mon.get(_m.group(1)[:3].lower()), int(_m.group(2)), int(_m.group(3))
+        try:
+            _dt.date(_y, _mo, _d)
+            return _raw
+        except Exception:
+            return ''
+    # 2023-03-18 / 2023/03/18 / 2023.03.18
+    _m = re.match(r'^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$', _raw)
+    if _m:
+        try:
+            _dt.date(int(_m.group(1)), int(_m.group(2)), int(_m.group(3)))
+            return _raw
+        except Exception:
+            return ''
+    # 03/18/2023 / 18/03/2023：两个数字都≤12 时保留源顺序，
+    # 但仍校验两种解释至少一种成立（避免 13/45/2023 混入）
+    _m = re.match(r'^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$', _raw)
+    if _m:
+        _a, _b = int(_m.group(1)), int(_m.group(2))
+        _y = int(_m.group(3)); _y = _y + 2000 if _y < 100 else _y
+        _ok_md = _ok_dm = False
+        try:
+            _dt.date(_y, _a, _b); _ok_md = True
+        except Exception:
+            pass
+        try:
+            _dt.date(_y, _b, _a); _ok_dm = True
+        except Exception:
+            pass
+        if _ok_md or _ok_dm:
+            return _raw
+    return ''
+
+
+_COORD_DMS_RE = _re_hdr.compile(
+    r'^(?P<sign>[+\-])?(?P<d>\d{1,3})\s*[:°]\s*(?P<m>\d{1,2})\s*[:\']\s*'
+    r'(?P<s>\d{1,2}(?:\.\d+)?)\s*(?:"|\'\')?\s*(?P<hem>[NSEW])?$', _re_hdr.I)
+_COORD_DEC_RE = _re_hdr.compile(
+    r'^(?P<sign>[+\-])?(?P<v>\d{1,3}(?:\.\d+)?)\s*(?:[°]?\s*(?P<hem>[NSEW]))?$', _re_hdr.I)
+
+
+def _valid_coord(value, kind='lat'):
+    """经纬度有效性校验，支持度分秒/十进制度，返回原值或空串。
+
+    坐标不是"含数字"就能用：-25:43:44.558 是度分秒，TARGET/FINAL
+    的 "-" 是占位；还要验证分秒<60、纬度≤90、经度≤180。
+    """
+    _s = str(value or '').strip().replace('，', ',').strip()
+    if not _s or _s in ('-', '—', '--', 'N/A', 'NA'):
+        return ''
+    _kind = 'lon' if str(kind).lower().startswith('lon') else 'lat'
+    _sgn = -1 if _s.startswith('-') else 1
+    _m = _COORD_DMS_RE.match(_s)
+    if _m:
+        _d = int(_m.group('d')); _mi = int(_m.group('m')); _se = float(_m.group('s'))
+        if _mi >= 60 or _se >= 60:
+            return ''
+        _deg = _d + _mi / 60.0 + _se / 3600.0
+        if _m.group('sign') == '-':
+            _deg = -_deg
+        _hem = (_m.group('hem') or '').upper()
+        if _hem in ('S', 'W'):
+            _deg = -abs(_deg)
+        elif _hem in ('N', 'E'):
+            _deg = abs(_deg)
+        _lim = 90.0 if _kind == 'lat' else 180.0
+        return _s if abs(_deg) <= _lim else ''
+    _m = _COORD_DEC_RE.match(_s)
+    if _m:
+        _deg = float(_m.group('v')) * (-1 if _m.group('sign') == '-' else 1)
+        _hem = (_m.group('hem') or '').upper()
+        if _hem in ('S', 'W'):
+            _deg = -abs(_deg)
+        elif _hem in ('N', 'E'):
+            _deg = abs(_deg)
+        _lim = 90.0 if _kind == 'lat' else 180.0
+        return _s if abs(_deg) <= _lim else ''
+    return ''
+
+
+def _extract_coord_columns(words):
+    """按 BOREHOLE/TARGET/FINAL 三组列头提取经纬度，优先 BOREHOLE。
+
+    图头是三栏并排：TARGET/FINAL 可能只有 "-" 占位，BOREHOLE 才是
+    本井真实坐标。这里按列头 x 位置归属，而不是"含数字"或
+    "取第一个 LAT"这种硬规则。
+    """
+    _out = {}
+    try:
+        _heads = []
+        for _w in words:
+            _t = str(_w[4]).strip().upper()
+            if _t in ('TARGET', 'BOREHOLE', 'FINAL') and _w[1] < 145:
+                _heads.append((float(_w[0]), _t))
+        if not _heads:
+            return _out
+        _vals = {}
+        for _w in words:
+            _t = str(_w[4]).strip().upper()
+            if not (_t.startswith('LAT') or _t.startswith('LONG')):
+                continue
+            _x0, _y0, _x1 = float(_w[0]), float(_w[1]), float(_w[2])
+            _col = min(_heads, key=lambda _h: abs(_h[0] - _x0))[1]
+            # 同行右侧、间距不大的值（"-" 或 -25:43:44.558）
+            _cand = [q for q in words
+                     if abs(float(q[1]) - _y0) <= 3 and float(q[0]) > _x1
+                     and float(q[0]) - _x1 <= 70]
+            _val = str(_cand[0][4]).strip() if _cand else ''
+            _kind = 'lat' if _t.startswith('LAT') else 'lon'
+            if _valid_coord(_val, _kind):
+                _vals.setdefault(_col, {})[_kind] = _valid_coord(_val, _kind)
+        for _col in ('BOREHOLE', 'TARGET', 'FINAL'):
+            _p = _vals.get(_col) or {}
+            if _p.get('lat') and _p.get('lon'):
+                return {'latitude': _p['lat'], 'longitude': _p['lon'],
+                        'coordinate_column': _col.lower()}
+    except Exception:
+        pass
+    return _out
+
+
+_HEADER_STOP_RE = _re_hdr.compile(
+    r'\s+(?=(?:TARGET|BOREHOLE|FINAL|DATES|LOCATION|COORDINATES|GEOGRAPHICS'
+    r'|FORMATION\s+AT\s+TD|END\s+OF\s+WELL|WIRELINE\s+LOG|DRILLED|LAT\.|LONG\.'
+    r'|UTM|SPUD\s+DATE|FIELD|COUNTRY|STATE|DEPTH)\b)', _re_hdr.I)
+
+
 def parse_masterlog_page1(pdf_path):
     """【R108】按"录井图首页表头"版式直接解析（比纯文本正则可靠）。
 
@@ -4710,10 +5089,22 @@ def parse_masterlog_page1(pdf_path):
     for w in words:
         if len(w) < 5:
             continue
-        rows.setdefault(round(float(w[1]) / 6.0), []).append((float(w[0]), str(w[4])))
+        rows.setdefault(round(float(w[1]) / 6.0), []).append(
+            (float(w[0]), float(w[2]), str(w[4])))
     _rows = []
     for y in sorted(rows):
-        _rows.append(' '.join(t for _x, t in sorted(rows[y])))
+        _words = sorted(rows[y], key=lambda _t: _t[0])
+        _parts = []
+        _prev_x1 = None
+        for _x0, _x1, _t in _words:
+            # 【R159】同一 y 上相距 >55px 的 token 属于相邻栏（如
+            # "SPUD DATE:" 右边紧邻 "SEDIMENTARY BASIN: SANTOS"），
+            # 插 \x01 分隔，tail 只在本栏内取，禁止跨栏串值。
+            if _prev_x1 is not None and (_x0 - _prev_x1) > 55.0:
+                _parts.append('\x01')
+            _parts.append(_t)
+            _prev_x1 = _x1
+        _rows.append(' '.join(_parts))
     out['raw_rows'] = _rows
 
     _LAB = {
@@ -4721,33 +5112,69 @@ def parse_masterlog_page1(pdf_path):
         'well': ('Well Name',),
         'well_type': ('Well Type',),
         'country': ('Country',),
-        'spud_date': ('Spud-in Date', 'Spud Date'),
-        'td': ('TD Depth', 'Final Depth', 'Total Depth'),
+        'spud_date': ('Spud-in Date', 'Spud Date', 'Date Spudded'),
+        'td_date': ('End of Well', 'TD Date', 'Date TD Reached'),
+        # 【R160】不把 FINAL DEPHT 当成"正确标签"：源图是 DEPTH 的
+        # 拼写错误，先按词形/上下文归一成 FINAL DEPTH，再认作完钻井深。
+        'final_depth': ('Final Depth', 'Final Depth Drilled', 'Total Depth'),
+        'td': ('TD Depth', 'Total Depth'),
         'tvd': ('TVD Depth',),
         'field': ('Field Name', 'Field'),
-        'basin': ('Basin',),
+        'basin': ('Sedimentary Basin', 'Basin'),
     }
-    for _r in _rows:
-        _low = _r.lower()
+    _DATE_KEYS = ('spud_date', 'td_date')
+    for _i, _r in enumerate(_rows):
+        # 词形归一：DEPHT→DEPTH（编辑/OCR 常见换位），只在标签识别时
+        # 使用，不改原始 raw_rows；这是语义纠错，不是承认错拼。
+        _r_lab = re.sub(r'(?i)\bDEPHT\b', 'DEPTH', _r)
+        _low = _r_lab.lower()
         for _k, _labels in _LAB.items():
             if out['fields'].get(_k):
                 continue
             for _lb in _labels:
                 if _lb.lower() in _low:
-                    _tail = _r[_low.index(_lb.lower()) + len(_lb):]
+                    _tail = _r_lab[_low.index(_lb.lower()) + len(_lb):]
+                    # 只取本栏：遇到 \x01 即到相邻栏边界
+                    _tail = _tail.split('\x01')[0]
                     _tail = _tail.lstrip(' :').strip()
+                    # 【R159】同一单元格里仍可能把下一栏标签词粘进来
+                    # （"SANTOS TARGET BOREHOLE FINAL"/"CURACAO LAT.: -"），
+                    # 在已知标签词前截断，只留本字段值。
+                    _tail = _HEADER_STOP_RE.split(_tail, maxsplit=1)[0].strip()
                     # 同一条横排里右边是井身结构栏（36" to 45m），值只能截到分栏前
                     _v = re.split(
                         r'\s+(?=\d{1,2}(?:-\d/\d)?"|\d{1,2}"|to\s|\d{1,3}[.,]\d+\s*m)',
                         _tail)[0].strip()
                     _v = _v.rstrip(':').strip()
+                    if _k in _DATE_KEYS:
+                        # 【R160】日期不仅"像日期"，还要过日历有效性：
+                        # 03/18/2023 保留；XX/XX/2023、13/45/2023 丢弃。
+                        _v = _header_date_is_valid(_v)
+                        if not _v:
+                            for _nxt in _rows[_i + 1:_i + 3]:
+                                _v = _header_date_is_valid(
+                                    _extract_header_date(_nxt))
+                                if _v:
+                                    break
+                    elif _k == 'final_depth' and not _v:
+                        # FINAL DEPTH（源图错拼 DEPHT，已词形归一）与
+                        # 6543.0m 值分两行；仅当下一行确为"深度值"时收。
+                        for _nxt in _rows[_i + 1:_i + 2]:
+                            _m = re.search(
+                                r'(?:DRILLED\s*[:：]?\s*)?'
+                                r'([0-9]+(?:\.[0-9]+)?\s*m)', _nxt, re.I)
+                            if _m:
+                                _v = _m.group(1)
+                                break
                     if _v and not _v.endswith(':'):
                         out['fields'][_k] = _v[:60]
                     break
-        if 'latitude' in _low and 'latitude' not in str(out['fields'].get('coords', '')):
-            out['fields'].setdefault('latitude', _r.split(':', 1)[-1].strip()[:40])
-        if 'longitude' in _low:
-            out['fields'].setdefault('longitude', _r.split(':', 1)[-1].strip()[:40])
+        # 坐标不按"含数字"取，也不"取第一个 LAT"：按列头
+        # TARGET/BOREHOLE/FINAL 归属，度分秒/十进制都做范围校验，
+        # 优先 BOREHOLE 的真实井位（R160）。
+        _coords = _extract_coord_columns(words)
+        if _coords.get('latitude') and _coords.get('longitude'):
+            out['fields'].update(_coords)
         if 'rte' in _low:
             _m = re.search(r'RTE:\s*([0-9.]+)', _r, re.I)
             if _m:
@@ -5918,20 +6345,25 @@ def kb_cfg():
 
 
 def _kb_cat_cover():
-    """kb.db 各分类文档数（按 doc.path 关键词归类，缓存）。"""
+    """kb.db 各分类文档数：优先读预计算 kb_cat_cover，老库回退扫 path。"""
     global _KB_CAT_COVER
     if _KB_CAT_COVER is not None:
         return _KB_CAT_COVER
     out = {}
     try:
-        for r in _kb_conn().execute('SELECT path FROM doc'):
-            _p = str(r[0] or '')
-            for _k, _kws in _KB_CAT_KW.items():
-                if any(x in _p for x in _kws):
-                    out[_k] = out.get(_k, 0) + 1
-                    break
+        out = {r[0]: r[1] for r in _kb_conn().execute('SELECT kind,docs FROM kb_cat_cover')}
     except Exception:
         out = {}
+    if not out:
+        try:
+            for r in _kb_conn().execute('SELECT path FROM doc'):
+                _p = str(r[0] or '')
+                for _k, _kws in _KB_CAT_KW.items():
+                    if any(x in _p for x in _kws):
+                        out[_k] = out.get(_k, 0) + 1
+                        break
+        except Exception:
+            out = {}
     _KB_CAT_COVER = out
     return out
 
@@ -6101,10 +6533,22 @@ def _kb_short(s, n=220):
 
 
 def kb_stats():
-    """库资产统计（doc/chunk/案例/条款/区域标定/条目）。"""
+    """库资产统计：优先读 kb_catalog 预计算表，老库回退实时 COUNT。"""
     try:
         c = _kb_conn()
         q = lambda sql: c.execute(sql).fetchone()[0]
+        try:
+            cat = {r[0]: r[1] for r in c.execute('SELECT k,v FROM kb_catalog')}
+            if cat.get('doc'):
+                return {'ok': True, 'db': str(KB_DB_PATH),
+                        'doc': cat.get('doc', 0), 'chunk': cat.get('chunk', 0),
+                        'case_layer': cat.get('case_layer', 0),
+                        'clause': cat.get('clause', 0),
+                        'fact': cat.get('fact', 0), 'entity': cat.get('entity', 0),
+                        'region_calib': cat.get('region_calib', 0),
+                        'entries': len(kb_entries())}
+        except Exception:
+            pass
         return {'ok': True, 'db': str(KB_DB_PATH),
                 'doc': q('SELECT COUNT(*) FROM doc'),
                 'chunk': q('SELECT COUNT(*) FROM chunk'),
@@ -6228,12 +6672,35 @@ def _kb_tokens(text):
 
 
 def kb_search(q, limit=8):
-    """kb.db 全文检索（FTS5+bm25），返回带文件路径的片段（可溯源）。"""
+    """kb.db 全文检索：优先轻量 doc_search_fts（一文档一行），老库回退 doc_fts。"""
     fq = ' OR '.join('"%s"' % t.replace('"', '""') for t in _kb_tokens(q))
     if not fq:
         return []
+    c = _kb_conn()
+    # 新索引：FTS 直接出 doc_id/title/region/well，path 走 doc 主键单行取，避免大表 join
     try:
-        c = _kb_conn()
+        sql = ('SELECT doc_id, title, region, well, '
+               'snippet(doc_search_fts, 2, "[", "]", "…", 16) AS snip, '
+               'bm25(doc_search_fts) AS rank FROM doc_search_fts '
+               'WHERE doc_search_fts MATCH ? ORDER BY rank LIMIT ?')
+        rows = []
+        for r in c.execute(sql, [fq, int(limit)]):
+            _path = ''
+            try:
+                _pr = c.execute('SELECT path FROM doc WHERE id=?', (r['doc_id'],)).fetchone()
+                _path = _pr[0] if _pr else ''
+            except Exception:
+                pass
+            rows.append({'kind': 'doc', 'title': r['title'], 'path': _path,
+                         'region': r['region'], 'well': r['well'],
+                         'snippet': _kb_short(r['snip'], 300),
+                         'rank': round(float(r['rank']), 4)})
+        if rows:
+            return rows
+    except Exception:
+        pass
+    # 老索引回退（原实现，保留兼容）
+    try:
         sql = ('SELECT f.doc_id, f.title, d.path, d.region, d.well, '
                'snippet(doc_fts, 2, "[", "]", "…", 16) AS snip, bm25(doc_fts) AS rank '
                'FROM doc_fts f JOIN doc d ON d.id = f.doc_id '
@@ -6557,7 +7024,20 @@ def kb_evidence(well, formation='', depth=None, fluid='', profile='', country=''
 
 def kb_gate(well, formation='', depth=None, fluid='', profile='',
             min_score=None, country=''):
-    """解释前闸门：证据不足不放行，缺口随返回值一起给（便于补资料）。"""
+    """解释前闸门：证据不足不放行，缺口随返回值一起给（便于补资料）。
+
+    2026-12-01 R150：``logint.json`` 的 ``kb_framework.enabled`` 现在是**真开关**。
+    false 时闸门直接放行（保留证据卡与缺口信息，便于界面继续显示），不再用
+    阈值拦截解释；true 时维持原行为。
+    """
+    if not bool(kb_cfg().get('enabled', True)):
+        ev = kb_evidence(well, formation=formation, depth=depth, fluid=fluid,
+                         profile=profile, country=country)
+        return {'ok': True, 'allow': True, 'score': ev.get('score', 0),
+                'min_score': 0, 'disabled': True, 'missing': ev.get('missing', []),
+                'well': well, 'formation': formation,
+                'reason': '知识闸门已关闭（kb_framework.enabled=false）',
+                'evidence': ev}
     ms = (int(kb_cfg().get('gate_min') or KB_GATE_MIN)
           if min_score is None else int(min_score))
     ev = kb_evidence(well, formation=formation, depth=depth, fluid=fluid,
@@ -6664,7 +7144,11 @@ def kb_selftest(verbose=True):
             ev.get('score'), len(ev.get('items') or []),
             '/'.join(v or '-' for v in (ev.get('frame') or {}).values())))
     chk('闸门放行(阈0)', kb_gate('BET-1', min_score=0).get('allow') is True, '')
-    chk('闸门拦截(阈100)', kb_gate('BET-1', min_score=100).get('allow') is False, '')
+    if bool(kb_cfg().get('enabled', True)):
+        chk('闸门拦截(阈100)', kb_gate('BET-1', min_score=100).get('allow') is False, '')
+    else:
+        chk('闸门关闭时阈100仍放行',
+            kb_gate('BET-1', min_score=100).get('allow') is True, '')
     print('\n自检结果: %s（失败 %d 项）' % ('PASS' if not fails else 'FAIL', len(fails)))
     return len(fails)
 
@@ -8923,10 +9407,12 @@ def _build_methodology_section(results, config=None):
             lambda x: str(x).upper().strip() if x is not None else '')
         _cnt = _itp.value_counts()
         _order = ['OIL', 'GAS', 'WATER', 'DRY', 'GAS_POSSIBLE', 'OIL_POSSIBLE',
-                  'WATER_POSSIBLE']
+                  'WATER_POSSIBLE', 'OIL_WATER', 'OIL_GAS', 'GAS_WATER']
         _zh = {'OIL': '油层', 'GAS': '气层', 'WATER': '水层', 'DRY': '干层',
                'GAS_POSSIBLE': '可能气层', 'OIL_POSSIBLE': '可能油层',
-               'WATER_POSSIBLE': '可能水层'}
+               'WATER_POSSIBLE': '可能水层',
+               'OIL_WATER': '油水同层', 'OIL_GAS': '油气同层',
+               'GAS_WATER': '气水同层'}
         _parts = []
         for _k in _order:
             if _k in _cnt and _cnt[_k] > 0:
@@ -9107,35 +9593,56 @@ def _build_hc_reason_sections(results, config=None):
         _gmd = pd.to_numeric(gas_data[_gmd_col], errors='coerce')
         _tg = pd.to_numeric(gas_data[tg_col], errors='coerce') if tg_col else None
 
-    # ---- 切分储层流体段（连续相同结论；排除空/非储层/干层/致密层） ----
+    # ---- 切分储层流体段（优先按已并层的 LAYER_ID；排除空/非储层/干层/致密层） ----
     itp = df['INTERPRETATION'].apply(
         lambda x: str(x).upper().strip() if x is not None else '')
     skip = {'', 'NAN', 'NONE', 'UNDEFINED', 'NONRESERVOIR', 'NON-RESERVOIR', 'DRY', 'TIGHT'}
     segments = []
-    i = 0
-    n = len(df)
-    while i < n:
-        if itp.iloc[i] in skip:
-            i += 1
-            continue
-        seg_start = float(md.iloc[i])
-        lab = str(itp.iloc[i])
-        j = i + 1
-        while j < n and str(itp.iloc[j]) == lab:
-            j += 1
-        seg_end = float(md.iloc[j - 1])
-        segments.append((seg_start, seg_end, lab, i, j))
-        i = j
-    # 合并同结论相邻段（间隔 ≤ 3 个深度单位的小缺口容忍）
-    if len(segments) > 1:
-        _merged = [segments[0]]
-        for _s in segments[1:]:
-            _p = _merged[-1]
-            if _s[2] == _p[2] and (_s[0] - _p[1]) <= 3.0:
-                _merged[-1] = (_p[0], _s[1], _s[2], _p[3], _s[4])
-            else:
-                _merged.append(_s)
-        segments = _merged
+    _lid = None
+    if 'LAYER_ID' in df.columns:
+        _lid = pd.to_numeric(df['LAYER_ID'], errors='coerce')
+    if _lid is not None and _lid.notna().any():
+        # 【R163】报告层号与解释层表保持同一口径：层表已经把“同岩性、
+        # 无隔层、仅低孔致密段分开”的小层并成一层，报告不能再按
+        # 逐点 INTERPRETATION 重新切段，否则会出现层表 8 层、报告 20 段。
+        for _v in sorted(_lid.dropna().unique()):
+            _idx = df.index[_lid == _v]
+            if len(_idx) == 0:
+                continue
+            _labs = itp.iloc[_idx].value_counts()
+            if len(_labs) == 0:
+                continue
+            _lab = str(_labs.index[0])
+            if _lab in skip:
+                continue
+            _i0, _i1 = int(_idx.min()), int(_idx.max()) + 1
+            segments.append((float(md.iloc[_i0]), float(md.iloc[_i1 - 1]),
+                             _lab, _i0, _i1))
+    else:
+        i = 0
+        n = len(df)
+        while i < n:
+            if itp.iloc[i] in skip:
+                i += 1
+                continue
+            seg_start = float(md.iloc[i])
+            lab = str(itp.iloc[i])
+            j = i + 1
+            while j < n and str(itp.iloc[j]) == lab:
+                j += 1
+            seg_end = float(md.iloc[j - 1])
+            segments.append((seg_start, seg_end, lab, i, j))
+            i = j
+        # 合并同结论相邻段（间隔 ≤ 3 个深度单位的小缺口容忍）
+        if len(segments) > 1:
+            _merged = [segments[0]]
+            for _s in segments[1:]:
+                _p = _merged[-1]
+                if _s[2] == _p[2] and (_s[0] - _p[1]) <= 3.0:
+                    _merged[-1] = (_p[0], _s[1], _s[2], _p[3], _s[4])
+                else:
+                    _merged.append(_s)
+            segments = _merged
 
     # ---- 全井基线（有效数据中位数） ----
     def _base(s):
@@ -9173,7 +9680,8 @@ def _build_hc_reason_sections(results, config=None):
     _zh = {'GAS': '气层', 'OIL': '油层', 'WATER': '水层',
            'GAS_POSSIBLE': '可能气层', 'OIL_POSSIBLE': '可能油层',
            'WATER_POSSIBLE': '可能水层', 'GAS_PROBABLE': '较可能气层',
-           'OIL_PROBABLE': '较可能油层'}
+           'OIL_PROBABLE': '较可能油层', 'OIL_WATER': '油水同层',
+           'OIL_GAS': '油气同层', 'GAS_WATER': '气水同层'}
 
     sections = []
     layer_no = 0
@@ -16826,7 +17334,7 @@ class LithologyRecognizer:
     def __init__(self, data, depth_unit='ft', smooth=SMOOTH_PTS,
                  casing_mask=None, pe_reliable=True, profile_type='mixed',
                  neutron_reliable=True):
-        self.raw = data
+        self.raw = synthesize_iron_indices(data)
         self.depth_unit = str(depth_unit).lower()
         self.smooth = int(smooth)
         self.series = {}
@@ -17372,7 +17880,15 @@ class LithologyRecognizer:
         try:
             _dwfe = pd.to_numeric(self.raw.get('DWFE_WALK2'), errors='coerce')
             _dxfe = pd.to_numeric(self.raw.get('DXFE_WALK2'), errors='coerce')
-            _fden = pd.to_numeric(self.raw.get('RHOB'), errors='coerce')
+            # 【R162】本井密度列是 RHOZ，旧代码只认 RHOB → _fden 为空；
+            # 按 RHOZ→RHOB→DEN 回退，保证铁质火成岩密度判据生效。
+            _fden = None
+            for _c in ('RHOZ', 'RHOB', 'DEN'):
+                if _c in self.raw.columns:
+                    _s = pd.to_numeric(self.raw[_c], errors='coerce')
+                    if _s.notna().sum() >= max(5, int(len(self.raw) * 0.02)):
+                        _fden = _s
+                        break
             _fgr = pd.to_numeric(self.raw.get('GR'), errors='coerce')
             if _dwfe is not None and _fden is not None and _fgr is not None:
                 _fe_ig = ((_dwfe >= 0.045) & (_fden >= 2.70)
@@ -17385,6 +17901,47 @@ class LithologyRecognizer:
                             int(np.nansum(_fe_ig)))
         except Exception as _fe:
             logger.warning('铁质火成岩证据计算失败（跳过）: %s', _fe)
+        # 【R162】中低铁火山岩证据：3-SPS-109 深部 ECS[1] 仅 0.017-0.030
+        # （1-SPS-108 的 DWFE 阈值 0.045 不适用），但 Ca 崩塌、Si 升高、
+        # 密度/电阻率/Pe 同时抬升。用元素组合 + 曲线组合识别，不用深度写死。
+        _mafic_ig = None
+        try:
+            _mrt = None
+            for _c in ('RT', 'AT90', 'AT60'):
+                if _c in self.raw.columns:
+                    _mrt = pd.to_numeric(self.raw[_c], errors='coerce')
+                    break
+            _mpe = None
+            for _c in ('PE', 'PEFZ'):
+                if _c in self.raw.columns:
+                    _mpe = pd.to_numeric(self.raw[_c], errors='coerce')
+                    break
+            _mca = None
+            for _c in ('ECS-QUANTIELANPROFILE[3]', 'ECS_QUANTIELANPROFILE[3]'):
+                if _c in self.raw.columns:
+                    _mca = pd.to_numeric(self.raw[_c], errors='coerce')
+                    break
+            _msi = None
+            for _c in ('ECS-QUANTIELANPROFILE[0]', 'ECS_QUANTIELANPROFILE[0]'):
+                if _c in self.raw.columns:
+                    _msi = pd.to_numeric(self.raw[_c], errors='coerce')
+                    break
+            if (_dwfe is not None and _dxfe is not None
+                    and _fden is not None and _fgr is not None
+                    and _mrt is not None and _mpe is not None
+                    and _mca is not None and _msi is not None):
+                _mafic_ig = (
+                    (_dwfe >= 0.015) & (_dxfe >= 0.035)
+                    & (_fden >= 2.50) & (_fgr <= 180)
+                    & (_mrt >= 100.0) & (_mpe >= 4.2)
+                    & (_mca <= 0.40) & (_msi >= 0.28))
+                _mafic_ig = _mafic_ig.to_numpy(dtype=bool)
+                logger.info('中低铁火山岩证据: %d 点 '
+                            '(DWFE>=0.015, DXFE>=0.035, DEN>=2.50, RT>=100, '
+                            'PE>=4.2, Ca<=0.40, Si>=0.28)',
+                            int(np.nansum(_mafic_ig)))
+        except Exception as _mfe:
+            logger.warning('中低铁火山岩证据计算失败（跳过）: %s', _mfe)
         # 玄武岩段上下文扩展区间（元素测井锚段 + 曲线特征边界扩展）
         _bas_rng = (self._basalt_context_ranges(md)
                     if self.mineral_enabled else [])
@@ -17400,13 +17957,16 @@ class LithologyRecognizer:
                 lith[i] = 'casing'
                 why[i] = '套管内测井（泥浆/钢），不做岩性识别'
                 continue
-            # 【R149】铁质火成岩段：DWFE/DXFE 双铁指数 + 高密度 + 低-中 GR，
-            # 优先于元素反演的方解石主控（蚀变斜长石被误分解为方解石）。
-            if _fe_ig is not None and bool(_fe_ig[i]):
+            # 【R149/R162】铁质/中低铁火山岩段：DWFE/DXFE 铁指数 + 密度/电阻率
+            # + 元素 Ca 低/Si 高，优先于元素反演的方解石主控（蚀变斜长石被
+            # 误分解为方解石）。不用固定深度，按连续证据段判定。
+            _is_fe_ig = ((_fe_ig is not None and bool(_fe_ig[i]))
+                         or (_mafic_ig is not None and bool(_mafic_ig[i])))
+            if _is_fe_ig:
                 lith[i] = 'volcanic'
                 conf[i] = 7.0
-                why[i] = ('铁质火成岩: DWFE/DXFE 双铁指数高 + DEN>=2.70 '
-                          '(元素方解石主控不采信)')
+                why[i] = ('铁质/中低铁火山岩: DWFE/DXFE 铁指数 + 密度/电阻率/Pe '
+                          '+ 元素 Ca 低/Si 高（元素方解石主控不采信）')
                 continue
             # 玄武岩段上下文扩展【2026-10-16】：元素测井锚段边界外，
             # 曲线特征符合玄武岩的连续段直接判玄武岩（优先于矿物主控，
@@ -21109,6 +21669,19 @@ class WellLogProcessor:
             # 此前 CSV 在 Step 4 保存、REG 列与 rejudge 改判发生在其后，
             # 导致 CSV 缺 REG 列且 354 点 WATER→OIL 改判不落盘
             # （CSV/LAS/绘图必须共用同一份成果——一处一功能口径）。
+            # 【R149b】四同步：补回 DWFE/DXFE 到成果表，保证 CSV/LAS/DLIS/图
+            # 共用同一份曲线；只在缺失时补，已有列不覆盖。
+            try:
+                # quicklook / 部分工作流没有 self.raw，统一回退 results 里的原始表
+                _raw_for_attach = getattr(self, 'raw', None)
+                if _raw_for_attach is None:
+                    _raw_for_attach = self.results.get('raw_data')
+                self.results['processed_data'] = attach_raw_curves(
+                    self.results['processed_data'], _raw_for_attach,
+                    names=('DWFE_WALK2', 'DXFE_WALK2', 'LITHO_QE', 'LITHO_QE1',
+                           'CALI', 'BS'))
+            except Exception as _arc:
+                logger.warning('成果表补回原始曲线失败（不影响出图）: %s', _arc)
             processed_csv_path = well_output_dir / f"{well_name}_processed.csv"
             self.results['processed_data'].to_csv(processed_csv_path, index=False, encoding='utf-8')
             # 【R109】把 CSV 路径留在 results，后面补 FORMATION 列时还要重写这份文件
@@ -21218,6 +21791,21 @@ class WellLogProcessor:
                                 logger.info("交会图已保存: %s", _xp0)
                         except Exception as _ve:
                             logger.warning('交会图生成失败（不影响综合图）: %s', _ve)
+                    # 【R166】核磁谱图与一/二维解释图版：统一由 logvis 生成，
+                    # 仅当井目录已有核磁产物（processed + nmr latest CSV）时出图。
+                    if _pm == 'all':
+                        try:
+                            from logvis import visualize_nmr_project
+                            _wd = str(self.config.get('output_dir', 'output'))
+                            _nmade = visualize_nmr_project(
+                                str(self.config.get('well_name', '') or getattr(self, 'well_name', '')),
+                                out_dir=_wd,
+                                output_dir=os.path.join(_wd, 'nmr_charts'), dpi=180)
+                            if _nmade:
+                                logger.info('核磁谱图/解释图版已生成 %d 张，全部由 logvis 输出', len(_nmade))
+                        except Exception as _ne:
+                            logger.warning('核磁解释图版生成失败（不影响综合图）: %s', _ne)
+
                 else:
                     logger.error("无处理数据可可视化")
             
@@ -21589,16 +22177,24 @@ def _enrich_well_info(results, text_parts):
             'field': _mlf.get('field') or _design.get('field') or _design.get('structure'),
             'area': _mlf.get('basin') or _design.get('basin'),
             'well_type': _mlf.get('well_type') or _design.get('well_type'),
-            'log_date': _mlf.get('end_date') or _mlf.get('spud_date'),
+            'log_date': _mlf.get('log_date') or _mlf.get('end_date'),
             'spud_date': _mlf.get('spud_date'),
+            'td_date': _mlf.get('td_date') or _mlf.get('end_date'),
             'elevation': _mlf.get('elevation'),
             'final_depth': _mlf.get('final_depth') or _design.get('designed_td_m'),
             'rig': _mlf.get('rig') or _mlf.get('contractor'),
             'basin': _mlf.get('basin'),
         }
+        _DATE_KEYS = ('spud_date', 'td_date', 'log_date')
         _n_fill = 0
         for _k, _v in _map.items():
             _v = sanitize_header_value(_v)
+            if _k in _DATE_KEYS:
+                # 【R160】日期键只接受通过日历校验的 token；已有的脏值
+                # （盆地名/XX/XX/YYYY）先清掉，避免"非空值优先"永久固化。
+                _v = _header_date_is_valid(_v)
+                if well.get(_k) and not _header_date_is_valid(well.get(_k)):
+                    well.pop(_k, None)
             if _v and not sanitize_header_value(well.get(_k)):
                 well[_k] = _v
                 _n_fill += 1
@@ -21825,12 +22421,24 @@ def _mudlog_match_label(label):
 
     def _core(s):
         lbl = ' '.join(str(s).split()).lower().strip(':： ')
-        if not lbl or 'spuded' in lbl:
+        if not lbl:
             return None
+        # 【R159】"Date Spudded" 本身是合法标签，旧逻辑一律跳过导致图头
+        # Date Spudded 取不到值，只能被相邻栏盆地名顶替。
+        if 'spuded' in lbl or 'spudded' in lbl:
+            return 'spud_date' if 'date' in lbl else None
         if 'rkb' in lbl and 'msl' in lbl:
             return 'elevation_kb'
         if 'rkb' in lbl and 'gl' in lbl:
             return 'elevation_gl'
+        if 'well head' in lbl or 'ground level' in lbl:
+            return 'elevation_gl'
+        if lbl in ('rt', 'rte', 'rkb', 'kelly bushing'):
+            return 'elevation_kb'
+        if ('final' in lbl and 'depth' in lbl):
+            return 'final_depth'
+        if 'mudlog' in lbl or 'mud logging' in lbl:
+            return 'mud_contractor'
         if re.search(r'\bspud\b', lbl) and 'date' in lbl:
             return 'spud_date'
         if re.search(r'\btd\b', lbl) and 'date' in lbl:
@@ -21859,19 +22467,23 @@ def _mudlog_match_label(label):
             return 'x_coordinate'
         if ('coordinate' in lbl or 'location' in lbl) and re.search(r'\by\b', lbl):
             return 'y_coordinate'
-        if lbl == 'company':
+        if lbl in ('company', 'operator', 'company name'):
             return 'company'
-        if lbl == 'well':
+        if lbl in ('well', 'well name'):
             return 'well_name'
-        if lbl == 'field':
+        if lbl in ('field', 'field name'):
             return 'field_name'
-        if lbl == 'region':
+        if 'sedimentary basin' in lbl or lbl == 'basin':
+            return 'basin'
+        if 'region' in lbl:
             return 'area'
         if 'classification' in lbl:
             return 'classification'
         return None
 
     lbl = ' '.join(str(label).split()).lower().strip(':： ')
+    # 【R160】词形纠错后再识别；不把 OCR 错拼 DEPHT 当正确标签
+    lbl = re.sub(r'\bdepht\b', 'depth', lbl)
     _k = _core(lbl)
     if _k:
         return _k
@@ -21955,41 +22567,81 @@ def extract_mudlog_header(pdf_path):
             parts = ' '.join(_w[4] for _w in cut).strip().split()
             while len(parts) > 1 and parts[-1].strip(':，。').lower() in _MUDLOG_LABEL_KEYWORDS:
                 parts.pop()
-            return ' '.join(parts).strip()
+            _v = ' '.join(parts).strip()
+            # R159：同栏尾部的下一标签词（SANTOS TARGET / CURACAO LAT.）截掉
+            return _HEADER_STOP_RE.split(_v, maxsplit=1)[0].strip()
 
         # ---- 每行按冒号切分为 (label, value) 段；无冒号行整行视为标签 ----
+        def _looks_value(txt):
+            """无冒号行是否像"值"（日期/数字），而不是标签词。"""
+            _s = ' '.join(str(txt).split()).strip()
+            if not _s:
+                return False
+            if _header_date_is_valid(_s):
+                return True
+            return bool(re.match(r'^[-+]?\d[\d.,]*(?:\s*\([^)]*\))?(?:\s*(?:m|ft|in))?$',
+                                 _s, re.I))
+
         seg_rows = []
         for _yc, ws in rows:
             ws = sorted(ws, key=lambda _w: _w[0])
-            colons = [i for i, _w in enumerate(ws) if _w[4] == ':']
+            # 【R159】本井 PDF 的冒号粘在标签末词上（"SPUD DATE:" /
+            # "SEDIMENTARY BASIN:"），旧逻辑只认独立 ":" token，
+            # 整页零分段 → extract_mudlog_header 返回 {}。
+            colons = [i for i, _w in enumerate(ws)
+                      if _w[4] == ':' or _w[4].endswith(':')]
             if not colons:
-                seg_rows.append([(' '.join(_w[4] for _w in ws), '')])
+                _txt = ' '.join(_w[4] for _w in ws)
+                if _looks_value(_txt):
+                    seg_rows.append([('', _txt)])
+                else:
+                    seg_rows.append([(_txt, '')])
                 continue
             segs = []
             for si, ci in enumerate(colons):
                 lo = (colons[si - 1] + 1) if si else 0
                 label = ' '.join(_w[4] for _w in ws[lo:ci])
+                if ws[ci][4] != ':':
+                    label = (label + ' ' + ws[ci][4]).strip()
                 _hi = colons[si + 1] if si + 1 < len(colons) else len(ws)
-                segs.append((label, _clean_value(ws[ci + 1:_hi])))
+                segs.append((label.rstrip(':'), _clean_value(ws[ci + 1:_hi])))
             seg_rows.append(segs)
 
         # ---- 标签匹配 + 未决标签绑定（数值行冒号前无标签→上一行标签的值） ----
+        _DATE_KEYS = ('spud_date', 'td_date', 'log_date')
         pending = None   # (row_idx, key)
         for ri, segs in enumerate(seg_rows):
             for label, value in segs:
                 if not label.strip():
                     if (pending and ri - pending[0] <= 2 and value
                             and pending[1] not in out):
-                        out[pending[1]] = value
-                        pending = None
+                        _pv = _header_date_is_valid(value) if pending[1] in _DATE_KEYS else value
+                        if _pv:
+                            out[pending[1]] = _pv
+                            pending = None
                     continue
                 key = _mudlog_match_label(label)
                 if not key:
                     continue
                 if value:
-                    if key not in out:
-                        out[key] = value
-                    pending = None
+                    _nv = _header_date_is_valid(value) if key in _DATE_KEYS else value
+                    if key in ('latitude', 'longitude'):
+                        # 【R160】坐标有效性按度分秒/十进制+范围校验，
+                        # 不是"含数字"；TARGET/FINAL 的 "-" 直接跳过，
+                        # 后续 BOREHOLE 的 -25:43:44.558 才会被收。
+                        _nv = _valid_coord(value, key)
+                        if not _nv:
+                            pending = (ri, key)
+                            continue
+                    if _nv and key not in out:
+                        out[key] = _nv
+                        pending = None
+                    elif key in _DATE_KEYS and key not in out:
+                        # 同日相邻栏粘来的"盆地名"不是日期：保留 pending，
+                        # 让下一行的 03/18/2023 绑定进来（R159）。
+                        pending = (ri, key)
+                    else:
+                        pending = None
                 elif key not in out:
                     pending = (ri, key)
         return out
@@ -22018,7 +22670,9 @@ _ML_KV_MAP = {
     'rte': 'elevation_kb',
     'rkb-gl': 'elevation_gl_diff',
     'spud-in date': 'spud_date', 'spud in date': 'spud_date',
+    'spud date': 'spud_date', 'date spudded': 'spud_date',
     'drilling end date': 'td_date', 'td date': 'td_date',
+    'end of well': 'td_date', 'date td reached': 'td_date',
     'date': 'log_date',
     'depth': 'total_depth_driller',
     'wellsite geologist': 'wellsite_geologist',
@@ -22044,7 +22698,7 @@ def extract_mudlog_flat_kv(pdf_path, max_pages=2):
     except Exception as e:
         logger.warning("录井图平面键值提取失败: %s", e)
         return out
-    for m in re.finditer(r'([A-Za-z][A-Za-z0-9 /\-\_\.&]{1,40}?)\s*[:：]\s*([^\n|]{1,60})',
+    for m in re.finditer(r'([A-Za-z][A-Za-z0-9 /\-\_\.&]{1,40}?)[ \t]*[:：][ \t]*([^\n|]{1,60})',
                          txt):
         label = ' '.join(m.group(1).split()).lower().strip(' :')
         key = _ML_KV_MAP.get(label)
@@ -22054,6 +22708,9 @@ def extract_mudlog_flat_kv(pdf_path, max_pages=2):
         while len(parts) > 1 and parts[-1].strip(':，。|').lower() in _MUDLOG_LABEL_KEYWORDS:
             parts.pop()
         val = ' '.join(parts).strip(' :：|')
+        # 【R159】日期键只收日期 token；`\s*`跨行会把下一行盆地名抓成值
+        if key in ('spud_date', 'td_date', 'log_date'):
+            val = _header_date_is_valid(val)
         if val and not val.startswith('-999'):
             out[key] = val
     return out
@@ -22601,6 +23258,23 @@ def collect_well_info(results, well_dir):
                 return _s
         return ''
 
+    def _date_first(*vals):
+        """日期字段专用：只接受日期 token，拒收盆地名/XX/XX 占位（R159）。"""
+        for _v in vals:
+            _d = _header_date_is_valid(_v)
+            if _d:
+                return _d
+        return ''
+
+    def _coord_first(*vals):
+        """坐标专用：拒收 "-" 占位；老 info.json 里的 "-" 不能再压住
+        录井图 BOREHOLE 的真实经纬度（R159）。"""
+        for _v in vals:
+            _s = str(_v).strip() if _v is not None else ''
+            if _s and _s not in ('-', '—', '--', 'N/A', 'NA') and re.search(r'\d', _s):
+                return _s
+        return ''
+
     json_path = well_info_json_path(well_dir, well.get('well_name'))
     cfg = {}
     existed = False
@@ -22696,17 +23370,17 @@ def collect_well_info(results, well_dir):
         'country':        _country_norm,
         'classification': _first(legacy.get('classification'), _ml.get('classification'),
                                  _geo.get('classification')),
-        'spud_date':      _first(legacy.get('spud_date'), _ml.get('spud_date'), well.get('spud_date')),
-        'td_date':        _first(legacy.get('td_date'), _ml.get('td_date'), well.get('td_date')),
+        'spud_date':      _date_first(legacy.get('spud_date'), _ml.get('spud_date'), well.get('spud_date')),
+        'td_date':        _date_first(legacy.get('td_date'), _ml.get('td_date'), well.get('td_date')),
         # 【2026-10-14 二十轮】date 改名 log_date（测井日期）；旧 legacy/json 'date' 键兼容回退
-        'log_date':       _first(legacy.get('log_date'), legacy.get('date'),
-                                 well.get('log_date'), well.get('date'),
-                                 _tr.get('log_date')),
+        'log_date':       _date_first(legacy.get('log_date'), legacy.get('date'),
+                                      well.get('log_date'), well.get('date'),
+                                      _tr.get('log_date')),
         'process_date':   _first(legacy.get('process_date'), well.get('process_date')),
-        'latitude':       _first(legacy.get('latitude'), _ml.get('latitude'), well.get('latitude')),
-        'longitude':      _first(legacy.get('longitude'), _ml.get('longitude'), well.get('longitude')),
-        'x_coordinate':   _first(legacy.get('x_coordinate'), _ml.get('x_coordinate'), _geo.get('x_coordinate'), _lx),
-        'y_coordinate':   _first(legacy.get('y_coordinate'), _ml.get('y_coordinate'), _geo.get('y_coordinate'), _ly),
+        'latitude':       _coord_first(legacy.get('latitude'), _ml.get('latitude'), well.get('latitude')),
+        'longitude':      _coord_first(legacy.get('longitude'), _ml.get('longitude'), well.get('longitude')),
+        'x_coordinate':   _coord_first(legacy.get('x_coordinate'), _ml.get('x_coordinate'), _geo.get('x_coordinate'), _lx),
+        'y_coordinate':   _coord_first(legacy.get('y_coordinate'), _ml.get('y_coordinate'), _geo.get('y_coordinate'), _ly),
         'elevation_gl':   _first(legacy.get('elevation_gl'), _ml.get('elevation_gl'), param.get('elevation_ground_level')),
         'elevation_kb':   _first(legacy.get('elevation_kb'), _ml.get('elevation_kb'), param.get('elevation_kelly_bushing')),
         'elevation_df':   _first(legacy.get('elevation_df'), _ml.get('elevation_df'), param.get('elevation_drill_floor')),
@@ -22804,9 +23478,16 @@ def collect_well_info(results, well_dir):
     if not str(cfg.get('log_date') or '').strip() and str(cfg.get('date') or '').strip():
         cfg['log_date'] = cfg['date']
     # json 非空值覆盖; json 未含/为空的键回退自动提取值
+    # 【R159】"-" 坐标占位、XX/XX/YYYY 日期占位不是"人工修改值"，
+    # 不能压住本次从录井图提取到的真实值。
+    _PH = ('-', '—', '--', 'N/A', 'NA')
     for _k, _v in list(final.items()):
         _cv = str(cfg.get(_k) or '').strip()
         if _cv:
+            if _k in ('latitude', 'longitude', 'x_coordinate', 'y_coordinate') and _cv in _PH:
+                continue
+            if _k in ('spud_date', 'td_date', 'log_date') and not _header_date_is_valid(_cv):
+                continue
             final[_k] = _cv
     cfg = {k: v for k, v in final.items() if str(v).strip()}
 
@@ -22822,6 +23503,22 @@ def collect_well_info(results, well_dir):
                 for _k, _v in _sec.items():
                     if _k.startswith('_') or not isinstance(_v, (str, int, float)):
                         continue
+                    # 【R159】旧 json 的 "-" 坐标 / XX/XX/YYYY 日期是占位，
+                    # 不是人工值；本次提取到真值时必须替换，否则会永久卡住。
+                    if _k in ('latitude', 'longitude', 'x_coordinate', 'y_coordinate'):
+                        if str(_v or '').strip() in ('-', '—', '--', 'N/A', 'NA'):
+                            _rv = str(final.get(_k) or '').strip()
+                            if _rv and _rv not in ('-', '—', '--', 'N/A', 'NA'):
+                                _sec[_k] = _rv
+                                _n_fill += 1
+                            continue
+                    if _k in ('spud_date', 'td_date', 'log_date'):
+                        if not _header_date_is_valid(_v):
+                            _rv = _header_date_is_valid(final.get(_k))
+                            if _rv:
+                                _sec[_k] = _rv
+                                _n_fill += 1
+                            continue
                     if not str(_v or '').strip():
                         _nv = str(final.get(_k) or '').strip()
                         if _nv:
@@ -23094,7 +23791,7 @@ def collect_well_info(results, well_dir):
             json_path.parent.mkdir(parents=True, exist_ok=True)
             json_path.write_text(json.dumps(settings, ensure_ascii=False, indent=2),
                                  encoding='utf-8')
-            print(f"  井信息: 已生成 {json_path}（可人工修改, 处理与出图直接调用）")
+            print(f'  井信息: 已生成 {json_path}（可人工修改, 处理与出图直接调用）')
         except Exception as e:
             logger.warning("井信息 json 写入失败: %s", e)
 
@@ -23140,6 +23837,16 @@ def quicklook_well(well_dir=None, config_file=None, gas_file=None, las_file=None
       4. 知识摘要写入 logKnow 知识库
     """
     _arg_cfg = config_file
+
+    # 【诊断】LOGINT_QL_TRACE=1 时每 20 秒把所有线程栈打到 stderr，
+    # 用于定位 quicklook 在出图阶段无 CPU 占用、不返回的问题。
+    if os.environ.get('LOGINT_QL_TRACE'):
+        try:
+            import faulthandler
+            faulthandler.dump_traceback_later(20, repeat=True)
+            print('[诊断] quicklook 线程栈定时输出已开启（20s）')
+        except Exception:
+            pass
 
     print("\n" + "=" * 70)
     print("         ⚡ quick look 快速解释模块")
@@ -23347,9 +24054,23 @@ def quicklook_well(well_dir=None, config_file=None, gas_file=None, las_file=None
         results['well_knowledge'] = _wk
         try:
             from logsys.well_knowledge import ingest_well_knowledge_db
-            ingest_well_knowledge_db(well_dir, well_name=well_name,
-                                     results=results, md_path=str(_wk_md))
-            results['well_knowledge_db'] = 'data/kb/kb.db'
+            # 【R158】kb.db 已到 6.3GB、doc_fts 的 doc_id 是 UNINDEXED，
+            # DELETE FROM doc_fts WHERE doc_id=? 会全表扫描，quicklook 在这里
+            # 一卡十几分钟且不出图。知识入库交给每日更新；quicklook 默认跳过。
+            _kb_ingest = os.environ.get('LOGINT_QL_FORCE_KB_INGEST') == '1'
+            _kb_db = Path(__file__).resolve().parent / 'data' / 'kb' / 'kb.db'
+            _kb_large = (_kb_db.exists()
+                         and _kb_db.stat().st_size > 2 * 1024 ** 3)
+            if _kb_large and not _kb_ingest:
+                logger.warning(
+                    'kb.db %.2f GB，quicklook 跳过同步知识入库（交每日更新；'
+                    '需要强制入库时设 LOGINT_QL_FORCE_KB_INGEST=1）',
+                    _kb_db.stat().st_size / (1024 ** 3))
+                results['well_knowledge_db_skipped'] = 'large-kb'
+            else:
+                ingest_well_knowledge_db(well_dir, well_name=well_name,
+                                         results=results, md_path=str(_wk_md))
+                results['well_knowledge_db'] = 'data/kb/kb.db'
         except Exception as _wkdb:
             logger.warning('井知识写入 kb.db 失败（保留文件/索引）: %s', _wkdb)
         try:
@@ -23589,6 +24310,22 @@ except Exception:
 # 自检项清单（供静默模式复用）
 _SELFTEST_GROUPS = None
 
+def selftest_workbench_constants():
+    """R150：工作台启动常量存在（缺失会在建树时 NameError，编译查不出）。"""
+    errors = []
+    try:
+        from logsys import project_browser as _pb
+    except Exception as e:
+        return ['工作台模块导入失败: %s' % e]
+    for _name, _off in (('TREE_COLUMN_ROLE', 200), ('TREE_DATASET_ROLE', 201)):
+        _want = _pb.Qt.UserRole + _off
+        _got = getattr(_pb, _name, None)
+        if _got != _want:
+            errors.append('工作台常量 %s=%r，应为 %r（启动会 NameError）'
+                          % (_name, _got, _want))
+    return errors
+
+
 def _selftest_groups():
     global _SELFTEST_GROUPS
     if _SELFTEST_GROUPS is None:
@@ -23600,6 +24337,7 @@ def _selftest_groups():
             ('沉积相与相名一致性', selftest_facies_names),
             ('绘图道岩性来源', selftest_plot_uses_mc),
             ('剖面/岩性防翻回归', selftest_profile_no_flip),
+            ('工作台启动常量', selftest_workbench_constants),
         ]
     return _SELFTEST_GROUPS
 
@@ -25135,9 +25873,80 @@ _SEAL_CN = {'halite': '盐岩', 'salt': '盐岩', '盐岩': '盐岩',
 #      旧口径 <0.6m 才并，0.6m 恰卡边界漏并）时，若目标为油气层，
 #      被并入层 Sw 中位 > 0.85 或 RT 中位 < 1.0（水的铁证）→ 拒绝合并并
 #      留痕（R58b 铁律：升级为油气不得违背水铁证）。
-_INTERP_MERGE_GAP_M = 1.5
+_INTERP_MERGE_GAP_M = 0.5
 _INTERP_MIN_LAYER_M = 1.0
 _INTERP_HARD_ABSORB_M = 0.6
+# 【R163→R164】同岩性连续并层：只允许跨过 ≤0.5m、且层间确为同一岩性、
+# 没有泥岩/膏盐/致密灰岩隔层的微小间断。4–6m 致密灰岩夹层、>1m 致密
+# 灰岩层一律作隔层，不得跨并（用户 2026-12-02 否决 R163 的 10m 激进规则）。
+_INTERP_CONT_LITH_GAP_M = 0.5
+# 【R166 2026-12-03 用户定案】并层判据由"总间隔"改为"层间致密段厚度"：
+#   用户的"间隔"是上一层底→下一层顶，但那只是几何距离；真正决定是否同一层的
+#   是层间被孔隙度截止值切掉的致密段有多厚（2/3 号层几何间隔 1.52m，POR<0.05
+#   只有 1.22m；而 5.79m 的致密夹层不能跨）。规则：
+#     T = 层间 PHI < 阈值 的累计厚度；T ≤ 1.0m → 并层（不看总间隔）；
+#     阈值：油层用井级/地区 cutoff（默认 0.06），气层放宽到 0.05。
+#   同时允许跨结论合并：油+水→OIL_WATER、油+气→OIL_GAS、气+水→GAS_WATER。
+_INTERP_TIGHT_MAX_M = 1.0
+_INTERP_GAS_TIGHT_POR = 0.05
+# 可合并结论对 → 合并后的层标签（用户：油水层合成油水同层、油气层合成油气同层）
+_COMBINE_LABELS = {
+    ('OIL', 'WATER'): 'OIL_WATER', ('WATER', 'OIL'): 'OIL_WATER',
+    ('OIL', 'GAS'): 'OIL_GAS', ('GAS', 'OIL'): 'OIL_GAS',
+    ('GAS', 'WATER'): 'GAS_WATER', ('WATER', 'GAS'): 'GAS_WATER',
+}
+_COMBINED_LABELS = ('OIL_WATER', 'OIL_GAS', 'GAS_WATER')
+# 合并层的中文名（层表/报告/图例统一口径）
+_COMBINED_CN = {'OIL_WATER': '油水同层', 'OIL_GAS': '油气同层',
+                'GAS_WATER': '气水同层'}
+
+
+def combine_layer_labels(a, b):
+    """两层结论合并后的标签：同结论→自身；油+水/油+气/气+水→同层；
+    其余组合返回 None（不同层，不并）。"""
+    _a = str(a or '').strip().upper()
+    _b = str(b or '').strip().upper()
+    if not _a or not _b:
+        return None
+    if _a == _b:
+        return _a
+    return _COMBINE_LABELS.get((_a, _b))
+
+
+def layer_tight_por_threshold(*labels):
+    """层间致密判定阈值：气层用 0.05（放宽），其余用井级/地区孔隙度 cutoff。"""
+    _cut = None
+    try:
+        _cut = get_active_cutoffs().get('por_hc')
+    except Exception:
+        _cut = None
+    _base = float(_cut) if _cut else 0.06
+    _labs = {str(x or '').strip().upper() for x in labels}
+    if _labs & {'GAS', 'OIL_GAS', 'GAS_WATER'}:
+        return min(_base, _INTERP_GAS_TIGHT_POR)
+    return _base
+
+
+def tight_thickness_between(md_values, phi_values, g0, g1, thr):
+    """层间 (g0, g1) 内 PHI < thr 的累计厚度（米）。
+
+    【R166】并层判据的核心量：致密段实际厚度，而不是几何间隔。
+    返回 (厚度, 采样点数, 采样间隔)。
+    """
+    import numpy as _np
+    md = _np.asarray(md_values, dtype=float)
+    phi = _np.asarray(phi_values, dtype=float)
+    msk = (md > float(g0) + 1e-6) & (md < float(g1) - 1e-6)
+    if not msk.any():
+        return 0.0, 0, 0.0
+    _md = md[msk]
+    _dz = float(_np.median(_np.diff(_md))) if len(_md) > 1 else 0.1524
+    _phi = phi[msk]
+    _phi = _phi[_np.isfinite(_phi)]
+    if len(_phi) == 0:
+        return 0.0, 0, _dz
+    _k = int((_phi < float(thr)).sum())
+    return _k * _dz, _k, _dz
 
 
 def _merge_interpretation_layers(layers, merge_gap=None, min_layer=None,
@@ -25153,7 +25962,8 @@ def _merge_interpretation_layers(layers, merge_gap=None, min_layer=None,
     # 其它剖面维持 hard_absorb(0.6m)
     diff_absorb = (hard_absorb if diff_absorb is None else diff_absorb)
     _hc = {'OIL', 'GAS', 'OIL_POSSIBLE', 'GAS_POSSIBLE',
-           'CONDENSATE', 'OIL_PROBABLE', 'GAS_PROBABLE'}
+           'CONDENSATE', 'OIL_PROBABLE', 'GAS_PROBABLE',
+           'OIL_WATER', 'OIL_GAS', 'GAS_WATER'}
 
     def _absorb(tgt, src):
         """把 src 并入 tgt（tgt 结论/岩性保留），中值按点数加权近似。"""
@@ -25165,19 +25975,47 @@ def _merge_interpretation_layers(layers, merge_gap=None, min_layer=None,
                 if _k in tgt or _k in src:
                     tgt[_k] = (float(tgt.get(_k) or 0.0) * _n0
                                + float(src.get(_k) or 0.0) * _n1) / _tot
+        # 【R166】保留被并子层（顶/底/结论），供层表 SUB_LAYERS 回溯
+        _subs = list(tgt.get('subs') or [(float(tgt['top']), float(tgt['bot']),
+                                          tgt.get('lab'))])
+        _subs += list(src.get('subs') or [(float(src['top']), float(src['bot']),
+                                           src.get('lab'))])
+        tgt['subs'] = _subs
         tgt['top'] = min(float(tgt['top']), float(src['top']))
         tgt['bot'] = max(float(tgt['bot']), float(src['bot']))
         tgt['n'] = _tot
 
+    def _substantive(_L):
+        """有实体厚度的层（≥min_layer 且 ≥5 点）。1 点/0m 噪声不得改变邻层结论。"""
+        return ((float(_L['bot']) - float(_L['top'])) >= min_layer
+                and int(_L.get('n', 0)) >= 5)
+
     def _pass_same(_ls):
         out = []
         for _L in _ls:
-            if out and out[-1].get('gi') == _L.get('gi') \
-                    and out[-1].get('lab') == _L.get('lab') \
-                    and float(_L['top']) - float(out[-1]['bot']) <= merge_gap:
-                _absorb(out[-1], _L)
-            else:
-                out.append(dict(_L))
+            if out:
+                _lab = combine_layer_labels(out[-1].get('lab'), _L.get('lab'))
+                _near = (float(_L['top']) - float(out[-1]['bot']) <= merge_gap
+                         or bool(_L.get('cont_prev')))
+                # 【R166】跨结论合并要求两侧都是有实体厚度的层：6487.52m 的
+                # 单点 WATER 曾把 2.1m 的 OIL 层改名成"油水同层"，必须拦住
+                if (_lab and _lab != out[-1].get('lab')
+                        and not (_substantive(out[-1]) and _substantive(_L))):
+                    _lab = (out[-1].get('lab')
+                            if out[-1].get('lab') == _L.get('lab') else None)
+                if (_lab and out[-1].get('gi') == _L.get('gi') and _near):
+                    _absorb(out[-1], _L)
+                    # 【R166】跨结论合并：油+水→油水同层、油+气→油气同层
+                    if _lab != out[-1].get('lab'):
+                        logger.info('R166 跨结论并层: %.1f-%.1fm(%s) + '
+                                    '%.1f-%.1fm(%s) → %s',
+                                    float(out[-1]['top']), float(out[-1]['bot']),
+                                    out[-1].get('lab'), float(_L['top']),
+                                    float(_L['bot']), _L.get('lab'), _lab)
+                        out[-1]['lab'] = _lab
+                        out[-1]['combined'] = True
+                    continue
+            out.append(dict(_L))
         return out
 
     def _pass_thin(_ls):
@@ -25247,6 +26085,109 @@ def _merge_interpretation_layers(layers, merge_gap=None, min_layer=None,
         _cur = _pass_same(_cur)
         _cur = _pass_thin(_cur)
         if len(_cur) == _n0:
+            break
+    return _cur
+
+
+def porosity_values_for_tight(data):
+    """层间致密判据用的孔隙度序列（优先 PHI=小数；无 PHI 回退 POR 并归一）。"""
+    import numpy as _np
+    if data is None:
+        return None
+    if 'PHI' in data.columns:
+        return pd.to_numeric(data['PHI'], errors='coerce').values.astype(float)
+    if 'POR' in data.columns:
+        _p = pd.to_numeric(data['POR'], errors='coerce').values.astype(float)
+        _p = _np.where(_p > 1.5, _p / 100.0, _p)
+        return _p
+    return None
+
+
+def _consolidate_same_lith_layers(layers, data, max_gap=None):
+    """【R166】把同岩性、结论相同或可合并（油+水/油+气/气+水）的相邻层再并一次，
+    判据是**层间致密段厚度**：T = 层间 PHI<阈值 的累计厚度 ≤ 1.0m 即并，
+    不看上一层底到下一层顶的几何间隔；层间出现泥岩/膏盐或岩性突变则不并。
+    阈值按流体分：油层用孔隙度 cutoff（默认 0.06），气层放宽到 0.05。
+    """
+    if not layers or data is None or 'MD' not in data.columns:
+        return layers
+    _lim = float(max_gap if max_gap is not None else _INTERP_CONT_LITH_GAP_M)
+    if 'LITHOLOGY' not in data.columns:
+        return layers
+    _mdv = pd.to_numeric(data['MD'], errors='coerce').values
+    _phiv = porosity_values_for_tight(data)
+    _lith = (data['LITHOLOGY'].astype(str).str.strip().str.lower()
+             .replace({'nan': '', 'none': ''}).values)
+    _cur = [dict(x) for x in layers]
+    _changed = True
+    while _changed:
+        _changed = False
+        for _i in range(len(_cur) - 1):
+            _a, _b = _cur[_i], _cur[_i + 1]
+            _la = str(_a.get('lith') or '').strip().lower()
+            _lb = str(_b.get('lith') or '').strip().lower()
+            _lab_new = combine_layer_labels(_a.get('lab'), _b.get('lab'))
+            if (_a.get('gi') != _b.get('gi') or not _lab_new
+                    or not _la or _la != _lb):
+                continue
+            _g0, _g1 = float(_a['bot']), float(_b['top'])
+            _gap = _g1 - _g0
+            if _gap <= 0:
+                continue
+            if _phiv is not None:
+                _thr = layer_tight_por_threshold(_a.get('lab'), _b.get('lab'))
+                _T, _nk, _dz = tight_thickness_between(_mdv, _phiv, _g0, _g1, _thr)
+                if _T > _INTERP_TIGHT_MAX_M:
+                    continue
+            else:
+                # 无孔隙度曲线时退回几何间隔口径（≤0.5m）
+                if _gap > _lim:
+                    continue
+                _T, _thr = _gap, 0.0
+            _msk = (_mdv > _g0 + 1e-6) & (_mdv < _g1 - 1e-6)
+            if not _msk.any():
+                continue
+            _gl = _lith[_msk]
+            _gl = _gl[_gl != '']
+            if len(_gl) == 0:
+                continue
+            _gset = set(str(x) for x in _gl)
+            if any(x in _SEAL_LITHS for x in _gset):
+                continue
+            if len(_gset) != 1 or next(iter(_gset)) != _la:
+                continue
+            _na, _nb = int(_a.get('n', 0)), int(_b.get('n', 0))
+            _nt = _na + _nb
+            # 【R166】只有两侧都是有实体厚度的层才允许改结论（避免单点水/干
+            # 噪声把整层改名）；否则保留上层结论，仅归并深度
+            _sub_a = ((float(_a['bot']) - float(_a['top'])) >= _INTERP_MIN_LAYER_M
+                      and _na >= 5)
+            _sub_b = ((float(_b['bot']) - float(_b['top'])) >= _INTERP_MIN_LAYER_M
+                      and _nb >= 5)
+            if _lab_new != str(_a.get('lab') or '').upper() and not (_sub_a and _sub_b):
+                _lab_new = _a.get('lab')
+            _merged = dict(_a)
+            _subs = list(_merged.get('subs') or [(float(_a['top']),
+                                                  float(_a['bot']), _a.get('lab'))])
+            _subs += list(_b.get('subs') or [(float(_b['top']),
+                                              float(_b['bot']), _b.get('lab'))])
+            _merged['subs'] = _subs
+            _merged['bot'] = max(float(_a['bot']), float(_b['bot']))
+            _merged['n'] = _nt
+            _merged['lab'] = _lab_new
+            _merged['combined'] = True
+            for _k in ('phi', 'rt', 'sw'):
+                _va, _vb = float(_a.get(_k) or 0.0), float(_b.get(_k) or 0.0)
+                _merged[_k] = ((_va * _na + _vb * _nb) / _nt) if _nt else _va
+            logger.info('R166 层表后置并层: %.1f-%.1fm(%s/%s) 与 %.1f-%.1fm(%s/%s) '
+                        '层间 %.1fm 内致密段(PHI<%.2f) 仅 %.2fm ≤%.1fm → 合并为 %s',
+                        float(_a['top']), float(_a['bot']), _a.get('lab'),
+                        _a.get('lith'), float(_b['top']), float(_b['bot']),
+                        _b.get('lab'), _b.get('lith'), _gap,
+                        float(_thr), float(_T), _INTERP_TIGHT_MAX_M, _lab_new)
+            _cur[_i] = _merged
+            _cur.pop(_i + 1)
+            _changed = True
             break
     return _cur
 
@@ -25405,6 +26346,50 @@ def build_interpretation_layer_table(data, well_name, output_dir,
         pass
     _layers.sort(key=lambda _L: (_L['gi'], _L['top']))
 
+    # 【R166】同岩性可并层标记：相邻两层岩性相同、结论相同或可合并（油+水/油+气/
+    # 气+水），且层间只有同岩性致密段（无泥岩/膏盐、无岩性突变）时，按
+    # **致密段厚度**判定：T = 层间 PHI<阈值 的累计厚度 ≤1.0m 即标记 cont_prev，
+    # 供 _merge_interpretation_layers 并层。几何间隔不设上限（2/3 号层 1.52m、
+    # 6/7 号层 3.66m 这类只看致密段厚度的情形），但 4–6m 全致密夹层 T>1m 仍不并。
+    if _lith is not None:
+        _phiv = porosity_values_for_tight(data)
+        for _p, _c in zip(_layers, _layers[1:]):
+            if (_p['gi'] != _c['gi'] or not _p.get('lith')
+                    or _p['lith'] != _c.get('lith')
+                    or not combine_layer_labels(_p.get('lab'), _c.get('lab'))):
+                continue
+            _g0, _g1 = float(_p['bot']), float(_c['top'])
+            _gap = _g1 - _g0
+            if _gap <= 0:
+                continue
+            if _phiv is not None:
+                _thr = layer_tight_por_threshold(_p.get('lab'), _c.get('lab'))
+                _T, _nk, _dz = tight_thickness_between(_mdv, _phiv, _g0, _g1, _thr)
+                if _T > _INTERP_TIGHT_MAX_M:
+                    continue
+            else:
+                if _gap > _INTERP_CONT_LITH_GAP_M:
+                    continue
+                _T, _thr = _gap, 0.0
+            _msk = (_mdv > _g0 + 1e-6) & (_mdv < _g1 - 1e-6)
+            if not _msk.any():
+                continue
+            _gl = _lith.values[_msk]
+            _gl = _gl[_gl != '']
+            if len(_gl) == 0:
+                continue
+            _gset = set(str(x) for x in _gl)
+            if any(x in _SEAL_LITHS for x in _gset):
+                continue
+            if len(_gset) != 1 or next(iter(_gset)) != _p['lith']:
+                continue
+            _c['cont_prev'] = True
+            logger.info('R166 同岩性可并层: %.1f-%.1fm(%s/%s) 与 %.1f-%.1fm(%s/%s) '
+                        '几何间隔 %.2fm，其中致密段(PHI<%.2f) 仅 %.2fm ≤%.1fm → 并层',
+                        _p['top'], _p['bot'], _p.get('lab'), _p['lith'],
+                        _c['top'], _c['bot'], _c.get('lab'), _c['lith'], _gap,
+                        float(_thr), float(_T), _INTERP_TIGHT_MAX_M)
+
     # 【2026-11-05 R60】小层合并（用户："层要合并"）——同结论夹层<=1.5m 并层、
     # 薄层<1.0m 归并；逐点结论不变，只改层表归集口径
     _n_layers_before = len(_layers)
@@ -25424,6 +26409,18 @@ def build_interpretation_layer_table(data, well_name, output_dir,
     _layers = _merge_interpretation_layers(
         _layers, diff_absorb=(_INTERP_MIN_LAYER_M if _ss_prof
                               else _INTERP_HARD_ABSORB_M))
+    _layers = _consolidate_same_lith_layers(_layers, data)
+    # 【R163】零厚度/单点噪声层不成层：6487.52m 的 0.0m WATER 单点如果保留，
+    # 会与下伏 OIL 层并列出现“水层 0m”，图面和报告都不应单列。
+    _drop = [x for x in _layers
+             if (float(x['bot']) - float(x['top']) <= 0.05
+                 and int(x.get('n', 0)) < 3)]
+    if _drop:
+        for _x in _drop:
+            logger.info('R163 剔除零厚度单点噪声层: %.2f-%.2fm %s（%.2fm/%d点）',
+                        float(_x['top']), float(_x['bot']), _x.get('lab'),
+                        float(_x['bot']) - float(_x['top']), int(_x.get('n', 0)))
+        _layers = [x for x in _layers if x not in _drop]
     if _n_layers_before != len(_layers):
         logger.info('解释层表: 小层合并 %d → %d 层'
                     '（同结论夹层<=%.1fm 并层 / 薄层<%.1fm 归并）',
@@ -25449,9 +26446,20 @@ def build_interpretation_layer_table(data, well_name, output_dir,
                          'LITHOLOGY': _sr['lith'],
                          'INTERPRETATION': 'NonReservoir',
                          'POINTS': 0, 'PHI_MEAN': 0.0,
-                         'RT_MEAN': 0.0, 'SW_MEAN': 0.0})
+                         'RT_MEAN': 0.0, 'SW_MEAN': 0.0,
+                         'COMBINED': 'NO', 'SUB_LAYERS': ''})
         for _L in [x for x in _layers if x['gi'] == _gi]:
             _lid += 1
+            # 【R166】合并层留痕：COMBINED=YES，SUB_LAYERS 记录被并子层
+            _subs = list(_L.get('subs') or [])
+            _is_comb = (str(_L.get('lab') or '').upper() in _COMBINED_LABELS
+                        or len(_subs) > 1)
+            _sub_txt = ''
+            if _is_comb and len(_subs) > 1:
+                _sub_txt = '；'.join('%.2f-%.2f %s' % (float(_s[0]),
+                                                       float(_s[1]),
+                                                       str(_s[2] or ''))
+                                    for _s in _subs)
             recs.append({'LAYER_ID': _lid, 'GROUP_ID': _gi + 1,
                          'GROUP_NAME': _g['name'],
                          'TOP_MD': round(_L['top'], 2),
@@ -25462,7 +26470,9 @@ def build_interpretation_layer_table(data, well_name, output_dir,
                          'POINTS': _L['n'],
                          'PHI_MEAN': round(_L['phi'], 4),
                          'RT_MEAN': round(_L['rt'], 2),
-                         'SW_MEAN': round(_L['sw'], 3)})
+                         'SW_MEAN': round(_L['sw'], 3),
+                         'COMBINED': 'YES' if _is_comb else 'NO',
+                         'SUB_LAYERS': _sub_txt})
     # 【2026-11-05 R60c】把 LAYER_ID 回写到逐点数据：综合图解释道框按层表出框
     # （此前图面聚类与层表各算一次，框数量与标签都不一致）
     if recs:
@@ -26267,7 +27277,7 @@ def load_gas_file(path: str) -> pd.DataFrame:
     elif ext == ".las":
         try:
             import lasio
-            las = lasio.read(path)
+            las = read_las_sanitized(path)
             df = las.df().reset_index()
         except Exception as e:
             raise RuntimeError(f"读取 LAS 气测文件失败: {e}")
