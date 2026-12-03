@@ -175,14 +175,17 @@ class DataLoader:
                 print(msg)
 
         with _dlis_mod.load(str(file_path)) as files:
-            lf = next(iter(files), None)
-            if lf is None:
-                raise ValueError('DLIS 中未找到逻辑文件')
-            target = None
-            for fp in lf.frames:
-                names = {getattr(c, 'name', '') for c in fp.channels}
-                if 'T2_DIST' in names or 'ECHO_AMP_R' in names or 'ECHO_AMP_X' in names:
-                    target = fp
+            spec_names = ('T2_DIST', 'T2DIST', 'T2_DIST0', 'MTDISTCX', 'T2W')
+            target, lf = None, None
+            for logical in files:  # R169b: 部分文件含多个逻辑文件（如 1-SPS-108_all）
+                for fp in logical.frames:
+                    names = {getattr(c, 'name', '') for c in fp.channels}
+                    if (any(n in names for n in spec_names)
+                            or 'ECHO_AMP_R' in names or 'ECHO_AMP_X' in names
+                            or 'ECHO_AMP' in names or 'XECHOA' in names):
+                        target, lf = fp, logical
+                        break
+                if target is not None:
                     break
             if target is None:
                 raise ValueError('DLIS 中未找到 T2_DIST/回波通道，非核磁数据')
@@ -208,7 +211,14 @@ class DataLoader:
             elif 'FT' in units.upper() or 'FOOT' in units.upper():
                 depth = depth * 0.3048
 
-            spec = _curve('T2_DIST')
+            spec = None
+            _spec_channel = None
+            for _nm in spec_names:
+                spec = _curve(_nm)
+                if spec is not None:
+                    _spec_channel = _nm
+                    _say('R169 谱通道: %s' % _nm)
+                    break
             bins = None
             for par in lf.parameters:
                 if getattr(par, 'name', '') == 'T2_DISTRIBUTION_V':
@@ -221,7 +231,21 @@ class DataLoader:
                 if echo is None:
                     echo = _curve('ECHO_AMP_X')
                 if echo is None:
+                    echo = _curve('ECHO_AMP')
+                if echo is None:
+                    echo = _curve('XECHOA')  # R169b: Halliburton MR 工具
+                if echo is None:
+                    echo = _curve('YECHOA')
+                if echo is None:
                     raise ValueError('既无 T2_DIST 也无回波通道')
+                if echo.ndim > 1:
+                    # R169c: 回波串 -999 死值截断（有效区间对齐到最短有效长度）
+                    valid = echo > -900.0
+                    n_valid = int(valid[:, ::-1].cumprod(axis=1)[:, ::-1].sum(axis=1).max())
+                    n_valid = max(n_valid, 50)
+                    _say('R169c 回波串截断到前 %d 个有效回波（原 %d）'
+                         % (n_valid, echo.shape[1]))
+                    echo = echo[:, :n_valid]
                 n_bins = int(cfg.get('echo_t2_bins', 48))
                 spec, bins = DataProcessor().invert_echo_train(
                     echo, te_ms=float(cfg.get('echo_te_ms', 0.3)),
@@ -238,32 +262,73 @@ class DataLoader:
             spec = np.nan_to_num(np.asarray(spec, dtype=float), nan=0.0,
                                  posinf=0.0, neginf=0.0)
             spec = np.maximum(spec, 0.0)
+            # R169b: LWD 实时分布 MTDISTCX 为归一化形状谱，乘 MTPHECX 得孔隙度谱
+            if (spec_names and _spec_channel == 'MTDISTCX'):
+                phi_rt = _curve('MTPHECX')
+                if phi_rt is not None and len(phi_rt) == spec.shape[0]:
+                    u = str(getattr(chans['MTPHECX'], 'units', '') or '').lower()
+                    if u.startswith('pu') or u.startswith('p.u') or u == '%':
+                        phi_rt = phi_rt / 100.0  # R169d: pu → V/V
+                    spec = spec * np.nan_to_num(phi_rt, nan=0.0,
+                                                posinf=0.0, neginf=0.0)[:, None]
+                    _say('R169b MTDISTCX 已按 MTPHECX 归一为孔隙度谱')
+            # R169d: Halliburton MR 工具 T2W 谱为百分比口径 → V/V
+            if _spec_channel == 'T2W':
+                spec = spec / 100.0
+                _say('R169d T2W 百分比谱已换算为 V/V')
             if bins is None:
                 edges = np.geomspace(float(cfg.get('t2_min_ms', 0.3)),
                                      float(cfg.get('t2_max_ms', 3000.0)),
                                      spec.shape[1] + 1)
                 bins = np.sqrt(edges[:-1] * edges[1:])
+                # R169: 工具谱但 bin 中心参数缺失 → 近似 bins，禁止系数标定
+                self.last_spectrum_trusted = False
+                _say('R169 bin 中心缺失，使用近似 geomspace（不标定 SDR）')
             bins = np.asarray(bins, dtype=float)
 
             mask = np.isfinite(depth)
             for key, names in (
-                ('t2_cutoff', ('T2CUTOFF', 'T2CUT')),
+                ('t2_cutoff', ('T2CUTOFF', 'T2CUT', 'T2CF')),
                 ('t2lm', ('T2LM', 'T2LM_HR')),
                 ('cmrp_3ms', ('CMRP_3MS',)),
+                ('mrp_tool', ('MRP', 'MPHIT2', 'PHIT_NMR')),
                 ('ksdr', ('KSDR', 'KSDR_HR')),
-                ('ffi', ('FFV',)),
+                ('ktim', ('KTIM', 'KTIM_HR', 'MPERMT2')),
+                ('ffi', ('FFV', 'FFV_3MS', 'CMFF', 'MFFIT2')),
+                ('bfv', ('BFV', 'MTBVICX')),
+                ('cbw', ('MCBWT2', 'CBW', 'MTBWCX', 'MTCBWCX')),
+                ('tcmr', ('TCMR',)),
                 ('cali', ('CALI', 'HTEN_CALI')),
             ):
                 for nm in names:
                     arr = _curve(nm)
                     if arr is not None and arr.ndim == 1 and len(arr) == len(depth):
+                        u = str(getattr(chans[nm], 'units', '') or '').lower()
+                        if key == 't2_cutoff':
+                            if u.startswith('s') and 'ms' not in u:
+                                arr = arr * 1000.0  # R169b: T2CF 秒 → 毫秒
+                        elif key in ('mrp_tool', 'cmrp_3ms', 'ffi', 'bfv',
+                                     'cbw', 'tcmr') and (u.startswith('pu')
+                                                         or u.startswith('p.u')
+                                                         or u == '%'):
+                            arr = arr / 100.0  # R169c: pu/% → V/V
                         self.last_reference[key] = arr[mask]
                         break
 
             depth = depth[mask]
             spec = spec[mask, :]
-            # R167: 总孔隙度取 T2_DIST 全谱积分（V/V），与 CMR-B MRP 同口径
-            self.last_reference['mrp'] = spec.sum(axis=1)
+            # R167: 总孔隙度默认取谱积分（V/V），R169: 工具 MRP/CMRP_3MS 优先
+            if 'mrp_tool' in self.last_reference:
+                _m = np.asarray(self.last_reference['mrp_tool'], dtype=float)
+                _s = spec.sum(axis=1)
+                # R169c: 工具 MRP 与谱积分偏差过大且 pu 量级不符时回退谱积分
+                _ok = np.isfinite(_m) & (_m > 0) & (_m < 0.6)
+                if _ok.sum() > 10 and np.nanmedian(np.abs(_s[_ok] - _m[_ok])) > 0.05:
+                    _say('R169c 工具 MRP 与谱积分量级不符，采用谱积分孔隙度')
+                else:
+                    self.last_reference['mrp'] = self.last_reference.pop('mrp_tool')
+            if 'mrp' not in self.last_reference:
+                self.last_reference['mrp'] = spec.sum(axis=1)
             order = np.argsort(depth)
             depth = depth[order]
             spec = spec[order, :]
@@ -1336,7 +1401,11 @@ class NMRProcessor:
                                ('t2lm', 'T2LM_Tool_ms'),
                                ('mrp', 'MRP_Tool'),
                                ('ksdr', 'KSDR_Tool_mD'),
+                               ('ktim', 'KTIM_Tool_mD'),
                                ('ffi', 'FFV_Tool'),
+                               ('bfv', 'BFV_Tool'),
+                               ('cbw', 'CBW_Tool'),
+                               ('tcmr', 'TCMR_Tool'),
                                ('cali', 'CALI_Tool')):
                 if _key in refs and len(refs[_key]) == len(depth):
                     data[_col] = np.asarray(refs[_key], dtype=float)
@@ -1370,7 +1439,7 @@ class NMRProcessor:
                 'porosity_source': 'tool MRP/CMRP' if ref_por is not None else 'spectrum normalized',
                 'reference_curves': sorted(refs.keys()),
                 't2_centers_source': ('tool T2_DISTRIBUTION_V' if getattr(self.data_loader, 'last_spectrum_trusted', True)
-                                      else 'approximate (WPHI index, no window edges)'),
+                                      else 'approximate (no bin-center parameter)'),
                 't2gm_max_abs_diff_vs_tool': (
                     float(np.nanmax(np.abs(T2_values - np.asarray(refs['t2lm'], dtype=float))))
                     if 't2lm' in refs and len(refs['t2lm']) == len(depth) else None),

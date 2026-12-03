@@ -346,10 +346,62 @@ def test_usit_ngi_real_dlis():
         print('  SKIP NGI 实测数据不存在')
 
 
+def test_nmr_multiwell_variants():
+    """R169: Brasil 多井多仪器核磁 DLIS 变体（有数据才跑）。"""
+    from NMR20260318 import DataLoader
+    CASES = [
+        (r'F:/360/Brasil/CuraCao-3/Tortuga-1/4-SPS-112_20250504/'
+         r'4-SPS-112_DDP_Cabo_8f_GR-NMR_campo.dlis',
+         {'mrp', 'ksdr', 'ktim', 'bfv', 'tcmr', 't2lm', 't2_cutoff'}, True),
+        (r'F:/360/Brasil/CuraCao-4A/3-SPS-114_wireline02-20251007（第二趟取芯）/'
+         r'3-SPS-114A_DDP_Cabo_8f_GR-NMR_campo_v2.dlis',
+         {'mrp', 'ffi', 'cbw', 'ktim', 't2lm'}, False),
+        (r'F:/360/Brasil/Curacao-1/1-SPS-108_all.dlis',
+         {'mrp', 'tcmr', 't2lm'}, False),
+        (r'F:/360/Brasil/CuraCao-3/Tortuga-1/4-SPS-112_20250428/'
+         r'4-SPS-112_DDP_LWD-rt_8_NMR_campo.dlis',
+         {'mrp', 'bfv', 'cbw'}, False),
+    ]
+    loader = DataLoader()
+    ran = 0
+    for src, need, trusted in CASES:
+        if not os.path.isfile(src):
+            continue
+        ran += 1
+        dep, bins, spec, wn = loader.load_nmr_data(src, {})
+        refs = loader.last_reference
+        check('多井 NMR %s 参考曲线齐备' % wn[:28],
+              need.issubset(refs), sorted(set(need) - set(refs)))
+        check('多井 NMR %s bins 可信标记' % wn[:28],
+              loader.last_spectrum_trusted == trusted,
+              loader.last_spectrum_trusted)
+        tot = spec.sum(axis=1)
+        tot = tot[tot > 0]
+        check('多井 NMR %s 谱积分为 V/V 量级' % wn[:28],
+              tot.size and 0 < np.nanmedian(tot) < 0.6,
+              None if not tot.size else round(float(np.nanmedian(tot)), 4))
+    check('多井 NMR 变体实测覆盖', ran >= 2, ran)
+
+
+def test_quanta_geo_reader():
+    """R169: QuantaGeo 8.5in E004 走 NGI 读取器（有数据才跑）。"""
+    src = r'F:/360/Brasil/CuraCao-3/Tortuga-1/4sps112_8.5_quantageo_gr.E004.dlis'
+    if not os.path.isfile(src):
+        print('  SKIP QuantaGeo 文件不存在')
+        return
+    from microresistivity_imaging import _read_ngi_dlis
+    df = _read_ngi_dlis(src)
+    check('QuantaGeo 读出 192 方位成像列', df.shape[1] == 193, df.shape)
+    check('QuantaGeo 深度段 6740-6800m',
+          6739 < df['MD'].iloc[0] < 6741 and 6799 < df['MD'].iloc[-1] < 6801,
+          (round(df['MD'].iloc[0], 1), round(df['MD'].iloc[-1], 1)))
+
+
 def main():
     for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
                test_nmr_models, test_nmr_workflow, test_nmr_real_las_reference,
-               test_nmr_real_dlis_reader, test_usit_ngi_real_dlis,
+               test_nmr_real_dlis_reader, test_nmr_multiwell_variants,
+               test_quanta_geo_reader, test_usit_ngi_real_dlis,
                test_acoustic_workflow, test_logvis_unified_plots):
         print('\n==', fn.__name__, '==')
         try:
