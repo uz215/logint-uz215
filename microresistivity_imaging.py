@@ -20,6 +20,87 @@ from imaging_image_utils import (  # noqa: F401  (R150 共用原语，保留再�
     build_fullbore_image, detect_breakouts, normalize_image, pick_dips,
 )
 
+_NGI_ARMS = 'ABCDEFGH'
+
+
+def _depth_to_m_mri(depth, unit):
+    """R168: 按通道单位把深度换算为米。"""
+    u = str(unit or '').upper()
+    if 'FT' in u or 'FOOT' in u:
+        return np.asarray(depth, dtype=float) * 0.3048
+    if 'IN' in u:
+        factor = 0.1 * 0.0254 if '0.1' in u else 0.0254
+        return np.asarray(depth, dtype=float) * factor
+    return np.asarray(depth, dtype=float)
+
+
+def _read_ngi_dlis(file_path):
+    """R168: NGI（8 臂 × 24 方位微电阻率成像）DLIS 定向读取。
+
+    优先取校准电阻率 ZTBC_A..H（ohm.m，24 方位 bin），缺失时回退幅度
+    ZBAM_A..H（kohm）；深度 TDEP 按单位换算并升序排列，-999.25 与非正
+    电阻率置 NaN（对数域处理）。返回 DataFrame：MD + NGI_A_000..NGI_H_023。
+    """
+    from dlisio import dlis
+    primary, fallback = 'ZTBC', 'ZBAM'
+    target, prefix = None, None
+    found_primary = False
+    with dlis.load(str(file_path)) as files:
+        # R168b: dlisio 懒加载文件句柄随 with 退出关闭，curves() 必须在块内完成
+        for logical in files:
+            for frame in logical.frames:
+                names = {c.name: c for c in frame.channels}
+                if all('%s_%s' % (primary, arm) in names for arm in _NGI_ARMS):
+                    target, prefix = (frame, names), primary
+                    found_primary = True
+                    break
+                if (prefix is None and target is None
+                        and all('%s_%s' % (fallback, arm) in names for arm in _NGI_ARMS)):
+                    target, prefix = (frame, names), fallback
+            if found_primary:
+                break
+        if not target:
+            raise ValueError('DLIS 中未找到 NGI 成像通道（ZTBC_A..H / ZBAM_A..H）')
+        frame, chans = target
+        depth_ch = next((chans[n] for n in ('TDEP', 'DEPT', 'DEPTH', 'MD')
+                         if n in chans), None)
+        if depth_ch is None:
+            raise ValueError('NGI 帧中未找到深度通道')
+        depth = _depth_to_m_mri(depth_ch.curves(), getattr(depth_ch, 'units', ''))
+
+        arms = []
+        for arm in _NGI_ARMS:
+            arr = np.asarray(chans['%s_%s' % (prefix, arm)].curves(), dtype=float)
+            if arr.ndim == 1:
+                arr = arr[:, None]
+            arms.append(arr)
+        img = np.concatenate(arms, axis=1)
+        if img.shape[0] != len(depth):
+            raise ValueError('NGI 图像行数与深度不一致')
+
+        mask = np.isfinite(depth)
+        depth, img = depth[mask], img[mask]
+        order = np.argsort(depth)
+        depth, img = depth[order], img[order]
+        img[img <= -999.0] = np.nan  # DLIS 死值
+        if prefix == primary:
+            img = np.where(img > 0, np.log10(img), np.nan)
+            # R168b: 少量无效点用有效中位数填补，保持图像逐行连续
+            if np.isnan(img).any():
+                med = np.nanmedian(img)
+                if np.isfinite(med):
+                    img = np.where(np.isnan(img), med, img)
+
+        cols = {'MD': depth}
+        for ai, arm in enumerate(_NGI_ARMS):
+            for j in range(arms[ai].shape[1]):
+                cols['NGI_%s_%03d' % (arm, j)] = img[:, ai * arms[ai].shape[1] + j]
+        logger.info('NGI 定向读取：%d 点 × 8臂×%d方位（%s，深度 %.1f-%.1f m，%s）',
+                    len(depth), arms[0].shape[1], prefix,
+                    depth[0], depth[-1], 'log10(ohm.m)' if prefix == primary else 'kohm')
+        return pd.DataFrame(cols)
+
+
 class MicroresistivityImagingProcessor:
     """微电阻率成像处理器"""
     
@@ -64,7 +145,13 @@ class MicroresistivityImagingProcessor:
             
             logger.info(f"正在加载微电阻率成像数据: {file_path}")
             
-            if file_ext in ['.csv', '.las']:
+            if file_ext == '.dlis':
+                # R168: NGI 电成像 DLIS 定向读取
+                self.data = _read_ngi_dlis(file_path)
+                self._ngi_log = True
+                logger.info(f"数据加载成功，共 {len(self.data)} 条记录")
+                return self.data
+            elif file_ext in ['.csv', '.las']:
                 # 加载数据文件
                 if file_ext == '.csv':
                     # 假设CSV格式为：深度, 极板1通道1, 极板1通道2, ..., 极板n通道m
@@ -140,11 +227,25 @@ class MicroresistivityImagingProcessor:
             depth_col = 'MD'
             resistivity_cols = [col for col in self.data.columns if col != depth_col]
             
-            # 标准化电阻率数据（0-1范围）
-            resistivity_data = self.data[resistivity_cols].values
-            min_res = np.min(resistivity_data)
-            max_res = np.max(resistivity_data)
-            normalized_data = (resistivity_data - min_res) / (max_res - min_res)
+            # R168: 标准化电阻率数据（0-1 范围，NaN 感知；NGI 走对数域）
+            resistivity_data = self.data[resistivity_cols].apply(
+                pd.to_numeric, errors='coerce').values.astype(float)
+            finite = np.isfinite(resistivity_data)
+            if not finite.any():
+                raise ValueError('电阻率数据全部无效')
+            if getattr(self, '_ngi_log', False):
+                # 对数域缺失值用有效中位数填补，保持图像连续
+                med = np.median(resistivity_data[finite])
+                resistivity_data = np.where(finite, resistivity_data, med)
+                finite = np.isfinite(resistivity_data)
+            min_res = float(resistivity_data[finite].min())
+            max_res = float(resistivity_data[finite].max())
+            if max_res <= min_res:
+                max_res = min_res + 1.0
+            fill = (np.median(resistivity_data[finite]) - min_res) / (max_res - min_res)
+            normalized_data = np.where(finite,
+                                       (resistivity_data - min_res) / (max_res - min_res),
+                                       fill)
             
             # 保存预处理后的数据
             self.processed_data = {
@@ -304,7 +405,11 @@ class MicroresistivityImagingProcessor:
         image_smoothed = filters.gaussian(full_wellbore_image, sigma=self.config['sigma'])
         
         # 2. 阈值分割识别低电阻率区域（可能是孔隙或裂缝）
+        # R168: 实测电阻率动态范围大，固定 0-1 阈值常失配；可改用逐行分位阈值
         threshold = self.config['resistivity_threshold']
+        pct = self.config.get('threshold_percentile')
+        if pct is not None:
+            threshold = float(np.nanpercentile(image_smoothed, float(pct)))
         binary_image = image_smoothed < threshold
         
         # 3. 形态学操作
@@ -414,11 +519,20 @@ class MicroresistivityImagingProcessor:
             porosity_values = []
             pore_counts = []
             fracture_counts = []
-            
-            for i, depth in enumerate(depths):
-                if i % 10 == 0:  # 每10个深度打印一次进度
-                    logger.info(f"处理深度: {depth:.2f}m ({i+1}/{len(depths)})")
-                
+
+            # R168: 实测成像可达 10 万+ 深度点，逐点 skimage 识别过重；
+            # 超过上限时按等间隔抽稀（特征统计），归一化图像/倾角/崩落仍全井计算。
+            n = len(depths)
+            max_rows = int(self.config.get('feature_sample_max_rows', 4000))
+            stride = max(1, int(np.ceil(n / max_rows))) if n > max_rows else 1
+            if stride > 1:
+                logger.info("特征识别按 1/%d 抽稀：%d -> %d 点", stride, n, int(np.ceil(n / stride)))
+
+            for i in range(0, n, stride):
+                depth = depths[i]
+                if i % (10 * stride) == 0:  # 每10个处理深度打印一次进度
+                    logger.info(f"处理深度: {depth:.2f}m ({i+1}/{n})")
+
                 result = self.identify_features(i)
                 if result:
                     porosity_values.append(result['porosity'])
@@ -428,16 +542,18 @@ class MicroresistivityImagingProcessor:
                     porosity_values.append(0)
                     pore_counts.append(0)
                     fracture_counts.append(0)
-            
+
             # 保存结果
-            self.results['depth'] = depths
+            depths_out = depths[::stride] if stride > 1 else depths
+            self.results['depth'] = depths_out
+            self.results['feature_index'] = np.arange(0, n, stride, dtype=int)
             self.results['porosity'] = np.array(porosity_values)
             self.results['pore_count'] = np.array(pore_counts)
             self.results['fracture_count'] = np.array(fracture_counts)
             
             # 保存到CSV文件
             results_df = pd.DataFrame({
-                'MD': depths,
+                'MD': depths_out,
                 'Porosity': porosity_values,
                 'Pore_Count': pore_counts,
                 'Fracture_Count': fracture_counts
@@ -446,7 +562,8 @@ class MicroresistivityImagingProcessor:
                         'breakout_az', 'breakout_width_deg'):
                 extra = self.results.get(key)
                 if extra is not None and len(extra) == len(depths):
-                    results_df[key] = np.asarray(extra)
+                    # R168: 特征识别抽稀时，逐点产物同步抽稀对齐
+                    results_df[key] = np.asarray(extra)[::stride]
             output_csv = self.output_dir / 'microresistivity_results.csv'
             results_df.to_csv(output_csv, index=False)
             logger.info(f"结果保存至: {output_csv}")
@@ -464,12 +581,15 @@ class MicroresistivityImagingProcessor:
         samples = []
         if 'depth' in self.results:
             dep = self.results['depth']
+            rows = self.results.get('feature_index')
+            if rows is None or len(rows) != len(dep):
+                rows = np.arange(len(dep), dtype=int)
             n = len(dep)
-            for i in sorted({0, n // 4, n // 2, 3 * n // 4, n - 1}):
-                if 0 <= i < n:
-                    res = self.identify_features(i)
+            for k in sorted({0, n // 4, n // 2, 3 * n // 4, n - 1}):
+                if 0 <= k < n:
+                    res = self.identify_features(int(rows[k]))
                     if res is not None:
-                        samples.append((dep[i], res['image'],
+                        samples.append((dep[k], res['image'],
                                         res['binary_image'], res['porosity']))
         import logvis
         made = logvis.visualize_fmi_results(

@@ -48,6 +48,95 @@ def _find_depth_col(df):
     raise ValueError('未找到深度列（MD/DEPTH/DEPT/TDEP）')
 
 
+def _depth_to_m(depth, unit):
+    """R168: 按通道单位把深度换算为米。"""
+    u = str(unit or '').upper()
+    if 'FT' in u or 'FOOT' in u:
+        return np.asarray(depth, dtype=float) * 0.3048
+    if 'IN' in u:
+        factor = 0.1 * 0.0254 if '0.1' in u else 0.0254
+        return np.asarray(depth, dtype=float) * factor
+    return np.asarray(depth, dtype=float)
+
+
+def _read_usit_dlis(file_path):
+    """R168: USIT/UBI DLIS 定向读取。
+
+    只取标准处理通道 UBI_AMP / UBI_TT（180 方位 bin）与 UBI_RAD（传播时间
+    半径），不展开无关帧；深度 TDEP 按单位换算并升序排列。返回
+    (df, extras)，df 含 MD + UBI_AMP_000.. / UBI_TT_000.. 列。
+    """
+    from dlisio import dlis
+    want_amp, want_tt, want_rad = 'UBI_AMP', 'UBI_TT', 'UBI_RAD'
+    ori_names = ('UBAZ', 'UBRB', 'P1AZ', 'HAZIM', 'DEVI', 'BS', 'DCAL')
+    target = None
+    depth_unit = None
+    with dlis.load(str(file_path)) as files:
+        # R168b: dlisio 懒加载文件句柄随 with 退出关闭，curves() 必须在块内完成
+        for logical in files:
+            for frame in logical.frames:
+                names = {c.name: c for c in frame.channels}
+                if want_amp in names and want_tt in names:
+                    target = (frame, names)
+                    break
+            if target:
+                break
+        if not target:
+            raise ValueError('DLIS 中未找到 UBI_AMP/UBI_TT 成像通道')
+        frame, chans = target
+        depth_ch = next((chans[n] for n in ('TDEP', 'DEPT', 'DEPTH', 'MD')
+                         if n in chans), None)
+        if depth_ch is None:
+            raise ValueError('USIT 帧中未找到深度通道')
+        depth_unit = getattr(depth_ch, 'units', '') or ''
+        depth = _depth_to_m(depth_ch.curves(), depth_unit)
+
+        def _arr(name):
+            ch = chans.get(name)
+            if ch is None:
+                return None
+            a = np.asarray(ch.curves(), dtype=float)
+            return a if a.ndim == 2 and a.shape[1] > 1 else (a if a.ndim == 1 else None)
+
+        amp = _arr(want_amp)
+        tt = _arr(want_tt)
+        if amp is None or tt is None:
+            raise ValueError('UBI_AMP/UBI_TT 需为二维通道（深度×方位）')
+        radius = _arr(want_rad)
+        if radius is not None and radius.ndim == 1:
+            radius = radius[:, None]
+        ori = {}
+        for n in ori_names:
+            v = _arr(n)
+            if v is not None and v.ndim == 1 and len(v) == len(depth):
+                ori[n] = v
+
+        mask = np.isfinite(depth)
+        amp, tt = amp[mask], tt[mask]
+        if radius is not None:
+            radius = radius[mask]
+        depth = depth[mask]
+        order = np.argsort(depth)
+        depth, amp, tt = depth[order], amp[order], tt[order]
+        if radius is not None:
+            radius = radius[order]
+        ori = {k: v[mask][order] for k, v in ori.items()}
+
+        cols = {'MD': depth}
+        for j in range(amp.shape[1]):
+            cols['%s_%03d' % (want_amp, j)] = amp[:, j]
+        for j in range(tt.shape[1]):
+            cols['%s_%03d' % (want_tt, j)] = tt[:, j]
+        logger.info('USIT 定向读取：%d 点 × %d 方位（深度 %.1f-%.1f m，单位 %s），'
+                    '半径通道 %s，方位通道 %s', len(depth), amp.shape[1],
+                    depth[0], depth[-1], depth_unit or '?',
+                    'UBI_RAD' if radius is not None else '无',
+                    ','.join(sorted(ori)) or '无')
+        extras = {'radius': radius, 'orientation': ori, 'depth_unit': depth_unit,
+                  'fullbore': True}
+        return pd.DataFrame(cols), extras
+
+
 def _read_dlis(file_path):
     """读 DLIS 二维通道；保留幅度/传播时间的阵列结构，不压成一维。"""
     from dlisio import dlis
@@ -103,8 +192,16 @@ class AcousticImagingProcessor:
     def load_data(self, file_path):
         file_path = Path(file_path)
         ext = file_path.suffix.lower()
+        self._fullbore = False
+        self._radius = None
         if ext == '.dlis':
-            df = _read_dlis(file_path)
+            try:
+                df, extras = _read_usit_dlis(file_path)
+                self._fullbore = True
+                self._radius = extras.get('radius')
+                self._orientation = extras.get('orientation', {})
+            except ValueError:
+                df = _read_dlis(file_path)
         elif ext in ('.xlsx', '.xls'):
             df = pd.read_excel(file_path)
         elif ext in ('.las', '.las2'):
@@ -135,8 +232,12 @@ class AcousticImagingProcessor:
             raise ValueError('声成像深度点数不足 3，无法做动态归一化')
 
         cfg = self.config
-        amp_img = build_fullbore_image(amp, cfg.get('num_pads', 8), cfg.get('pad_gap', 0))
-        tt_img = build_fullbore_image(tt, cfg.get('num_pads', 8), cfg.get('pad_gap', 0))
+        if getattr(self, '_fullbore', False):
+            # R168: UBI/USIT 已是 180 方位全井眼图，直接使用
+            amp_img, tt_img = amp, tt
+        else:
+            amp_img = build_fullbore_image(amp, cfg.get('num_pads', 8), cfg.get('pad_gap', 0))
+            tt_img = build_fullbore_image(tt, cfg.get('num_pads', 8), cfg.get('pad_gap', 0))
         amp_n = normalize_image(amp_img, mode=cfg.get('image_normalization', 'dynamic'),
                                 window=cfg.get('dynamic_window', 80))
         tt_n = normalize_image(tt_img, mode=cfg.get('image_normalization', 'dynamic'),
@@ -159,9 +260,16 @@ class AcousticImagingProcessor:
             dark_threshold=cfg.get('breakout_dark_threshold', 0.45),
             min_score=cfg.get('breakout_min_score', 0.45),
             window=cfg.get('dynamic_window', 80))
-        caliper = (cfg.get('caliper_base_mm', 216.0)
-                   + cfg.get('caliper_slope_mm_per_us', 0.8)
-                   * (np.nanmean(tt, axis=1) - cfg.get('caliper_tt_ref_us', 200.0)))
+        radius = getattr(self, '_radius', None)
+        if radius is not None and radius.size:
+            # R168: 传播时间半径通道存在时直接取平均直径（in→mm）
+            caliper = 2.0 * np.nanmean(radius, axis=1) * 25.4
+            caliper_source = 'UBI_RAD'
+        else:
+            caliper = (cfg.get('caliper_base_mm', 216.0)
+                       + cfg.get('caliper_slope_mm_per_us', 0.8)
+                       * (np.nanmean(tt, axis=1) - cfg.get('caliper_tt_ref_us', 200.0)))
+            caliper_source = 'TT linear (需标定)'
 
         out = pd.DataFrame({
             'MD': depth,
@@ -189,6 +297,8 @@ class AcousticImagingProcessor:
             'depth': depth, 'dip': dip, 'dip_az': dip_az,
             'breakout_flag': bflag, 'caliper': caliper,
             'rows': int(len(depth)),
+            'caliper_source': caliper_source,
+            'orientation': getattr(self, '_orientation', {}),
             'time': datetime.now().isoformat(timespec='seconds'),
         }
         logger.info('声成像处理完成：%s（%d 点，倾角 %d，崩落 %d）',

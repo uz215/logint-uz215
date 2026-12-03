@@ -309,11 +309,48 @@ def test_nmr_real_dlis_reader():
     check('实测 T2GM 与仪器 T2LM 一致', diff < 1.0, diff)
 
 
+def test_usit_ngi_real_dlis():
+    """R168: 4-SPS-112 USIT/NGI 实测 DLIS 定向读取（有数据才跑）。"""
+    usit = r'F:/360/Brasil/4-SPS-112/4-sps-112 USIT.dlis'
+    ngi = r'F:/360/Brasil/4-SPS-112/4-sps-112 NGI.dlis'
+    if os.path.isfile(usit):
+        from acoustic_imaging import _read_usit_dlis
+        df, ex = _read_usit_dlis(usit)
+        amp_cols = [c for c in df.columns if str(c).startswith('UBI_AMP_')]
+        tt_cols = [c for c in df.columns if str(c).startswith('UBI_TT_')]
+        check('USIT 读出 180 方位幅度+TT',
+              len(amp_cols) == 180 and len(tt_cols) == 180,
+              (len(amp_cols), len(tt_cols)))
+        check('USIT 传播时间半径通道可用',
+              ex.get('radius') is not None and ex['radius'].shape[1] == 180,
+              None if ex.get('radius') is None else ex['radius'].shape)
+        md = df['MD'].values
+        check('USIT 深度 0.1in→m 且升序',
+              np.all(np.diff(md) >= 0) and 6400 < md[0] < 6420, md[0])
+        check('USIT 方位/井径参考通道齐备',
+              {'UBAZ', 'UBRB', 'P1AZ', 'BS'}.issubset(ex.get('orientation', {})),
+              sorted(ex.get('orientation', {})))
+    else:
+        print('  SKIP USIT 实测数据不存在')
+    if os.path.isfile(ngi):
+        from microresistivity_imaging import _read_ngi_dlis
+        d2 = _read_ngi_dlis(ngi)
+        check('NGI 读出 8臂×24 方位', d2.shape[1] == 193, d2.shape)
+        md = d2['MD'].values
+        check('NGI 深度升序且换算正确',
+              np.all(np.diff(md) >= 0) and 6400 < md[0] < 6420, md[0])
+        vals = d2[d2.columns[1:]].values
+        check('NGI 对数电阻率有效行占比 > 90%',
+              float(np.isfinite(vals).all(axis=1).mean()) > 0.9, None)
+    else:
+        print('  SKIP NGI 实测数据不存在')
+
+
 def main():
     for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
                test_nmr_models, test_nmr_workflow, test_nmr_real_las_reference,
-               test_nmr_real_dlis_reader, test_acoustic_workflow,
-               test_logvis_unified_plots):
+               test_nmr_real_dlis_reader, test_usit_ngi_real_dlis,
+               test_acoustic_workflow, test_logvis_unified_plots):
         print('\n==', fn.__name__, '==')
         try:
             fn()
