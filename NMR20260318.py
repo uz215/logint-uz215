@@ -1378,8 +1378,8 @@ class NMRProcessor:
             import os
             from datetime import datetime
             
-            # 创建nmr目录
-            nmr_dir = os.path.join('output', 'nmr')
+            # 创建nmr目录（R171：优先用配置的 output_dir，避免散落相对路径）
+            nmr_dir = str(self.output_dir)
             os.makedirs(nmr_dir, exist_ok=True)
             
             # 准备数据
