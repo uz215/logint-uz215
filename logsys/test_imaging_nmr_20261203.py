@@ -397,12 +397,108 @@ def test_quanta_geo_reader():
           (round(df['MD'].iloc[0], 1), round(df['MD'].iloc[-1], 1)))
 
 
+
+
+def test_pipeline_detection_rules():
+    """R170: 仪器识别规则表（离线元数据构造）。"""
+    import intelligent_pipeline as ip
+    mk = lambda names, tools=(): ({'kind': 'dlis', 'well': 'W',
+        'channels': [{'name': n, 'units': 'm', 'dim': [1]} for n in names],
+        'tools': list(tools)})
+    d = ip.detect_instrument(mk(['TDEP', 'T2_DIST', 'KSDR', 'TCMR', 'T2LM'], ['CMR']))
+    check('识别 CMR 核磁', d and d['family'] == 'NMR' and 'CMR' in d['instrument'], d)
+    d = ip.detect_instrument(mk(['TDEP', 'T2DIST', 'TCMR_LIN'], ['proVISION']))
+    check('识别 proVISION 核磁', d and d['family'] == 'NMR' and 'proVISION' in d['instrument'], d)
+    d = ip.detect_instrument(mk(['TDEP', 'UBI_AMP', 'UBI_RAD', 'UBI_TT'], ['UBI']))
+    check('识别 USIT/UBI 声成像', d and d['family'] == 'ACOUSTIC', d)
+    d = ip.detect_instrument(mk(['TDEP'] + ['ZTBC_%s' % c for c in 'ABCDEFGH'], ['NGI']))
+    check('识别 NGI 电成像', d and d['family'] == 'IMAGING' and 'NGI' in d['instrument'], d)
+    d = ip.detect_instrument(mk(['TDEP', 'DTC', 'DTS', 'DTST'], ['DSI']))
+    check('识别声波', d and d['family'] == 'SONIC', d)
+    d = ip.detect_instrument(mk(['TDEP', 'GR', 'RHOB', 'NPHI', 'RT']))
+    check('普通曲线不误判', d is None, d)
+
+
+def test_pipeline_real_files():
+    """R170: 真实文件扫描+识别+质检分级（有数据才跑）。"""
+    import intelligent_pipeline as ip
+    cases = [
+        (r'F:/360/Brasil/4-SPS-112/4-sps-112 NGI.dlis', 'IMAGING'),
+        (r'F:/360/Brasil/4-SPS-112/4-sps-112 USIT.dlis', 'ACOUSTIC'),
+        (r'F:/360/Brasil/3-RJS-740_DDP_Cabo_12f_NMR-LITHspec-GRspec-GR_5475-5530m.dlis', 'NMR'),
+    ]
+    ran = 0
+    with tempfile.TemporaryDirectory() as td:
+        for path, fam in cases:
+            if not os.path.isfile(path):
+                continue
+            ran += 1
+            meta = ip.scan_metadata(path)
+            det = ip.detect_instrument(meta)
+            qc = ip.qc_file(path, meta, det)
+            jp = ip.write_qc_report(qc, td)
+            check('流水线识别 %s -> %s' % (os.path.basename(path), fam),
+                  det and det['family'] == fam, det and det['family'])
+            check('质检报告落盘 %s' % fam, os.path.isfile(jp) and qc['grade'] in ('PASS', 'WARN', 'FAIL'))
+    if not ran:
+        print('  SKIP 实测文件不存在')
+
+
+def test_pipeline_nmr_end_to_end():
+    """R170: 核磁全流程（QC->处理->logvis 出图->报告），有数据才跑。"""
+    src = (r'F:/360/Brasil/3-RJS-740_DDP_Cabo_12f_NMR-LITHspec-GRspec-GR_5475-5530m.dlis')
+    if not os.path.isfile(src):
+        print('  SKIP 实测 NMR 不存在')
+        return
+    import intelligent_pipeline as ip
+    with tempfile.TemporaryDirectory() as td:
+        old = os.getcwd()
+        os.chdir(td)
+        try:
+            e = ip.process_one(src, td, qc_only=True)
+            check('核磁 QC 即止', e['status'] == 'qc_only', e.get('status'))
+            e = ip.process_one(src, td)
+            r = e.get('result') or {}
+            check('核磁全流程 done', e['status'] == 'done', e.get('error'))
+            check('核磁 SDR 由 KSDR 自动标定', r.get('sdr_calibrated_by_ksdr') is True,
+                  r.get('sdr_coefficient'))
+            check('核磁 bin 中心可信（T2_DISTRIBUTION_V）',
+                  r.get('bins_trusted') == 'tool T2_DISTRIBUTION_V', r.get('bins_trusted'))
+            charts = r.get('charts') or []
+            check('核磁 logvis 图件 >=5 张', len(charts) >= 5, len(charts))
+            ip.write_pipeline_report([e], td)
+            check('流水线报告落盘', os.path.isfile(os.path.join(td, 'pipeline_report.md')))
+        finally:
+            os.chdir(old)
+
+
+def test_pipeline_sonic_end_to_end():
+    """R170: 声波全流程（QC->logvis 时差图），有数据才跑。"""
+    src = (r'F:/360/Brasil/CuraCao-4A/3-SPS-114_sonic_20251009/'
+           r'3-SPS-114A_DDP_Cabo_8f SLOWNESS_processado.dlis')
+    if not os.path.isfile(src):
+        print('  SKIP 实测声波不存在')
+        return
+    import intelligent_pipeline as ip
+    with tempfile.TemporaryDirectory() as td:
+        e = ip.process_one(src, td)
+        r = e.get('result') or {}
+        check('声波全流程 done', e['status'] == 'done', e.get('error'))
+        check('声波时差曲线 >=2 条', len(r.get('curves') or {}) >= 2,
+              list((r.get('curves') or {}).keys()))
+        imgs = r.get('images') or []
+        check('声波 logvis 图落盘', bool(imgs) and all(os.path.isfile(p) for p in imgs),
+              imgs)
+        check('声波 CSV 落盘', os.path.isfile(r.get('csv', '')), r.get('csv'))
+
 def main():
     for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
                test_nmr_models, test_nmr_workflow, test_nmr_real_las_reference,
                test_nmr_real_dlis_reader, test_nmr_multiwell_variants,
                test_quanta_geo_reader, test_usit_ngi_real_dlis,
-               test_acoustic_workflow, test_logvis_unified_plots):
+               test_acoustic_workflow, test_logvis_unified_plots,
+               test_pipeline_detection_rules, test_pipeline_real_files,
+               test_pipeline_nmr_end_to_end, test_pipeline_sonic_end_to_end):
         print('\n==', fn.__name__, '==')
         try:
             fn()

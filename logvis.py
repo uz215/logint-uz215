@@ -9452,6 +9452,11 @@ class TrackSpec:
     depth_step: float = 0.0
     #: 启停：True/False 显式开关，'auto' 按运行时标志判定（沿用模板 reg_tracks 既有约定）
     enabled: bool | str = 'auto'
+    # 【R167】波形道（kind='waveform'）：变密度底图 + 线状波形叠加
+    wiggle: bool = True              # 是否叠加线状波形（False=只看变密度图）
+    wiggle_gain: float = 1.0         # 波形增益（1.0=道宽约一个采样间隔）
+    wiggle_polarity: str = 'normal'  # normal | reverse（反转极性）
+    wiggle_max: int = 40             # 窗口内最多画几道，按深度均匀抽取
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -9972,6 +9977,52 @@ class ArrayData:
         return (np.asarray(self.data, dtype=float)[mask], d[mask], self.axis)
 
 
+def arrays_from_waveform_wide(df, depth, prefix: str = '', dt_us: float = 10.0) -> dict[str, ArrayData]:
+    """【R167】把宽表里的波形列折叠成波形 ArrayData。
+
+    接受两种命名：`WF[0]..WF[n]`（与 T2_DIST 同款方括号）或
+    `WF_000..WF_199`（DLIS 导出常用的下划线位数）。prefix 为空时自动
+    找第一组可用前缀。轴为采样序号 × dt（默认 10 µs，可改）。
+    """
+    out: dict[str, ArrayData] = {}
+    if df is None or depth is None or len(depth) == 0:
+        return out
+    groups: dict[str, list] = {}
+    for col in df.columns:
+        name = str(col)
+        if prefix and not name.startswith(prefix):
+            continue
+        # WF[12]
+        if name.endswith(']') and '[' in name:
+            base, idx = name[:name.rindex('[')], name[name.rindex('[') + 1:-1]
+            if idx.isdigit():
+                groups.setdefault(base, []).append((int(idx), col))
+                continue
+        # WF_012 / DWF1_012
+        if '_' in name:
+            base, tail = name.rsplit('_', 1)
+            if tail.isdigit() and len(tail) >= 2:
+                groups.setdefault(base, []).append((int(tail), col))
+    for base, pairs in groups.items():
+        if len(pairs) < 8:
+            continue
+        pairs.sort(key=lambda x: x[0])
+        try:
+            mat = np.column_stack([df[c].to_numpy(dtype=float) for _, c in pairs])
+        except Exception:
+            continue
+        n = mat.shape[1]
+        axis = np.arange(n, dtype=float) * float(dt_us)
+        key = f'{base}_WF'
+        out[key] = ArrayData(
+            key=key, label=f'波形 {base}', data=mat,
+            depth=np.asarray(depth, dtype=float), axis=axis,
+            axis_label=f'时间 (µs)', unit='', kind='waveform',
+            source='解释曲线集', scale='symmetric', cmap='seismic',
+            note=f'{n} 个采样点，折叠自宽表 {base}[0..{n - 1}]')
+    return out
+
+
 def arrays_from_wide_csv(df, depth, prefix: str = 'T2_DIST') -> dict[str, ArrayData]:
     """把宽表的 `prefix[0]..prefix[n]` 折叠成一个二维 ArrayData。
 
@@ -10174,6 +10225,12 @@ def collect_well_arrays(out_dir: str = '', source_dir: str = '', depth=None,
             pass
     # 宽表折叠最后覆盖同名 key：它的深度与一维 df 严格对齐，画布共享深度轴不打架
     arrays.update(arrays_from_wide_csv(df, depth))
+    # 【R167】波形宽表（WF[..] / WF_000）也折叠成二维波形道
+    try:
+        for _k, _v in arrays_from_waveform_wide(df, depth).items():
+            arrays.setdefault(_k, _v)
+    except Exception:
+        pass
     return _align_arrays_to_depth(arrays, depth)
 
 
@@ -12568,10 +12625,45 @@ class TrackCanvas(FigureCanvasQTAgg):
         ax.pcolormesh(np.asarray(axis, dtype=float), dep, data,
                       cmap=arr.cmap, norm=norm, shading='auto', rasterized=True)
         ax.set_xlim(float(np.min(axis)), float(np.max(axis)))
+        # 【R167】波形道：在变密度底图之上叠加线状波形（可关、可调增益/极性/密度）
+        if arr.kind == 'waveform':
+            self._draw_waveform_wiggles(ax, data, dep, axis, t)
         ax.set_xticks([])
         if t.show_grid:
             ax.grid(axis='y', ls=':', lw=0.4, color='#cccccc', alpha=0.5)
         self._array_axes[t.id] = (arr, axis)
+
+    def _draw_waveform_wiggles(self, ax, data, dep, axis, t: TrackSpec):
+        """【R167】波形道：把二维矩阵按深度抽道，叠加成线状波形。
+
+        窗口内最多 ``t.wiggle_max`` 道（按深度均匀抽取），横向仍为采样轴，
+        纵向偏移 = 归一化振幅 × 行距 × 0.45 × 增益，极性可反转。
+        底图保留变密度，二者叠加即 TechLog 常见的「变密度 + 波形」显示。
+        """
+        if not getattr(t, 'wiggle', True):
+            return
+        try:
+            gmax = float(np.nanpercentile(np.abs(data), 99))
+        except Exception:
+            return
+        if not np.isfinite(gmax) or gmax <= 0:
+            return
+        x = np.asarray(axis, dtype=float)
+        if x.size != data.shape[1] or x.size < 2 or data.shape[0] < 2:
+            return
+        n = data.shape[0]
+        step = max(1, int(np.ceil(n / max(1, int(getattr(t, 'wiggle_max', 40) or 40)))))
+        pol = -1.0 if str(getattr(t, 'wiggle_polarity', 'normal')).lower() in (
+            'reverse', 'rev', '-1') else 1.0
+        gain = float(getattr(t, 'wiggle_gain', 1.0) or 1.0)
+        dz = abs(float(np.median(np.diff(np.asarray(dep, dtype=float)))))
+        span = dz * step * 0.45 * gain * pol
+        for i in range(0, n, step):
+            row = np.nan_to_num(data[i], nan=0.0)
+            if not np.isfinite(row).any():
+                continue
+            ax.plot(x, float(dep[i]) + row / gmax * span, lw=0.35,
+                    color='#1a1a1a', alpha=0.85, solid_capstyle='round', zorder=4)
 
     def _draw_array_headers(self):
         """二维道头副标题显示轴标签（T2 ms / Sample）。"""
@@ -16711,3 +16803,55 @@ if __name__ == "__main__":
 
 
 
+
+
+def visualize_sonic_slowness(depth, curves, well_name='SONIC', output_dir='',
+                             dpi=180, azimuth=None, azimuth_label='PSAZ'):
+    """【R170】声波 QC 出图：深度-时差曲线道（多曲线对齐）+ 可选各向异性方位道。
+
+    curves: {通道名: 一维 us/ft 数组}；azimuth: 各向异性快方位（度），
+    提供时在右侧加一个方位散点道。输出 <well_name>_sonic_slowness.png。
+    """
+    d = np.asarray(depth, dtype=float)
+    plot_items = [(n, np.asarray(v, dtype=float)) for n, v in (curves or {}).items()]
+    if d.size == 0 or not plot_items:
+        logger.warning('声波出图输入为空：%s', well_name)
+        return None
+    _proc_setup()
+    ncol = 2 if azimuth is not None else 1
+    fig, axes = plt.subplots(
+        1, ncol, figsize=(4.2 * ncol, max(8, min(30, d.size * 0.008))),
+        squeeze=False)
+    try:
+        ax = axes[0][0]
+        for i, (n, v) in enumerate(plot_items):
+            m = np.isfinite(v)
+            if not np.any(m):
+                continue
+            ax.plot(v[m], d[m], lw=0.8, label=n,
+                    color=plt.cm.tab10(i % 10))
+        ax.invert_yaxis()
+        ax.set_xlabel('声波时差 (us/ft)')
+        ax.set_ylabel('深度 (m)')
+        ax.set_title('%s - 声波时差 QC' % well_name)
+        ax.legend(fontsize=7, loc='best')
+        ax.grid(True, ls='--', c='0.75', alpha=0.6)
+        if azimuth is not None:
+            az = np.asarray(azimuth, dtype=float)
+            m = np.isfinite(az)
+            if np.any(m):
+                ax2 = axes[0][1]
+                ax2.scatter(az[m], d[m], s=3, c='#c0392b', alpha=0.5)
+                ax2.set_xlim(0, 360)
+                ax2.set_xticks(np.arange(0, 361, 90))
+                ax2.invert_yaxis()
+                ax2.set_xlabel('方位角 (deg)')
+                ax2.set_title('%s - 各向异性方位' % azimuth_label)
+                ax2.grid(True, ls='--', c='0.75', alpha=0.6)
+    except Exception as exc:
+        plt.close(fig)
+        logger.warning('声波时差图绘制失败：%s', exc)
+        return None
+    fig.tight_layout()
+    out = os.path.join(_proc_dir(output_dir), '%s_sonic_slowness.png' % well_name)
+    return _proc_save(fig, out, dpi)

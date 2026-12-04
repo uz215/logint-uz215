@@ -1,0 +1,782 @@
+# -*- coding: utf-8 -*-
+"""智能测井资料处理流水线（R170）。
+
+参照 Techlog 的工作流组织（Load -> QC -> Process -> Plot -> Report），按
+仪器族自动识别输入数据，串接既有处理模块，实现
+「加载 -> 质检 -> 处理 -> logvis 出图 -> 流水线报告」一键化：
+
+    python intelligent_pipeline.py <文件或目录> [-o 输出根目录]
+                                   [--params params.json] [--param 族.键=值]
+                                   [--instruments NMR,SONIC] [--qc-only]
+
+支持仪器族与处理引擎：
+- NMR        核磁（CMR-8f / proVISION / MR Scanner）-> NMR20260318.NMRProcessor
+- ACOUSTIC   声成像（USIT/UBI，幅度+传播时间）      -> acoustic_imaging.AcousticImagingProcessor
+- IMAGING    电成像（NGI/QuantaGeo/FMI）            -> microresistivity_imaging.MicroresistivityImagingProcessor
+- SONIC      常规/偶极声波（纵横波时差、各向异性）  -> 内置读取 + logvis.visualize_sonic_slowness
+
+仪器识别只读 DLIS/LAS 元数据（通道助记符 + 仪器串），不改数据；质检对关键
+通道做覆盖率/死值/单位检查并给 PASS/WARN/FAIL 分级，全部落盘
+<输出>/qc/<文件>_qc.md 与 <输出>/pipeline_report.md。
+
+dlisio 纪律：懒加载句柄随 with 退出关闭，任何 curves() 必须在块内完成。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+logger = logging.getLogger('intelligent_pipeline')
+
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+# --------------------------------------------------------------------------
+# 仪器识别规则表（顺序即优先级；助记符与仪器串双重匹配）
+# --------------------------------------------------------------------------
+INSTRUMENT_RULES = [
+    {
+        'family': 'NMR', 'instrument': 'CMR-8f',
+        'channels': (r'^KSDR', r'^TCMR', r'^T2LM', r'^T2_DISTRIBUTION_V',
+                     r'^CMR_?POR', r'^FFV', r'^BFV', r'^CBW'),
+        'tools': ('CMR', 'CMB'),
+    },
+    {
+        'family': 'NMR', 'instrument': 'proVISION(LWD)',
+        'channels': (r'^T2DIST', r'^T2_DISTRIBUTION$', r'^TCMR_', r'^KSDR_',
+                     r'^MPHS', r'^T2DIST_[A-Z]'),
+        'tools': ('proVISION', 'MPR'),
+    },
+    {
+        'family': 'NMR', 'instrument': 'MR-Scanner/MRIL',
+        'channels': (r'^MTDISTCX', r'^T2W', r'^MTWB', r'^MTPHE', r'^MPHI',
+                     r'^MRF_'),
+        'tools': ('MRS', 'MRSC', 'MRIL'),
+    },
+    {
+        'family': 'ACOUSTIC', 'instrument': 'USIT/UBI(声成像)',
+        'channels': (r'^UBI_?AMP', r'^UBI_?RAD', r'^UBI_?TT', r'^UBI_?DYN',
+                     r'^USIT'),
+        'tools': ('USIT', 'UBI', 'USTB'),
+    },
+    {
+        'family': 'IMAGING', 'instrument': 'NGI/QuantaGeo(电成像)',
+        'channels': (r'^ZTBC_[A-H]', r'^ZBAM_[A-H]', r'^ZTBQ_', r'^ZBQ'),
+        'tools': ('NGI', 'QG', 'QUANTAGEO'),
+    },
+    {
+        'family': 'IMAGING', 'instrument': 'FMI/FMS(电成像)',
+        'channels': (r'^FMI', r'^FMS', r'^PASY', r'^PINC', r'^PDIT',
+                     r'^FBIA', r'^FBU_'),
+        'tools': ('FMI', 'FMS'),
+    },
+    {
+        'family': 'SONIC', 'instrument': '偶极/单极声波',
+        'channels': (r'^DTC[A-Z0-9_]*$', r'^DTS[A-Z0-9_]*$', r'^DTST',
+                     r'^DTCO', r'^DTSM', r'^DT1P?$', r'^DT2P?$',
+                     r'^DTCP', r'^DTS4', r'^DTC4', r'^PSAN', r'^PSAZ',
+                     r'^DTSC', r'^DTSH'),
+        'tools': ('DSI', 'XMAC', 'SONIC', 'SSONIC', 'DIPAC', 'MSIP'),
+    },
+]
+
+_DEPTH_RE = re.compile(r'^(TDEP|DEPT|DEPTH|MD|TVD)$', re.I)
+_DEAD_VALUES = (-999.25, -999.0, -998.0, 9999.0)
+
+_DEFAULT_PARAMS = {
+    'nmr': {
+        'lithology': 'sandstone',       # sandstone=33ms / carbonate=92ms / 显式 t2_cutoff_ms 覆盖
+        't2_cutoff_ms': None,           # 显式给定则优先于岩性默认
+        'sdr_coefficient': 'auto',       # 'auto'=仪器 KSDR 存在且 bins 可信时自动标定；显式数值则固定
+        'porosity_max': 0.4,
+        'coates_coefficient': 1000.0,
+        'surface_relaxivity_um_per_ms': 0.01,
+        'pore_shape_factor': 2.0,
+        'clay_cutoff_ms': 1.0,
+    },
+    'acoustic': {
+        'borehole_diameter': 0.216,     # m，井径刻度基准（应按钻头尺寸给定）
+        'azimuth_offset_deg': 0.0,
+        'image_normalization': 'dynamic',
+        'dynamic_window': 80,
+        'dip_min_quality': 1.25,
+        'breakout_dark_threshold': 0.45,
+        'breakout_min_score': 0.45,
+        'fracture_density_window_m': 1.0,
+    },
+    'imaging': {
+        'threshold_percentile': 15,     # 逐行分位阈值（R168 实测口径）
+        'num_pads': 8,
+        'pad_gap': 0,
+        'borehole_diameter': 0.216,
+        'azimuth_offset_deg': 0.0,
+        'image_normalization': 'dynamic',
+        'dynamic_window': 80,
+        'dip_min_quality': 1.25,
+        'breakout_dark_threshold': 0.3,
+        'breakout_min_score': 0.45,
+        'image_depth_step': 0.1524,
+    },
+    'sonic': {
+        'max_curves': 4,                # 出图曲线数上限
+        'dt_min_usft': 30.0,            # 合理性窗（us/ft），越界计 WARN
+        'dt_max_usft': 300.0,
+    },
+}
+
+
+# --------------------------------------------------------------------------
+# 元数据扫描（只读，不取全量曲线）
+# --------------------------------------------------------------------------
+def scan_dlis_metadata(path):
+    """扫描 DLIS：通道(名/单位/维数)、仪器串、井名。with 块内完成。"""
+    from dlisio import dlis
+    channels, tools, well = [], [], ''
+    with dlis.load(str(path)) as files:
+        for logical in files:
+            try:
+                obj = logical.object('WELL', '', '', '')
+                well = str(getattr(obj, 'name', '') or well) or well
+            except Exception:
+                pass
+            try:
+                tools.extend(str(getattr(t, 'name', '') or '') for t in logical.tools)
+            except Exception:
+                pass
+            for ch in logical.channels:
+                try:
+                    dim = list(ch.dimension) if ch.dimension is not None else [1]
+                except Exception:
+                    dim = [1]
+                channels.append({
+                    'name': str(ch.name),
+                    'units': str(ch.units or ''),
+                    'dim': dim,
+                })
+    return {'kind': 'dlis', 'well': well, 'channels': channels,
+            'tools': tools}
+
+
+def _las_curves_fallback(path):
+    """lasio 解析失败时，正则提取 ~C(URVE)? 段的助记符与单位（容错头格式）。"""
+    channels = []
+    in_curve = False
+    pat = re.compile(r'^\.\s*([^\.\s]\S*)\s*\.\s*(\S*)\s*(.*)$')
+    for raw in Path(path).read_text(errors='replace').splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith('~'):
+            in_curve = bool(re.match(r'^~\s*C(URVE)?\b', line, re.I))
+            continue
+        if not in_curve or line.startswith('#'):
+            continue
+        m = pat.match(line)
+        if m:
+            channels.append({'name': m.group(1), 'units': m.group(2) or '',
+                             'dim': [1]})
+    return channels
+
+
+def scan_las_metadata(path):
+    """扫描 LAS：井名、曲线（名/单位）。头格式异常时降级正则解析。"""
+    try:
+        import lasio
+        las = lasio.read(str(path), ignore_data=True)
+        well = ''
+        try:
+            well = str(las.well.WELL.value or '')
+        except Exception:
+            pass
+        channels = [{'name': str(c.mnemonic), 'units': str(c.unit or ''), 'dim': [1]}
+                    for c in las.curves]
+        return {'kind': 'las', 'well': well, 'channels': channels, 'tools': []}
+    except Exception as exc:
+        logger.warning('lasio 解析失败，降级正则提取曲线名：%s（%s）', path, exc)
+        return {'kind': 'las', 'well': '',
+                'channels': _las_curves_fallback(path), 'tools': []}
+
+
+def scan_metadata(path):
+    p = Path(path)
+    ext = p.suffix.lower()
+    if ext == '.dlis':
+        return scan_dlis_metadata(p)
+    if ext == '.las':
+        return scan_las_metadata(p)
+    raise ValueError('不支持的文件类型：%s（仅 .dlis/.las）' % ext)
+
+
+def detect_instrument(meta):
+    """按规则表识别仪器族。返回 (family, instrument, 匹配通道名列表, 置信分)。"""
+    names = [c['name'] for c in meta['channels']]
+    tool_text = ' '.join(t.upper() for t in meta['tools'])
+    best = None
+    for rule in INSTRUMENT_RULES:
+        matched = []
+        for pat in rule['channels']:
+            matched.extend(n for n in names if re.search(pat, n, re.I))
+        score = len(matched)
+        tool_hit = any(t in tool_text for t in rule['tools']) if tool_text else False
+        if tool_hit:
+            score += 2
+        if score > 0 and (best is None or score > best[3]):
+            best = (rule['family'], rule['instrument'], matched, score)
+    if best is None:
+        return None
+    family, instrument, matched, score = best
+    # 电成像/声成像按仪器串细分命名
+    if family == 'IMAGING' and 'QUANTAGEO' in tool_text:
+        instrument = 'QuantaGeo(电成像)'
+    elif family == 'IMAGING' and 'NGI' in tool_text:
+        instrument = 'NGI(电成像)'
+    return {'family': family, 'instrument': instrument,
+            'matched_channels': matched, 'score': score}
+
+
+# --------------------------------------------------------------------------
+# 质检
+# --------------------------------------------------------------------------
+def _dead_mask(values):
+    m = ~np.isfinite(values)
+    for dv in _DEAD_VALUES:
+        m |= (values == dv)
+    return m
+
+
+def _channel_values_dlis(path, target_names, max_dim_total=256):
+    """块内读取指定通道原始值。返回 {名: np.ndarray(2D 或 1D)}。"""
+    from dlisio import dlis
+    out = {}
+    want = {n.upper(): n for n in target_names}
+    with dlis.load(str(path)) as files:
+        for logical in files:
+            for ch in logical.channels:
+                nm = str(ch.name).upper()
+                if nm not in want or nm in out:
+                    continue
+                try:
+                    dim = list(ch.dimension) if ch.dimension is not None else [1]
+                except Exception:
+                    dim = [1]
+                total = int(np.prod(dim)) if dim else 1
+                if total > max_dim_total:
+                    continue  # 超大谱/图像通道不整读，覆盖率用抽样
+                try:
+                    out[str(ch.name)] = np.asarray(ch.curves())
+                except Exception as exc:
+                    logger.warning('通道 %s 读取失败：%s', ch.name, exc)
+        if out:
+            return out
+        # 目标通道可能维数超限（如整幅图像），抽样读取
+        with dlis.load(str(path)) as files2:
+            for logical in files2:
+                for ch in logical.channels:
+                    nm = str(ch.name).upper()
+                    if nm in want and nm not in out:
+                        try:
+                            out[str(ch.name)] = np.asarray(ch.curves())
+                        except Exception as exc:
+                            logger.warning('通道 %s 抽样读取失败：%s', ch.name, exc)
+    return out
+
+
+def _channel_values_las(path, target_names):
+    import lasio
+    las = lasio.read(str(path))
+    out = {}
+    for c in las.curves:
+        if str(c.mnemonic) in target_names:
+            out[str(c.mnemonic)] = np.asarray(c.data)
+    return out
+
+
+def qc_file(path, meta, det):
+    """关键通道覆盖率/死值/单位/深度检查，返回 QC 报告 dict。"""
+    items = []
+    names = [c['name'] for c in meta['channels']]
+    depth_names = [n for n in names if _DEPTH_RE.match(n)]
+    key = [n for n in (det.get('matched_channels') or [])][:8] if det else []
+    primary = key[:1] if key else []
+
+    values = {}
+    try:
+        if meta['kind'] == 'dlis':
+            values = _channel_values_dlis(path, depth_names[:2] + primary + key[:3])
+        else:
+            values = _channel_values_las(path, depth_names[:2] + primary + key[:3])
+    except Exception as exc:
+        logger.warning('QC 取值失败，仅输出元数据级质检：%s（%s）', path, exc)
+        items.append({'item': '数据读取', 'channel': '-', 'unit': '-',
+                      'points': None, 'coverage': None, 'dead_ratio': None,
+                      'note': '取数失败：%s' % exc})
+        grade = 'WARN'
+
+    grade = 'PASS'
+    # 深度检查
+    for dn in depth_names[:2]:
+        if dn not in values:
+            continue
+        dep = np.ravel(values[dn]).astype(float)
+        unit = next((c['units'] for c in meta['channels'] if c['name'] == dn), '')
+        items.append({'item': '深度 %s' % dn, 'channel': dn, 'unit': unit,
+                      'points': int(dep.size),
+                      'range_m': _range_m(dep, unit),
+                      'coverage': 1.0,
+                      'dead_ratio': float(_dead_mask(dep).mean()),
+                      'note': '步长中位 %.3f m，%s' % (
+                          float(np.median(np.abs(np.diff(dep))) * 0.1 * 0.0254
+                                if '0.1' in unit.upper() else
+                                (np.median(np.abs(np.diff(dep))) * 0.3048
+                                 if 'FT' in unit.upper() else
+                                 np.median(np.abs(np.diff(dep)))) * (0.0254 if 'IN' in unit.upper() else 1.0)),
+                          '单调递增' if np.all(np.diff(dep) >= 0) else '非单调（注意拼接/回放）')})
+    # 关键通道覆盖率
+    def _dim_total(cn):
+        for c in meta['channels']:
+            if c['name'] == cn:
+                d = c.get('dim') or [1]
+                try:
+                    return int(np.prod(d))
+                except Exception:
+                    return 1
+        return 1
+    for cn in key[:6]:
+        if cn not in values:
+            note = '维数过大未整读（覆盖率由处理模块统计）' \
+                if _dim_total(cn) > 256 else '未读取到数值'
+            items.append({'item': '关键通道 %s' % cn, 'channel': cn,
+                          'unit': next((c['units'] for c in meta['channels']
+                                        if c['name'] == cn), ''),
+                          'points': None, 'coverage': None,
+                          'dead_ratio': None,
+                          'note': note})
+            if _dim_total(cn) <= 256:
+                grade = 'WARN' if grade == 'PASS' else grade
+            continue
+        arr = np.asarray(values[cn], dtype=float)
+        flat = np.ravel(arr)
+        cov = float((~_dead_mask(flat)).mean())
+        dead = float(_dead_mask(flat).mean())
+        unit = next((c['units'] for c in meta['channels'] if c['name'] == cn), '')
+        note = []
+        if cov < 0.3:
+            note.append('覆盖率过低')
+            grade = 'FAIL'
+        elif cov < 0.7:
+            note.append('覆盖率偏低')
+            grade = 'WARN'
+        if dead > 0.2:
+            note.append('死值占比 %.0f%%' % (dead * 100))
+            grade = 'WARN' if grade == 'PASS' else grade
+        items.append({'item': '关键通道 %s' % cn, 'channel': cn, 'unit': unit,
+                      'points': int(flat.size), 'coverage': cov,
+                      'dead_ratio': dead, 'note': '；'.join(note) or '正常'})
+    # 单位提示
+    for cn in primary:
+        unit = next((c['units'] for c in meta['channels'] if c['name'] == cn), '')
+        if unit and any(u in unit.upper() for u in ('%', 'PU')):
+            items.append({'item': '单位提示 %s' % cn, 'channel': cn,
+                          'unit': unit, 'points': None, 'coverage': None,
+                          'dead_ratio': None,
+                          'note': '百分数单位，处理前将归一为 V/V'})
+    return {'file': str(path), 'kind': meta['kind'], 'well': meta['well'],
+            'family': (det or {}).get('family'), 'instrument': (det or {}).get('instrument'),
+            'grade': grade, 'items': items,
+            'n_channels': len(meta['channels']), 'tools': meta['tools']}
+
+
+def _range_m(dep, unit):
+    u = str(unit or '').upper()
+    f = 1.0
+    if 'FT' in u:
+        f = 0.3048
+    elif '0.1' in u and 'IN' in u:
+        f = 0.1 * 0.0254
+    elif 'IN' in u:
+        f = 0.0254
+    return [round(float(np.nanmin(dep)) * f, 2), round(float(np.nanmax(dep)) * f, 2)]
+
+
+def write_qc_report(qc, out_dir):
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = Path(qc['file']).stem
+    lines = [
+        '# 质检报告：%s' % stem,
+        '',
+        '- 文件：%s' % qc['file'],
+        '- 格式：%s　井名：%s' % (qc['kind'], qc['well'] or '(未记录)'),
+        '- 识别：**%s / %s**（通道 %d 条，仪器串 %s）' % (
+            qc['family'] or '未识别', qc['instrument'] or '-',
+            qc['n_channels'], '、'.join(qc['tools']) or '-'),
+        '- 质检结论：**%s**' % qc['grade'],
+        '',
+        '| 项目 | 通道 | 单位 | 点数 | 覆盖率 | 死值比 | 备注 |',
+        '|---|---|---|---|---|---|---|',
+    ]
+    for it in qc['items']:
+        lines.append('| %s | %s | %s | %s | %s | %s | %s |' % (
+            it['item'], it['channel'], it['unit'],
+            it['points'] if it['points'] is not None else '-',
+            ('%.1f%%' % (it['coverage'] * 100)) if it['coverage'] is not None else '-',
+            ('%.1f%%' % (it['dead_ratio'] * 100)) if it['dead_ratio'] is not None else '-',
+            it['note']))
+    (out_dir / ('%s_qc.md' % stem)).write_text('\n'.join(lines), encoding='utf-8')
+    json_path = out_dir / ('%s_qc.json' % stem)
+    json_path.write_text(json.dumps(qc, ensure_ascii=False, indent=2,
+                                    default=str), encoding='utf-8')
+    return str(json_path)
+
+
+# --------------------------------------------------------------------------
+# 各族处理引擎
+# --------------------------------------------------------------------------
+def _merge_params(base, override):
+    cfg = dict(base)
+    for k, v in (override or {}).items():
+        if v is not None:
+            cfg[k] = v
+    return cfg
+
+
+def run_nmr(path, out_root, params):
+    from NMR20260318 import NMRProcessor
+    inst_dir = Path(out_root) / 'nmr' / Path(path).stem
+    cfg = _merge_params(_DEFAULT_PARAMS['nmr'], params.get('nmr'))
+    if cfg.get('sdr_coefficient') in (None, 'auto'):
+        cfg.pop('sdr_coefficient', None)   # 不显式传入，允许 KSDR 自动标定
+    cfg['output_dir'] = str(inst_dir)
+    # NMR 的成果 CSV 固定写 CWD/output/nmr，故临时切换 CWD 到输出根
+    old_cwd = os.getcwd()
+    os.chdir(str(out_root))
+    try:
+        res = NMRProcessor(cfg).run_workflow(str(path))
+    finally:
+        os.chdir(old_cwd)
+    if not res:
+        raise RuntimeError('NMR 工作流返回空结果')
+    rep = res.get('report')
+    rep_data = {}
+    if rep and Path(rep).exists():
+        rep_data = json.loads(Path(rep).read_text(encoding='utf-8'))
+    charts = sorted(str(p) for p in inst_dir.glob('*.png'))
+    summary = {
+        'well': res['well_name'], 'rows': int(len(res['depth'])),
+        't2_bins': int(len(res['t2_centers'])),
+        't2_cutoff_ms': res['t2_cutoff_ms'],
+        'sdr_coefficient': res['sdr_coefficient'],
+        'sdr_calibrated_by_ksdr': res['sdr_coefficient_calibrated_by_ksdr'],
+        'results_csv': rep_data.get('csv'),
+        'bins_trusted': rep_data.get('t2_centers_source'),
+        'report_json': str(rep) if rep else None,
+        'charts': charts,
+        'out_dir': str(inst_dir),
+    }
+    return summary
+
+
+def run_acoustic(path, out_root, params):
+    from acoustic_imaging import AcousticImagingProcessor
+    inst_dir = Path(out_root) / 'acoustic' / Path(path).stem
+    cfg = _merge_params(AcousticImagingProcessor()._get_default_config(),
+                        _DEFAULT_PARAMS['acoustic'])
+    cfg = _merge_params(cfg, params.get('acoustic'))
+    cfg['output_dir'] = str(inst_dir)
+    res = AcousticImagingProcessor(cfg).run_workflow(str(path))
+    if not res:
+        raise RuntimeError('声成像工作流返回空结果（详见日志）')
+    return {'well': res['well'], 'rows': res['rows'],
+            'dips': int(np.isfinite(np.asarray(res['dip'])).sum()),
+            'breakouts': int(np.asarray(res['breakout_flag']).sum()),
+            'caliper_source': res['caliper_source'], 'csv': res['csv'],
+            'image': res['image'], 'out_dir': str(inst_dir)}
+
+
+def run_imaging(path, out_root, params):
+    from microresistivity_imaging import MicroresistivityImagingProcessor
+    inst_dir = Path(out_root) / 'imaging' / Path(path).stem
+    cfg = _merge_params(MicroresistivityImagingProcessor()._get_default_config(),
+                        _DEFAULT_PARAMS['imaging'])
+    cfg = _merge_params(cfg, params.get('imaging'))
+    cfg['output_dir'] = str(inst_dir)
+    res = MicroresistivityImagingProcessor(cfg).run_workflow(str(path))
+    if not res:
+        raise RuntimeError('电成像工作流返回空结果（详见日志）')
+    out = {'well': res.get('well', Path(path).stem),
+           'out_dir': str(inst_dir)}
+    for k in ('csv', 'image', 'rows', 'features', 'breakouts'):
+        if k in res:
+            out[k] = res[k]
+    res_csv = inst_dir / 'microresistivity_results.csv'
+    if res_csv.exists():
+        rdf = pd.read_csv(res_csv)
+        out['results_csv'] = str(res_csv)
+        out['rows'] = out.get('rows', int(len(rdf)))
+        out['mean_porosity'] = round(float(rdf['Porosity'].mean()), 4) \
+            if 'Porosity' in rdf.columns else None
+        out['dips'] = int(rdf['dip_quality'].notna().sum()) \
+            if 'dip_quality' in rdf.columns else None
+        out['breakouts'] = int(rdf['breakout_flag'].sum()) \
+            if 'breakout_flag' in rdf.columns else None
+        out['fractures'] = int(rdf['Fracture_Count'].sum()) \
+            if 'Fracture_Count' in rdf.columns else None
+    viz = inst_dir / 'visualization'
+    if viz.exists():
+        out['images'] = sorted(str(p) for p in viz.glob('*.png'))
+    return out
+
+
+_SONIC_UNIT_TO_USFT = {'US/M': 0.3048, 'US/FT': 1.0, 'US/F': 1.0,
+                       'USPF': 1.0, 'USPM': 0.3048, 'USFT': 1.0,
+                       'S/M': 0.3048, 'S/FT': 1.0, 'S/F': 1.0,
+                       'MS/M': 304.8, 'MS/FT': 1000.0}
+
+
+def run_sonic(path, out_root, params, meta=None):
+    """常规声波：读取纵横波时差 + 各向异性通道，QC 后由 logvis 出图。"""
+    cfg = _merge_params(_DEFAULT_PARAMS['sonic'], params.get('sonic'))
+    meta = meta or scan_metadata(path)
+    det = detect_instrument(meta)
+    names = [c['name'] for c in meta['channels']]
+    units = {c['name']: c['units'] for c in meta['channels']}
+    slowness = [n for n in names if re.match(r'^DT[CS1-9T]', n, re.I)
+                and n.upper() not in ('DTS_OFFSET',)]
+    # 单位为时差的通道优先出图（如 DTC/DTS uspf），时间类通道靠后
+    def _is_slow_unit(n):
+        return 'US' in str(units.get(n, '')).upper() or 'S/' in str(units.get(n, '')).upper()
+    slowness = sorted(slowness, key=lambda n: (not _is_slow_unit(n), n))
+    aniso = [n for n in names if re.match(r'^PSA[NZ]', n, re.I)]
+    depth_name = next((n for n in names if _DEPTH_RE.match(n)), None)
+    if meta['kind'] == 'dlis':
+        values = _channel_values_dlis(path, [depth_name] + slowness[:8] + aniso[:2])
+    else:
+        values = _channel_values_las(path, [depth_name] + slowness[:8] + aniso[:2])
+    if depth_name not in values or not slowness:
+        raise RuntimeError('声波通道缺失：depth=%s slowness=%s' % (depth_name, slowness[:5]))
+    dep = np.ravel(values[depth_name]).astype(float)
+    unit_dep = units.get(depth_name, '')
+    f = 1.0
+    if 'FT' in unit_dep.upper():
+        f = 0.3048
+    elif '0.1' in unit_dep.upper():
+        f = 0.1 * 0.0254
+    elif 'IN' in unit_dep.upper():
+        f = 0.0254
+    depth_m = dep * f
+
+    curves = {}
+    warns = []
+    for n in slowness[:cfg['max_curves']]:
+        if n not in values:
+            continue
+        arr = np.ravel(values[n]).astype(float)
+        u = str(units.get(n, '')).upper()
+        factor = _SONIC_UNIT_TO_USFT.get(u, 1.0)
+        v = arr * factor
+        v[_dead_mask(arr)] = np.nan
+        cov = float(np.isfinite(v).mean())
+        out_of_range = float(np.mean((v < cfg['dt_min_usft']) | (v > cfg['dt_max_usft']))
+                             if np.any(np.isfinite(v)) else 1.0)
+        note = '单位 %s -> us/ft' % (u or '(缺)')
+        if cov < 0.5 or out_of_range > 0.3:
+            warns.append('%s 覆盖 %.0f%% 越界 %.0f%%' % (n, cov * 100, out_of_range * 100))
+        curves[n] = {'values': v, 'coverage': cov,
+                     'out_of_range': out_of_range, 'unit': u, 'note': note}
+
+    inst_dir = Path(out_root) / 'sonic' / Path(path).stem
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({'MD_m': depth_m,
+                  **{n: c['values'] for n, c in curves.items()}
+                  }).to_csv(inst_dir / 'sonic_slowness.csv',
+                            index=False, encoding='utf-8-sig')
+
+    import logvis
+    img = logvis.visualize_sonic_slowness(
+        depth_m, {n: c['values'] for n, c in curves.items()},
+        well_name=meta['well'] or Path(path).stem,
+        output_dir=str(inst_dir))
+    az = None
+    for n in aniso[:1]:
+        if n in values:
+            az = np.ravel(values[n]).astype(float)
+    if az is not None:
+        try:
+            img2 = logvis.visualize_sonic_slowness(
+                depth_m, {}, well_name=meta['well'] or Path(path).stem,
+                output_dir=str(inst_dir), azimuth=az, azimuth_label=n)
+        except Exception as exc:
+            logger.warning('声波各向异性方位图失败：%s', exc)
+            img2 = None
+        if img2:
+            img = img if isinstance(img, list) else [img]
+            img.append(img2)
+    grade = 'WARN' if warns else 'PASS'
+    return {'well': meta['well'] or Path(path).stem,
+            'depth_range_m': [round(float(np.nanmin(depth_m)), 1),
+                              round(float(np.nanmax(depth_m)), 1)],
+            'curves': {n: {k2: c[k2] for k2 in ('coverage', 'unit', 'note')}
+                       for n, c in curves.items()},
+            'warnings': warns, 'grade': grade,
+            'images': img if isinstance(img, list) else ([img] if img else []),
+            'csv': str(inst_dir / 'sonic_slowness.csv'),
+            'out_dir': str(inst_dir)}
+
+
+# --------------------------------------------------------------------------
+# 单文件流水线
+# --------------------------------------------------------------------------
+def process_one(path, out_root, params=None, qc_only=False,
+                only_families=None):
+    params = params or {}
+    p = Path(path)
+    try:
+        meta = scan_metadata(p)
+    except Exception as exc:
+        logger.exception('元数据扫描失败：%s', p)
+        return {'file': str(p), 'status': 'error', 'error': '扫描失败：%s' % exc,
+                'qc_grade': '-'}
+    det = detect_instrument(meta)
+    qc = qc_file(p, meta, det)
+    qc_json = write_qc_report(qc, Path(out_root) / 'qc')
+    entry = {'file': str(p), 'family': (det or {}).get('family'),
+             'instrument': (det or {}).get('instrument'),
+             'well': meta['well'], 'qc_grade': qc['grade'],
+             'qc_report': qc_json}
+    if det is None:
+        entry['status'] = 'skip'
+        entry['reason'] = '未匹配目标仪器通道'
+        return entry
+    if only_families and det['family'] not in only_families:
+        entry['status'] = 'skip'
+        entry['reason'] = '按 --instruments 过滤跳过'
+        return entry
+    if qc['grade'] == 'FAIL' and not qc_only:
+        entry['status'] = 'skip'
+        entry['reason'] = '质检 FAIL（关键通道覆盖率过低），不进入处理'
+        return entry
+    if qc_only:
+        entry['status'] = 'qc_only'
+        return entry
+    try:
+        family = det['family']
+        if family == 'NMR':
+            entry['result'] = run_nmr(p, out_root, params)
+        elif family == 'ACOUSTIC':
+            entry['result'] = run_acoustic(p, out_root, params)
+        elif family == 'IMAGING':
+            entry['result'] = run_imaging(p, out_root, params)
+        elif family == 'SONIC':
+            entry['result'] = run_sonic(p, out_root, params, meta)
+        entry['status'] = 'done'
+    except Exception as exc:
+        logger.exception('处理失败：%s', p)
+        entry['status'] = 'error'
+        entry['error'] = str(exc)
+    return entry
+
+
+def write_pipeline_report(entries, out_root):
+    out_root = Path(out_root)
+    lines = [
+        '# 智能流水线处理报告',
+        '',
+        '- 生成时间：%s' % datetime.now().isoformat(timespec='seconds'),
+        '- 文件数：%d　完成 %d　质检即止 %d　跳过 %d　失败 %d' % (
+            len(entries),
+            sum(1 for e in entries if e['status'] == 'done'),
+            sum(1 for e in entries if e['status'] == 'qc_only'),
+            sum(1 for e in entries if e['status'] == 'skip'),
+            sum(1 for e in entries if e['status'] == 'error')),
+        '',
+    ]
+    for e in entries:
+        lines.append('## %s' % Path(e['file']).name)
+        lines.append('')
+        lines.append('- 仪器：**%s / %s**　井：%s　质检：**%s**' % (
+            e.get('family') or '-', e.get('instrument') or '-',
+            e.get('well') or '-', e.get('qc_grade', '-')))
+        lines.append('- 状态：%s%s' % (
+            e['status'], ('（%s）' % e['reason']) if e.get('reason') else ''))
+        if e.get('error'):
+            lines.append('- 错误：`%s`' % e['error'])
+        r = e.get('result') or {}
+        for k, v in r.items():
+            if isinstance(v, (str, int, float, bool)) and v is not None:
+                lines.append('- %s：%s' % (k, v))
+        lines.append('')
+    report = out_root / 'pipeline_report.md'
+    report.write_text('\n'.join(lines), encoding='utf-8')
+    (out_root / 'pipeline_result.json').write_text(
+        json.dumps(entries, ensure_ascii=False, indent=2, default=str),
+        encoding='utf-8')
+    return str(report)
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+def _parse_kv(text):
+    m = re.match(r'^(\w+)\.([\w.]+)=(.*)$', text)
+    if not m:
+        raise argparse.ArgumentTypeError('--param 需要 族.键=值 形式')
+    sec, key, val = m.group(1), m.group(2), m.group(3)
+    try:
+        val = json.loads(val)
+    except Exception:
+        pass
+    return sec, key, val
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description='声波/核磁/电成像 智能加载-质检-处理-出图流水线')
+    ap.add_argument('input', help='DLIS/LAS 文件或目录')
+    ap.add_argument('-o', '--out', default='output/smart_pipeline',
+                    help='输出根目录（默认 output/smart_pipeline）')
+    ap.add_argument('--params', help='参数 JSON（{"nmr":{},"acoustic":{},"imaging":{},"sonic":{}}）')
+    ap.add_argument('--param', action='append', default=[],
+                    type=_parse_kv, metavar='族.键=值')
+    ap.add_argument('--instruments', help='限定仪器族，逗号分隔（NMR,ACOUSTIC,IMAGING,SONIC）')
+    ap.add_argument('--qc-only', action='store_true', help='只做识别+质检，不处理')
+    args = ap.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO,
+                        format='%(asctime)s %(levelname)s %(name)s %(message)s')
+    params = json.loads(Path(args.params).read_text(encoding='utf-8')) if args.params else {}
+    for sec, key, val in args.param:
+        params.setdefault(sec, {})[key] = val
+    only_families = set(args.instruments.split(',')) if args.instruments else None
+
+    p = Path(args.input)
+    files = ([p] if p.is_file()
+             else sorted(list(p.glob('*.dlis')) + list(p.glob('*.las'))))
+    if not files:
+        raise SystemExit('未找到 .dlis/.las 输入：%s' % p)
+    out_root = Path(args.out)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    entries = []
+    for f in files:
+        logger.info('==== %s ====', f)
+        entries.append(process_one(str(f), str(out_root), params,
+                                   qc_only=args.qc_only,
+                                   only_families=only_families))
+    report = write_pipeline_report(entries, out_root)
+    logger.info('流水线报告：%s', report)
+    print(report)
+    return entries
+
+
+if __name__ == '__main__':
+    main()
