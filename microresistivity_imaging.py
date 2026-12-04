@@ -23,6 +23,58 @@ from imaging_image_utils import (  # noqa: F401  (R150 共用原语，保留再�
 _NGI_ARMS = 'ABCDEFGH'
 
 
+
+def _read_omri_dlis(file_path):
+    """R170b: OMRI（油基泥浆 6 极板电阻率成像）DLIS 定向读取。
+
+    OMIT1..6 各为 (6,) 方位微电阻率（ohmm），共 6×6=36 方位；-999.25 与
+    非正电阻率置 NaN（对数域，缺失由 preprocess 中位数填补）。
+    返回 DataFrame：MD + OMRI_A_000..OMRI_F_005。
+    """
+    from dlisio import dlis
+    pads = 'ABCDEF'
+    primary = 'OMIT'
+    target = None
+    with dlis.load(str(file_path)) as files:
+        # R168b: dlisio 懒加载句柄随 with 退出关闭，curves() 必须在块内完成
+        for logical in files:
+            for frame in logical.frames:
+                names = {c.name: c for c in frame.channels}
+                if all('%s%d' % (primary, i + 1) in names for i in range(6)):
+                    target = (frame, names)
+                    break
+            if target:
+                break
+        if not target:
+            raise ValueError('DLIS 中未找到 OMIT1..6 成像通道（非 OMRI 数据）')
+        frame, chans = target
+        depth_ch = next((chans[n] for n in ('TDEP', 'DEPT', 'DEPTH', 'MD')
+                         if n in chans), None)
+        if depth_ch is None:
+            raise ValueError('OMRI 帧中未找到深度通道')
+        depth = _depth_to_m_mri(depth_ch.curves(),
+                                getattr(depth_ch, 'units', '') or '')
+        cols = {}
+        for ai, arm in enumerate(pads):
+            ch = chans['%s%d' % (primary, ai + 1)]
+            arr = np.asarray(ch.curves(), dtype=float)
+            if arr.ndim == 1:
+                arr = arr[:, None]
+            arr = arr.reshape(len(depth), -1)
+            arr[arr <= -900] = np.nan
+            arr[arr <= 0] = np.nan
+            for j in range(arr.shape[1]):
+                vals = arr[:, j]
+                with np.errstate(invalid='ignore'):
+                    vals = np.log10(np.where(np.isfinite(vals), vals, np.nan))
+                cols['OMRI_%s_%03d' % (arm, j)] = vals
+        df = pd.DataFrame(cols)
+        df.insert(0, 'MD', depth)
+        df = df.sort_values('MD').reset_index(drop=True)
+        logger.info('OMRI 读取：%d 点 × %d 方位',
+                    len(df), df.shape[1] - 1)
+        return df
+
 def _depth_to_m_mri(depth, unit):
     """R168: 按通道单位把深度换算为米。"""
     u = str(unit or '').upper()
@@ -146,8 +198,11 @@ class MicroresistivityImagingProcessor:
             logger.info(f"正在加载微电阻率成像数据: {file_path}")
             
             if file_ext == '.dlis':
-                # R168: NGI 电成像 DLIS 定向读取
-                self.data = _read_ngi_dlis(file_path)
+                # R168: NGI 定向读取；R170b: OMRI（油基 6 极板）回退
+                try:
+                    self.data = _read_ngi_dlis(file_path)
+                except ValueError:
+                    self.data = _read_omri_dlis(file_path)
                 self._ngi_log = True
                 logger.info(f"数据加载成功，共 {len(self.data)} 条记录")
                 return self.data
@@ -392,11 +447,10 @@ class MicroresistivityImagingProcessor:
         # 获取该深度的电阻率数据
         resistivity_slice = self.processed_data['resistivity'][depth_index, :]
         
-        # 假设数据是8个极板，每个极板有N个传感器
-        # 这里我们将数据重塑为8行N列的图像
-        num_pads = 8
+        # R170b: 极板数取配置（NGI/8 极板默认，OMRI/6 极板）
+        num_pads = int(self.config.get('num_pads', 8))
         pad_length = len(resistivity_slice) // num_pads
-        pad_image = resistivity_slice.reshape(num_pads, pad_length)
+        pad_image = resistivity_slice[:num_pads * pad_length].reshape(num_pads, pad_length)
         
         # 处理极板间的空白区域，生成全井眼图像
         full_wellbore_image = self.interpolate_pad_gaps(pad_image)

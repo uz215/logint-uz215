@@ -491,6 +491,52 @@ def test_pipeline_sonic_end_to_end():
               imgs)
         check('声波 CSV 落盘', os.path.isfile(r.get('csv', '')), r.get('csv'))
 
+
+
+def test_pipeline_c4_new_instruments():
+    """R170b: 桌面 C4 数据新仪器（CAST-V/OMRI/MRIL-P）识别与读取。"""
+    import intelligent_pipeline as ip
+    base = r'C:/Users/Administrator/Desktop/C4/巴西/Curacao-1/1063/'
+    cases = [('1-bra-1063-sps_6_cast.dlis', 'ACOUSTIC', 'CAST'),
+             ('1-bra-1063-sps_6_omri.dlis', 'IMAGING', 'OMRI'),
+             ('1-bra-1063-sps_6_mril.dlis', 'NMR', 'MRIL')]
+    ran = False
+    for fn, fam, kw in cases:
+        if not os.path.isfile(base + fn):
+            continue
+        ran = True
+        meta = ip.scan_metadata(base + fn)
+        det = ip.detect_instrument(meta)
+        check('C4 识别 %s -> %s' % (fn, fam),
+              det and det['family'] == fam and kw in det['instrument'],
+              det and det['instrument'])
+    if not ran:
+        print('  SKIP C4 实测不存在')
+        return
+    src = base + '1-bra-1063-sps_6_cast.dlis'
+    if os.path.isfile(src):
+        from acoustic_imaging import AcousticImagingProcessor
+        p = AcousticImagingProcessor()
+        depth, amp, tt = p.load_data(src)
+        ok = (depth is not None and len(depth) > 100
+              and amp is not None and amp.shape[1] == 216
+              and tt is not None and tt.shape[1] == 216)
+        check('CAST 裸 AMP/TT/RADI 读取 216 方位', ok,
+              None if amp is None else amp.shape)
+    src = base + '1-bra-1063-sps_6_omri.dlis'
+    if os.path.isfile(src):
+        from microresistivity_imaging import _read_omri_dlis
+        df = _read_omri_dlis(src)
+        check('OMRI OMIT1-6 读取 36 方位（6 极板×6）',
+              df.shape[1] - 1 == 36 and 'OMRI_A_000' in df.columns, df.shape)
+    src = base + '1-bra-1063-sps_6_mril.dlis'
+    if os.path.isfile(src):
+        from NMR20260318 import DataLoader
+        dep, bins, spec, _ = DataLoader().load_nmr_data(src, {})
+        check('MRIL-P T2DIST 谱读取（54 bins）',
+              len(bins) == 54 and spec.shape == (len(dep), 54),
+              None if spec is None else spec.shape)
+
 def main():
     for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
                test_nmr_models, test_nmr_workflow, test_nmr_real_las_reference,
@@ -498,7 +544,8 @@ def main():
                test_quanta_geo_reader, test_usit_ngi_real_dlis,
                test_acoustic_workflow, test_logvis_unified_plots,
                test_pipeline_detection_rules, test_pipeline_real_files,
-               test_pipeline_nmr_end_to_end, test_pipeline_sonic_end_to_end):
+               test_pipeline_nmr_end_to_end, test_pipeline_sonic_end_to_end,
+               test_pipeline_c4_new_instruments):
         print('\n==', fn.__name__, '==')
         try:
             fn()

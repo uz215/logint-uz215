@@ -65,9 +65,12 @@ def _read_usit_dlis(file_path):
     只取标准处理通道 UBI_AMP / UBI_TT（180 方位 bin）与 UBI_RAD（传播时间
     半径），不展开无关帧；深度 TDEP 按单位换算并升序排列。返回
     (df, extras)，df 含 MD + UBI_AMP_000.. / UBI_TT_000.. 列。
+    R170b: 泛化支持 CAST-V（裸 AMP/TT/RADI，216 方位），输出列名不变。
     """
     from dlisio import dlis
-    want_amp, want_tt, want_rad = 'UBI_AMP', 'UBI_TT', 'UBI_RAD'
+    amp_names = ('UBI_AMP', 'AMP')
+    tt_names = ('UBI_TT', 'TT', 'FTT')
+    rad_names = ('UBI_RAD', 'RADI')
     ori_names = ('UBAZ', 'UBRB', 'P1AZ', 'HAZIM', 'DEVI', 'BS', 'DCAL')
     target = None
     depth_unit = None
@@ -76,14 +79,16 @@ def _read_usit_dlis(file_path):
         for logical in files:
             for frame in logical.frames:
                 names = {c.name: c for c in frame.channels}
-                if want_amp in names and want_tt in names:
-                    target = (frame, names)
+                amp_n = next((n for n in amp_names if n in names), None)
+                tt_n = next((n for n in tt_names if n in names), None)
+                if amp_n and tt_n:
+                    target = (frame, names, amp_n, tt_n)
                     break
             if target:
                 break
         if not target:
-            raise ValueError('DLIS 中未找到 UBI_AMP/UBI_TT 成像通道')
-        frame, chans = target
+            raise ValueError('DLIS 中未找到 UBI_AMP/AMP + UBI_TT/TT 成像通道')
+        frame, chans, amp_name, tt_name = target
         depth_ch = next((chans[n] for n in ('TDEP', 'DEPT', 'DEPTH', 'MD')
                          if n in chans), None)
         if depth_ch is None:
@@ -98,11 +103,12 @@ def _read_usit_dlis(file_path):
             a = np.asarray(ch.curves(), dtype=float)
             return a if a.ndim == 2 and a.shape[1] > 1 else (a if a.ndim == 1 else None)
 
-        amp = _arr(want_amp)
-        tt = _arr(want_tt)
+        amp = _arr(amp_name)
+        tt = _arr(tt_name)
         if amp is None or tt is None:
-            raise ValueError('UBI_AMP/UBI_TT 需为二维通道（深度×方位）')
-        radius = _arr(want_rad)
+            raise ValueError('UBI_AMP/AMP 与 UBI_TT/TT 需为二维通道（深度×方位）')
+        rad_name = next((n for n in rad_names if n in chans), None)
+        radius = _arr(rad_name)
         if radius is not None and radius.ndim == 1:
             radius = radius[:, None]
         ori = {}
@@ -124,13 +130,13 @@ def _read_usit_dlis(file_path):
 
         cols = {'MD': depth}
         for j in range(amp.shape[1]):
-            cols['%s_%03d' % (want_amp, j)] = amp[:, j]
+            cols['%s_%03d' % ('UBI_AMP', j)] = amp[:, j]
         for j in range(tt.shape[1]):
-            cols['%s_%03d' % (want_tt, j)] = tt[:, j]
-        logger.info('USIT 定向读取：%d 点 × %d 方位（深度 %.1f-%.1f m，单位 %s），'
+            cols['%s_%03d' % ('UBI_TT', j)] = tt[:, j]
+        logger.info('USIT/CAST 定向读取：%d 点 × %d 方位（深度 %.1f-%.1f m，单位 %s），'
                     '半径通道 %s，方位通道 %s', len(depth), amp.shape[1],
                     depth[0], depth[-1], depth_unit or '?',
-                    'UBI_RAD' if radius is not None else '无',
+                    (rad_name or '无'),
                     ','.join(sorted(ori)) or '无')
         extras = {'radius': radius, 'orientation': ori, 'depth_unit': depth_unit,
                   'fullbore': True}
