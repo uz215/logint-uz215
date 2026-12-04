@@ -537,6 +537,49 @@ def test_pipeline_c4_new_instruments():
               len(bins) == 54 and spec.shape == (len(dep), 54),
               None if spec is None else spec.shape)
 
+
+def test_pipeline_aux_qc():
+    """R171: 专项 QC（速度/方位/加速度/磁通/声波时差/图像噪声增益）。"""
+    import intelligent_pipeline as ip
+    cases = [
+        (r'F:/360/Brasil/4-SPS-112/4-sps-112 USIT.dlis',
+         {'测井速度': 'CVEL', '方位变化': 'HAZIM', '图像质量': 'AWBK'}),
+        (r'F:/360/Brasil/4-SPS-112/4-sps-112 NGI.dlis',
+         {'测井速度': 'CVEL', '方位变化': 'HAZIM', '图像质量': 'ZBAM'}),
+        (r'C:/Users/Administrator/Desktop/C4/巴西/Curacao-1/1063/1-bra-1063-sps_6_cast.dlis',
+         {'加速度(粘滑/震动)': 'ACCX', '磁通(定向可靠)': 'MAGX', '方位变化': 'HAZI'}),
+    ]
+    ran = False
+    for path, expects in cases:
+        if not os.path.isfile(path):
+            continue
+        ran = True
+        meta = ip.scan_metadata(path)
+        det = ip.detect_instrument(meta)
+        qc = ip.qc_file(path, meta, det or {})
+        items = {it['item']: it for it in qc['items']}
+        for key, chan in expects.items():
+            it = items.get(key)
+            if it is None and key == '图像质量':
+                it = next((v for k, v in items.items() if k.startswith('图像质量 ')), None)
+            check('专项QC %s %s 命中 %s' % (os.path.basename(path)[:24], key, chan),
+                  it is not None and chan in str(it.get('item')) + str(it.get('channel')),
+                  it and it.get('note'))
+    sonic = (r'F:/360/Brasil/CuraCao-4A/3-SPS-114_sonic_20251009/'
+             r'3-SPS-114A_DDP_Cabo_8f SLOWNESS_processado.dlis')
+    if os.path.isfile(sonic):
+        ran = True
+        meta = ip.scan_metadata(sonic)
+        det = ip.detect_instrument(meta)
+        qc = ip.qc_file(sonic, meta, det or {})
+        items = {it['item']: it for it in qc['items']}
+        it = items.get('声波传播时差合理性')
+        check('专项QC 声波传播时差合理性 DTCTIME',
+              it is not None and 'DTCTIME' in str(it.get('channel')),
+              it and it.get('note'))
+    if not ran:
+        print('  SKIP 实测文件不存在')
+
 def main():
     for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
                test_nmr_models, test_nmr_workflow, test_nmr_real_las_reference,
@@ -545,7 +588,8 @@ def main():
                test_acoustic_workflow, test_logvis_unified_plots,
                test_pipeline_detection_rules, test_pipeline_real_files,
                test_pipeline_nmr_end_to_end, test_pipeline_sonic_end_to_end,
-               test_pipeline_c4_new_instruments):
+               test_pipeline_c4_new_instruments,
+               test_pipeline_aux_qc):
         print('\n==', fn.__name__, '==')
         try:
             fn()

@@ -70,9 +70,19 @@ INSTRUMENT_RULES = [
         'tools': ('USIT', 'UBI', 'USTB'),
     },
     {
+        'family': 'ACOUSTIC', 'instrument': 'CAST-V(声成像)',
+        'channels': (r'^AMP$', r'^FTT$', r'^TT$', r'^RADI$', r'^AVTT$'),
+        'tools': ('CAST',),
+    },
+    {
         'family': 'IMAGING', 'instrument': 'NGI/QuantaGeo(电成像)',
         'channels': (r'^ZTBC_[A-H]', r'^ZBAM_[A-H]', r'^ZTBQ_', r'^ZBQ'),
         'tools': ('NGI', 'QG', 'QUANTAGEO'),
+    },
+    {
+        'family': 'IMAGING', 'instrument': 'OMRI(油基电成像)',
+        'channels': (r'^OMIT[1-6]', r'^RAD[1-6]$', r'^EDD[1-6]'),
+        'tools': ('OMRI',),
     },
     {
         'family': 'IMAGING', 'instrument': 'FMI/FMS(电成像)',
@@ -91,7 +101,7 @@ INSTRUMENT_RULES = [
 ]
 
 _DEPTH_RE = re.compile(r'^(TDEP|DEPT|DEPTH|MD|TVD)$', re.I)
-_DEAD_VALUES = (-999.25, -999.0, -998.0, 9999.0)
+_DEAD_VALUES = (-999.25, -999.0, -998.0, 9999.0, -9999.0, -9999.25, -999.8)
 
 _DEFAULT_PARAMS = {
     'nmr': {
@@ -390,10 +400,330 @@ def qc_file(path, meta, det):
                           'unit': unit, 'points': None, 'coverage': None,
                           'dead_ratio': None,
                           'note': '百分数单位，处理前将归一为 V/V'})
+    # R171 专项 QC：速度/方位/加速度/磁通/声波频率/图像噪声增益
+    if meta['kind'] == 'dlis' and (det or {}).get('family'):
+        try:
+            aux_items, aux_grade = _qc_aux_dlis(path, det['family'])
+            items.extend(aux_items)
+            if aux_grade == 'WARN' and grade == 'PASS':
+                grade = 'WARN'
+        except Exception as exc:
+            logger.warning('专项 QC 失败（不影响基础质检）：%s（%s）', path, exc)
+            items.append({'item': '专项质检', 'channel': '-', 'unit': '-',
+                          'points': None, 'coverage': None, 'dead_ratio': None,
+                          'note': '执行失败：%s' % exc})
     return {'file': str(path), 'kind': meta['kind'], 'well': meta['well'],
             'family': (det or {}).get('family'), 'instrument': (det or {}).get('instrument'),
             'grade': grade, 'items': items,
             'n_channels': len(meta['channels']), 'tools': meta['tools']}
+
+
+# R171: 专项 QC —— 测井速度 / 方位变化 / 加速度(粘滑) / 磁通(磁干扰) /
+# 声波频率与采样密度 / 图像噪声与增益。候选通道按仪器实测清单收录。
+_AUX_CANDIDATES = {
+    'speed':   ('CVEL', 'TOOL_VELOCITY_S', 'CLSP', 'CSPD'),
+    'acc':     ('ACCX', 'ACCY', 'ACCZ', 'ACCQ', 'ZACC', 'TOOL_ACCELERATION_S'),
+    'mag':     ('MAGX', 'MAGY', 'MAGZ', 'MAGQ'),
+    'azimuth': ('HAZI', 'HAZIM', 'RB', 'DEVIM', 'DEVI'),
+    'tension': ('TENS',),
+    'time':    ('TIME', 'TIM', 'DATIME'),
+    'sonic_tt': ('DTCTIME', 'DTRSTIME', 'DTXXTIME', 'DTYYTIME', 'DTSTTIME'),
+}
+_SPEED_TO_MMIN = {'FT/H': 0.3048 / 60.0, 'M/S': 60.0, 'M/MIN': 1.0,
+                  'FT/MIN': 0.3048, 'M/MIN': 1.0, 'FTH': 0.3048 / 60.0}
+# 速度上限（m/min）：成像类对速度敏感（方位采样/图像质量），其余放宽
+_SPEED_LIMIT_MMIN = {'ACOUSTIC': 10.0, 'IMAGING': 10.0, 'NMR': 20.0, 'SONIC': 40.0}
+_MAG_RANGE_NT = (20000.0, 70000.0)   # 地磁总场合理范围
+
+
+def _clean_aux(arr):
+    a = np.ravel(np.asarray(arr, dtype=float))
+    a = a[~_dead_mask(a)]
+    a = a[np.isfinite(a)]
+    # 残余哨兵值（如 -99999 等）一并剔除
+    return a[a > -9000.0]
+
+
+def _wrap180(d):
+    return (np.asarray(d, dtype=float) + 180.0) % 360.0 - 180.0
+
+
+def _az_clean(a):
+    """方位值清洗：剔哨兵后限制在 [-10, 370]°。"""
+    a = _clean_aux(a)
+    return a[(a >= -10.0) & (a <= 370.0)]
+
+
+def _qc_image_texture(arr2d, name):
+    """图像块质量：噪声比（高频差分/信号）、增益动态范围、饱和与死道占比。"""
+    a = np.asarray(arr2d, dtype=float)
+    if a.ndim < 2 or a.shape[0] < 8 or a.shape[1] < 8:
+        return None
+    flat = a.ravel()
+    flat = flat[~_dead_mask(flat)]
+    if flat.size < 256:
+        return None
+    vmin, vmax = float(np.percentile(flat, 1)), float(np.percentile(flat, 99))
+    span = vmax - vmin
+    if span <= 0:
+        return {'item': '图像质量 %s' % name, 'channel': name, 'unit': '-',
+                'points': int(flat.size), 'coverage': None, 'dead_ratio': None,
+                'note': '动态范围为 0（恒定值，图像无效）'}
+    # 高频噪声：相邻行差分中位绝对值 / 信号幅度（去低频后的纹理水平）
+    rowdiff = np.abs(np.diff(a[:min(len(a), 512)], axis=0))
+    rowdiff = rowdiff[~_dead_mask(rowdiff)]
+    noise_ratio = float(np.median(rowdiff) / span)
+    sat_lo = float((flat <= vmin + 0.01 * span).mean())
+    sat_hi = float((flat >= vmax - 0.01 * span).mean())
+    # 死列（全缺测的方位道）
+    dead_cols = float(np.mean(np.all(_dead_mask(a), axis=0)))
+    note = []
+    if noise_ratio > 0.25:
+        note.append('行间高频噪声比 %.2f 偏大（建议检查增益/滤波）' % noise_ratio)
+    elif noise_ratio > 0.12:
+        note.append('噪声比 %.2f 中等' % noise_ratio)
+    else:
+        note.append('噪声比 %.2f 良好' % noise_ratio)
+    if sat_hi > 0.10 or sat_lo > 0.10:
+        note.append('饱和占比 高%.0f%%/低%.0f%%（增益设置不当或存在死值）'
+                    % (sat_hi * 100, sat_lo * 100))
+    if dead_cols > 0.05:
+        note.append('死道占比 %.0f%%' % (dead_cols * 100))
+    return {'item': '图像质量 %s' % name, 'channel': name, 'unit': '-',
+            'points': int(flat.size), 'coverage': None,
+            'dead_ratio': dead_cols, 'note': '；'.join(note)}
+
+
+_IMAGE_NAME_PAT = re.compile(r'(AMP|AWBK|AWCN|ZBAM|IMG|OMIT|TTBK|RADI|FMI|UBI)', re.I)
+_IMAGE_NAME_TIER0 = re.compile(r'(UBI_AMP|AWBK|ZBAM|^AMP$|OMIT|^IMG|FMI)', re.I)
+
+
+def _qc_aux_dlis(path, family):
+    """专项 QC：在 dlisio with 块内读取辅助通道并逐项检查。"""
+    from dlisio import dlis
+    items = []
+    grade = 'PASS'
+
+    def _warn(msg):
+        nonlocal grade
+        grade = 'WARN'
+        return msg
+
+    want = []
+    for group, cands in _AUX_CANDIDATES.items():
+        if group == 'sonic_tt' and family != 'SONIC':
+            continue
+        want.extend(cands)
+    got = {}          # name -> (values, unit)
+    img_cands = []    # (tier, -dim, name, channel) 跨帧收集，最后统一选最优
+    with dlis.load(str(path)) as files:
+        for lf in files:
+            for fr in lf.frames:
+                chs = {c.name: c for c in fr.channels}
+                # 辅助标量通道
+                for w in want:
+                    if w in got:
+                        continue
+                    c = chs.get(w)
+                    if c is None or (c.dimension and len(c.dimension) > 1):
+                        continue
+                    try:
+                        got[w] = (c.curves(), str(c.units or ''))
+                    except Exception:
+                        pass
+                # 图像候选收集（延后读值，仍在 with 块内读）
+                for c in fr.channels:
+                    if c.dimension and len(c.dimension) == 1 \
+                            and c.dimension[0] >= 16:
+                        n0 = c.name
+                        tier = 0 if _IMAGE_NAME_TIER0.search(n0) else (
+                            1 if _IMAGE_NAME_PAT.search(n0) else 2)
+                        img_cands.append((tier, -c.dimension[0], n0, c))
+        img_cands.sort(key=lambda t: (t[0], t[1]))
+        image_chs = []
+        tried = set()
+        for _, _, nm, c in img_cands:
+            if nm in tried:
+                continue
+            tried.add(nm)
+            if len(tried) > 6:
+                break
+            try:
+                cu = c.curves()
+                dim0 = c.dimension[0]
+                if cu.ndim == 2:
+                    rows = cu
+                elif dim0 and len(cu) % dim0 == 0:
+                    rows = np.reshape(cu, (-1, dim0))
+                else:
+                    rows = np.reshape(cu, (len(cu), -1))
+                if len(rows) >= 32:
+                    image_chs.append((nm, rows[:512]))
+                    break
+            except Exception:
+                pass
+
+    # ---- 测井速度 ----
+    spd = unit = None
+    for cand in _AUX_CANDIDATES['speed']:
+        if cand in got:
+            spd, unit = got[cand]
+            break
+    if spd is not None:
+        a = _clean_aux(spd)
+        conv = _SPEED_TO_MMIN.get(str(unit).upper(), 0.3048 / 60.0)
+        vm = np.abs(a) * conv
+        med = float(np.median(vm)) if vm.size else 0.0
+        limit = _SPEED_LIMIT_MMIN.get(family, 40.0)
+        note = ['中位 %.1f m/min，最大 %.1f' % (med, float(vm.max()) if vm.size else 0)]
+        if med > limit:
+            note.append(_warn('超 %s 类上限 %.0f m/min，方位采样/图像将降质' % (family, limit)))
+        if vm.size and med > 0 and float(np.percentile(vm, 95)) / max(med, 1e-6) > 2.5:
+            note.append(_warn('速度波动大（P95/中位 %.1f），疑似粘滑' %
+                              (float(np.percentile(vm, 95)) / max(med, 1e-6))))
+        items.append({'item': '测井速度', 'channel': cand, 'unit': '%s→m/min' % unit,
+                      'points': int(a.size), 'coverage': None,
+                      'dead_ratio': None, 'note': '；'.join(note)})
+    else:
+        items.append({'item': '测井速度', 'channel': '-', 'unit': '-',
+                      'points': None, 'coverage': None, 'dead_ratio': None,
+                      'note': '无速度通道（CVEL 等），速度需由深度-时间或加速度核查'})
+
+    # ---- 加速度（粘滑/震动）----
+    acc = [n for n in _AUX_CANDIDATES['acc'] if n in got]
+    if acc:
+        vals = [_clean_aux(got[n][0]) for n in acc]
+        npts = min(len(v) for v in vals)
+        norm = np.sqrt(sum(v[:npts] ** 2 for v in vals))
+        if norm.size > 10:
+            grav = float(np.median(norm))
+            jerk = np.abs(np.diff(norm))   # 颠簸/粘滑：合加速度的抖动
+            p95j = float(np.percentile(jerk, 95))
+            note = ['合加速度基线 %.1f m/s²（含重力），抖动 P95 %.2f m/s²' % (grav, p95j)]
+            if grav < 0.5:
+                note.append('基线近零，加速度通道可能缺测/恒零')
+            if p95j > 3.0:
+                note.append(_warn('颠簸/粘滑风险（抖动 P95>3 m/s²），深度-速度-方位联动失真'))
+            items.append({'item': '加速度(粘滑/震动)', 'channel': '+'.join(acc[:3]),
+                          'unit': 'm/s²', 'points': int(npts), 'coverage': None,
+                          'dead_ratio': None, 'note': '；'.join(note)})
+        else:
+            items.append({'item': '加速度(粘滑/震动)', 'channel': '+'.join(acc[:3]),
+                          'unit': 'm/s²', 'points': int(npts), 'coverage': None,
+                          'dead_ratio': None, 'note': '有效点不足，不可评估'})
+    else:
+        items.append({'item': '加速度(粘滑/震动)', 'channel': '-', 'unit': '-',
+                      'points': None, 'coverage': None, 'dead_ratio': None,
+                      'note': '无加速度通道，粘滑不可评估'})
+
+    # ---- 磁通（磁干扰/定向可靠性）----
+    mag = [n for n in ('MAGX', 'MAGY', 'MAGZ') if n in got]
+    if len(mag) == 3:
+        vals = [_clean_aux(got[n][0]) for n in mag]
+        npts = min(len(v) for v in vals)
+        b = np.sqrt(sum(v[:npts] ** 2 for v in vals))
+        b_all = b[b > 0] if b.size else b
+        b = b[b > 5000.0]          # <5000 nT 视为无效（掉电/未初始化）
+        drop_pct = (1.0 - b.size / b_all.size) * 100.0 if b_all.size else 0.0
+        med = float(np.median(b)) if b.size else 0.0
+        lo, hi = _MAG_RANGE_NT
+        # 稳健波动：截尾后 std/中位，避免孤立尖峰抬高 CV
+        bb = b[(b >= np.percentile(b, 1)) & (b <= np.percentile(b, 99))] \
+            if b.size else b
+        cv = float(np.std(bb) / med) if med > 0 and bb.size else 0.0
+        note = ['地磁总场中位 %.0f nT，波动 CV=%.2f' % (med, cv)]
+        if drop_pct > 1.0:
+            note.append('%.0f%% 点总场<5000nT 视为无效' % drop_pct)
+        if not (lo <= med <= hi):
+            note.append(_warn('超出地磁范围 %.0f-%.0f nT，磁干扰或未校准，方位不可靠' % (lo, hi)))
+        if cv > 0.10:
+            note.append(_warn('总场波动大（截尾 CV），局部磁异常，方位逐点可靠性下降'))
+        items.append({'item': '磁通(定向可靠)', 'channel': '+'.join(mag), 'unit': 'nT',
+                      'points': int(npts), 'coverage': None,
+                      'dead_ratio': None, 'note': '；'.join(note)})
+    else:
+        items.append({'item': '磁通(定向可靠)', 'channel': '-',
+                      'unit': 'nT', 'points': None, 'coverage': None,
+                      'dead_ratio': None,
+                      'note': '无三轴磁通通道，方位质量依赖 RB/HAZI 一致性'})
+
+    # ---- 方位变化 ----
+    az_done = False
+    for n in ['HAZIM', 'HAZI', 'RB']:   # DEVI/DEVIM 是井斜角，不参与方位变化评估
+        if n not in got:
+            continue
+        a = _az_clean(got[n][0])
+        if a.size < 10:
+            continue
+        jumps = _wrap180(np.diff(a))
+        jump_ratio = float((np.abs(jumps) > 90.0).mean())
+        span = float(np.percentile(a, 95) - np.percentile(a, 5))
+        note = ['%s：覆盖 %.0f-%.0f°，P5-P95 跨 %.0f°' % (
+            n, np.percentile(a, 1), np.percentile(a, 99), span)]
+        if span < 5.0:
+            note.append(_warn('方位几乎无变化（跨 %.1f°），定向定位可能失效' % span))
+        if jump_ratio > 0.05:
+            note.append(_warn('跳变占比 %.0f%%（>90°/点），存在回绕或干扰' % (jump_ratio * 100)))
+        items.append({'item': '方位变化', 'channel': n, 'unit': 'deg',
+                      'points': int(a.size), 'coverage': None,
+                      'dead_ratio': None, 'note': '；'.join(note)})
+        az_done = True
+        break
+    if not az_done:
+        items.append({'item': '方位变化', 'channel': '-', 'unit': '-',
+                      'points': None, 'coverage': None, 'dead_ratio': None,
+                      'note': '无方位通道或有效点不足，成像/各向异性成果无法定向'})
+
+    # ---- 张力（卡片/遇阻）----
+    if 'TENS' in got:
+        a = _clean_aux(got['TENS'][0])
+        if a.size:
+            note = ['张力 %.0f-%.0f %s' % (a.min(), a.max(), got['TENS'][1])]
+            if float(np.percentile(a, 1)) <= 0:
+                note.append(_warn('存在零/负张力段，疑似遇阻或数据异常'))
+            items.append({'item': '电缆张力', 'channel': 'TENS',
+                          'unit': got['TENS'][1], 'points': int(a.size),
+                          'coverage': None, 'dead_ratio': None,
+                          'note': '；'.join(note)})
+
+    # ---- 声波频率/传播时间（SONIC 专项）----
+    if family == 'SONIC':
+        tt = [n for n, (v, u) in got.items()
+              if 'US' in u.upper() and 'TIME' in n.upper()]
+        if tt:
+            a = _clean_aux(got[tt[0]][0])
+            note = []
+            if a.size:
+                med = float(np.median(a))
+                note.append('%s 中位 %.1f us（总传播时间或首波到达）' % (tt[0], med))
+                if not (30.0 <= med <= 2000.0):
+                    note.append(_warn('超出 30-2000us 物理范围，需人工确认通道含义'))
+            items.append({'item': '声波传播时差合理性', 'channel': tt[0],
+                          'unit': 'us', 'points': int(a.size), 'coverage': None,
+                          'dead_ratio': None, 'note': '；'.join(note) or '缺测'})
+        else:
+            items.append({'item': '声波传播时差合理性', 'channel': '-',
+                          'unit': 'us', 'points': None, 'coverage': None,
+                          'dead_ratio': None, 'note': '无传播时间通道（处理后成果，频率原属采集端参数）'})
+
+    # ---- 图像噪声/增益（成像与声成像专项）----
+    if family in ('ACOUSTIC', 'IMAGING'):
+        if image_chs:
+            r = _qc_image_texture(image_chs[0][1], image_chs[0][0])
+            if r:
+                if '图像无效' in r['note'] or '饱和' in r['note'] or '偏大' in r['note']:
+                    grade = 'WARN' if grade == 'PASS' else grade
+                items.append(r)
+            else:
+                items.append({'item': '图像质量', 'channel': image_chs[0][0],
+                              'unit': '-', 'points': None, 'coverage': None,
+                              'dead_ratio': None,
+                              'note': '抽样块不足（行/列<8），无法评估噪声与增益'})
+        else:
+            items.append({'item': '图像质量', 'channel': '-', 'unit': '-',
+                          'points': None, 'coverage': None, 'dead_ratio': None,
+                          'note': '未找到高维图像通道'})
+    return items, grade
 
 
 def _range_m(dep, unit):
@@ -503,12 +833,15 @@ def run_acoustic(path, out_root, params):
             'image': res['image'], 'out_dir': str(inst_dir)}
 
 
-def run_imaging(path, out_root, params):
+def run_imaging(path, out_root, params, det=None):
     from microresistivity_imaging import MicroresistivityImagingProcessor
     inst_dir = Path(out_root) / 'imaging' / Path(path).stem
     cfg = _merge_params(MicroresistivityImagingProcessor()._get_default_config(),
                         _DEFAULT_PARAMS['imaging'])
     cfg = _merge_params(cfg, params.get('imaging'))
+    if det and 'OMRI' in str(det.get('instrument', '')):
+        cfg['num_pads'] = 6     # R170b: OMRI 6 极板×6 方位
+        cfg['pad_gap'] = 0
     cfg['output_dir'] = str(inst_dir)
     res = MicroresistivityImagingProcessor(cfg).run_workflow(str(path))
     if not res:
@@ -675,7 +1008,7 @@ def process_one(path, out_root, params=None, qc_only=False,
         elif family == 'ACOUSTIC':
             entry['result'] = run_acoustic(p, out_root, params)
         elif family == 'IMAGING':
-            entry['result'] = run_imaging(p, out_root, params)
+            entry['result'] = run_imaging(p, out_root, params, det)
         elif family == 'SONIC':
             entry['result'] = run_sonic(p, out_root, params, meta)
         entry['status'] = 'done'
