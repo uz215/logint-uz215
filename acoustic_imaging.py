@@ -248,6 +248,9 @@ class AcousticImagingProcessor:
                                 window=cfg.get('dynamic_window', 80))
         tt_n = normalize_image(tt_img, mode=cfg.get('image_normalization', 'dynamic'),
                                window=cfg.get('dynamic_window', 80))
+        # R171d: 静态归一化对照图（全井统一均衡）
+        amp_s = normalize_image(amp_img, mode='static')
+        tt_s = normalize_image(tt_img, mode='static')
 
         # 裂缝在幅度图上是暗色正弦；崩落处幅度低且传播时间大。
         dip, dip_az, dip_q = pick_dips(
@@ -294,6 +297,16 @@ class AcousticImagingProcessor:
         viz_dir = self.output_dir / 'visualization'
         viz_dir.mkdir(exist_ok=True, parents=True)
         import logvis
+        # R171d: 成果图顺序——先静态/动态归一化图（幅度、传播时间），再组合图
+        try:
+            logvis.visualize_imaging_static_dynamic(
+                amp_s, amp_n, depth=depth, prefix='ubi_amp', title='声成像幅度',
+                output_dir=str(self.output_dir))
+            logvis.visualize_imaging_static_dynamic(
+                tt_s, tt_n, depth=depth, prefix='ubi_tt', title='声成像传播时间',
+                output_dir=str(self.output_dir))
+        except Exception as exc:
+            logger.warning('静态/动态归一化图生成失败：%s', exc)
         img_path = logvis.visualize_acoustic_image(
             amp_n, tt_n, dip, dip_az, bflag,
             well_name=well, output_dir=str(self.output_dir))

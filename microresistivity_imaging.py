@@ -547,11 +547,20 @@ class MicroresistivityImagingProcessor:
             'dip_mag': dip, 'dip_az': dip_az, 'dip_quality': dip_q,
             'breakout_flag': bflag.astype(int), 'breakout_az': baz,
             'breakout_width_deg': bwidth, 'image': norm,
+            'image_static': normalize_image(image, mode='static'),
         })
 
         viz_dir = self.output_dir / 'visualization'
         viz_dir.mkdir(exist_ok=True, parents=True)
         import logvis
+        # R171d: 成果图顺序——先静态/动态归一化图，再孔隙度/孔缝/样本切片
+        try:
+            logvis.visualize_imaging_static_dynamic(
+                self.results.get('image_static'), self.results.get('image'),
+                depth=depth,
+                prefix='fmi', title='电成像', output_dir=str(self.output_dir))
+        except Exception as exc:
+            logger.warning('静态/动态归一化图生成失败：%s', exc)
         img_path = logvis.visualize_electrical_image(
             norm, depth, dip, dip_az, bflag.astype(bool),
             well_name='FMI', output_dir=str(self.output_dir))

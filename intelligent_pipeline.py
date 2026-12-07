@@ -311,7 +311,7 @@ def _channel_values_las(path, target_names):
     return out
 
 
-def qc_file(path, meta, det):
+def qc_file(path, meta, det, qc_data=None):
     """关键通道覆盖率/死值/单位/深度检查，返回 QC 报告 dict。"""
     items = []
     names = [c['name'] for c in meta['channels']]
@@ -403,7 +403,8 @@ def qc_file(path, meta, det):
     # R171 专项 QC：速度/方位/加速度/磁通/声波频率/图像噪声增益
     if meta['kind'] == 'dlis' and (det or {}).get('family'):
         try:
-            aux_items, aux_grade = _qc_aux_dlis(path, det['family'])
+            aux_items, aux_grade = _qc_aux_dlis(path, det['family'],
+                                                qc_data=qc_data)
             items.extend(aux_items)
             if aux_grade == 'WARN' and grade == 'PASS':
                 grade = 'WARN'
@@ -498,8 +499,11 @@ _IMAGE_NAME_PAT = re.compile(r'(AMP|AWBK|AWCN|ZBAM|IMG|OMIT|TTBK|RADI|FMI|UBI)',
 _IMAGE_NAME_TIER0 = re.compile(r'(UBI_AMP|AWBK|ZBAM|^AMP$|OMIT|^IMG|FMI)', re.I)
 
 
-def _qc_aux_dlis(path, family):
-    """专项 QC：在 dlisio with 块内读取辅助通道并逐项检查。"""
+def _qc_aux_dlis(path, family, qc_data=None):
+    """专项 QC：在 dlisio with 块内读取辅助通道并逐项检查。
+
+    qc_data（可选 dict）：传出加速度/磁通水平分量矢量 (x, y)，供圆形 QC 图。
+    """
     from dlisio import dlis
     items = []
     grade = 'PASS'
@@ -723,6 +727,20 @@ def _qc_aux_dlis(path, family):
             items.append({'item': '图像质量', 'channel': '-', 'unit': '-',
                           'points': None, 'coverage': None, 'dead_ratio': None,
                           'note': '未找到高维图像通道'})
+    # R171d: 传出加速度/磁通水平分量矢量（圆形 QC 图数据源）
+    if isinstance(qc_data, dict):
+        def _hpair(n1, n2):
+            if n1 in got and n2 in got:
+                a = _clean_aux(got[n1][0])
+                b = _clean_aux(got[n2][0])
+                n = min(a.size, b.size)
+                if n >= 10:
+                    return (a[:n], b[:n])
+            return None
+        for k, v in (('acc_h', _hpair('ACCX', 'ACCY')),
+                     ('mag_h', _hpair('MAGX', 'MAGY'))):
+            if v is not None:
+                qc_data[k] = v
     return items, grade
 
 
@@ -980,12 +998,24 @@ def process_one(path, out_root, params=None, qc_only=False,
         return {'file': str(p), 'status': 'error', 'error': '扫描失败：%s' % exc,
                 'qc_grade': '-'}
     det = detect_instrument(meta)
-    qc = qc_file(p, meta, det)
+    qc_data = {}                     # R171d: 加速度/磁通水平矢量（圆形 QC 图）
+    qc = qc_file(p, meta, det, qc_data=qc_data)
     qc_json = write_qc_report(qc, Path(out_root) / 'qc')
+    qc_polar_image = None
+    if qc_data:
+        try:
+            import logvis
+            qc_polar_image = logvis.visualize_qc_polar(
+                acc_xy=qc_data.get('acc_h'), mag_xy=qc_data.get('mag_h'),
+                well_name=meta.get('well') or Path(p).stem,
+                output_dir=str(Path(out_root) / 'qc'))
+        except Exception as exc:
+            logger.warning('加速度/磁通圆形 QC 图生成失败：%s', exc)
     entry = {'file': str(p), 'family': (det or {}).get('family'),
              'instrument': (det or {}).get('instrument'),
              'well': meta['well'], 'qc_grade': qc['grade'],
-             'qc_report': qc_json}
+             'qc_report': qc_json,
+             'qc_polar_image': qc_polar_image}
     if det is None:
         entry['status'] = 'skip'
         entry['reason'] = '未匹配目标仪器通道'

@@ -276,8 +276,9 @@ def test_nmr_real_las_reference():
                   res and np.all(np.asarray(res['t2_cutoff_used']) == 45.0))
             check('NMR 近似 WPHI bin 不标定 SDR',
                   res and not res['sdr_coefficient_calibrated_by_ksdr'])
-            files = [os.path.join(td, 'output', 'nmr', f)
-                     for f in os.listdir(os.path.join(td, 'output', 'nmr'))]
+            out_dir = os.path.join(td, 'out')   # R171b: CSV 落配置 output_dir
+            files = [os.path.join(out_dir, f) for f in os.listdir(out_dir)
+                     if f.endswith('.csv') and 'nmr_results' in f]
             out = pd.read_csv(max(files, key=os.path.getmtime))
             need = {'T2_Cutoff_Tool_ms', 'MRP_Tool', 'KSDR_Tool_mD', 'CALI_Tool'}
             check('NMR 实测参考曲线写入 CSV', need.issubset(out.columns), list(out.columns))
@@ -580,6 +581,58 @@ def test_pipeline_aux_qc():
     if not ran:
         print('  SKIP 实测文件不存在')
 
+
+def test_imaging_static_dynamic_polar():
+    """R171d: 成像静态/动态归一化图 + 加速度/磁通圆形 QC 图。"""
+    import tempfile
+    import shutil
+    import logvis
+    tmp = tempfile.mkdtemp(prefix='r171d_')
+    try:
+        rng = np.random.default_rng(7)
+        img = rng.random((400, 36))
+        depth = np.linspace(1000.0, 1100.0, 400)
+        made = logvis.visualize_imaging_static_dynamic(
+            img, img, depth=depth, prefix='t', title='测试',
+            output_dir=tmp)
+        check('静态/动态归一化图生成 2 张且落盘',
+              isinstance(made, list) and len(made) == 2
+              and all(os.path.isfile(p) for p in made), made)
+        th = rng.uniform(0.0, 2.0 * np.pi, 500)
+        acc = (np.cos(th), np.sin(th))                       # 绕圆正常
+        mag = (0.5 * np.cos(th) + rng.normal(0.0, 0.4, 500),  # 偏离圆
+               0.3 * np.sin(th))
+        p = logvis.visualize_qc_polar(acc_xy=acc, mag_xy=mag,
+                                      output_dir=tmp)
+        check('加速度/磁通圆形 QC 图落盘',
+              p and os.path.isfile(p), p)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    # 实测集成：OMRI 全流程应产出 fmi_static/dynamic_image.png 与 qc_polar 图
+    src = r'C:/Users/Administrator/Desktop/C4/巴西/Curacao-1/1063/1-bra-1063-sps_6_omri.dlis'
+    if os.path.isfile(src):
+        import tempfile as _tf
+        out = _tf.mkdtemp(prefix='r171d_omri_')
+        try:
+            from microresistivity_imaging import MicroresistivityImagingProcessor
+            cfg = MicroresistivityImagingProcessor()._get_default_config()
+            cfg.update({'output_dir': out, 'borehole_diameter': 0.152,
+                        'num_pads': 6})
+            proc = MicroresistivityImagingProcessor(cfg)
+            res = proc.run_workflow(src)
+            if res is None:
+                check('OMRI 实测静态+动态图落盘', False, 'run_workflow 返回 None（配置或流程异常）')
+            viz = os.path.join(out, 'visualization')
+            check('OMRI 实测静态+动态图落盘',
+                  res is not None and os.path.isfile(
+                      os.path.join(viz, 'fmi_static_image.png'))
+                  and os.path.isfile(os.path.join(viz, 'fmi_dynamic_image.png')),
+                  sorted(os.listdir(viz))[:6] if os.path.isdir(viz) else None)
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+    else:
+        print('  SKIP OMRI 实测不存在')
+
 def main():
     for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
                test_nmr_models, test_nmr_workflow, test_nmr_real_las_reference,
@@ -589,7 +642,8 @@ def main():
                test_pipeline_detection_rules, test_pipeline_real_files,
                test_pipeline_nmr_end_to_end, test_pipeline_sonic_end_to_end,
                test_pipeline_c4_new_instruments,
-               test_pipeline_aux_qc):
+               test_pipeline_aux_qc,
+               test_imaging_static_dynamic_polar):
         print('\n==', fn.__name__, '==')
         try:
             fn()
