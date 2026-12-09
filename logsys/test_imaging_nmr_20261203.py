@@ -629,6 +629,15 @@ def test_imaging_static_dynamic_polar():
         check('静态/动态归一化图生成 2 张且落盘',
               isinstance(made, list) and len(made) == 2
               and all(os.path.isfile(p) for p in made), made)
+        # R175: 静/动态都必须为彩色图，不能退回灰度显示。
+        from PIL import Image
+        color_counts = []
+        for p in made:
+            with Image.open(p) as im:
+                rgb = np.asarray(im.convert('RGB'))
+                color_counts.append(len(np.unique(rgb.reshape(-1, 3), axis=0)))
+        check('静态/动态图均为彩色且颜色层次丰富',
+              len(color_counts) == 2 and min(color_counts) > 500, color_counts)
         th = rng.uniform(0.0, 2.0 * np.pi, 500)
         acc = (np.cos(th), np.sin(th))                       # 绕圆正常
         mag = (0.5 * np.cos(th) + rng.normal(0.0, 0.4, 500),  # 偏离圆

@@ -17904,7 +17904,8 @@ def visualize_imaging_static_dynamic(image_static, image_dynamic, depth=None,
     """【R171d】成像静态/动态归一化成对图（先静态后动态）。
 
     static=全井统一百分位均衡（岩相/岩性对比用）；dynamic=滑窗均衡（缝洞增强）。
-    depth 存在时 y 轴用真实深度。
+    depth 存在时 y 轴用真实深度。静/动态均用 turbo 彩色图显示归一化响应，
+    色条仅表示相对高低，不代表绝对电阻率；处理数据保持不变。
     """
     made = []
     _proc_setup()
@@ -17937,8 +17938,10 @@ def visualize_imaging_static_dynamic(image_static, image_dynamic, depth=None,
             if np.isfinite(lo) and np.isfinite(hi) and hi > lo:
                 display = np.clip((display - lo) / (hi - lo), 0.0, 1.0) ** 0.75
         fig, ax = plt.subplots(figsize=(9, 12))
-        ax.imshow(display, aspect='auto', cmap='gray', vmin=0, vmax=1,
-                  extent=extent)
+        im = ax.imshow(display, aspect='auto', cmap='turbo', vmin=0, vmax=1,
+                       extent=extent)
+        cb = fig.colorbar(im, ax=ax, pad=0.02, fraction=0.035)
+        cb.set_label('归一化响应（相对高低）')
         ax.set_title('%s %s' % (title, sub))
         if extent:
             ax.set_ylabel('深度 (m)')
