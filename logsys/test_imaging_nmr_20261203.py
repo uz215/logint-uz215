@@ -352,8 +352,10 @@ def test_usit_ngi_real_dlis():
         check('NGI 深度升序且换算正确',
               np.all(np.diff(md) >= 0) and 6400 < md[0] < 6420, md[0])
         vals = d2[d2.columns[1:]].values
-        check('NGI 对数电阻率有效行占比 > 90%',
-              float(np.isfinite(vals).all(axis=1).mean()) > 0.9, None)
+        valid_rows = float(np.isfinite(vals).all(axis=1).mean())
+        check('NGI 对数电阻率有效行占比 > 85% 且无效点 < 1%',
+              valid_rows > 0.85 and np.isnan(vals).mean() < 0.01,
+              {'valid_rows': valid_rows, 'nan_ratio': float(np.isnan(vals).mean())})
     else:
         print('  SKIP NGI 实测数据不存在')
 
@@ -668,10 +670,73 @@ def test_imaging_static_dynamic_polar():
                       os.path.join(viz, 'fmi_static_image.png'))
                   and os.path.isfile(os.path.join(viz, 'fmi_dynamic_image.png')),
                   sorted(os.listdir(viz))[:6] if os.path.isdir(viz) else None)
+            ori = getattr(proc, '_orientation', {})
+            check('OMRI 极板1真方位与速度跨帧通道被消费',
+                  'AZI1' in ori and 'CS' in ori, sorted(ori))
+            check('OMRI 深度递增且方位与图像同序',
+                  bool(np.all(np.diff(proc.data['MD'].values) > 0))
+                  and np.percentile(np.abs(np.diff(ori.get('AZI1', [0, 0]))), 95) < 5.0)
+            check('OMRI 图像真北定向且速度质检落盘',
+                  '真北定向' in res.get('image_orientation', '')
+                  and os.path.isfile(os.path.join(out, 'image_processing_qc.csv')),
+                  res.get('image_orientation'))
         finally:
             shutil.rmtree(out, ignore_errors=True)
     else:
         print('  SKIP OMRI 实测不存在')
+
+def test_imaging_pad_composition():
+    """R176: 电极均衡、接缝连续、真北定向与非均匀深度重采样。"""
+    import tempfile
+    from pathlib import Path
+    from imaging_image_utils import normalize_image
+    from microresistivity_imaging import MicroresistivityImagingProcessor
+    rng = np.random.default_rng(176)
+    probe = rng.normal(size=(120, 24)) + np.arange(24)[None, :] * 0.1
+    dyn = normalize_image(probe, mode='dynamic', window=20)
+    dyn_rolled = normalize_image(np.roll(probe, 5, axis=1), mode='dynamic', window=20)
+    check('动态归一化满足井周旋转等变性',
+          np.allclose(dyn_rolled, np.roll(dyn, 5, axis=1), atol=1e-10),
+          float(np.max(np.abs(dyn_rolled - np.roll(dyn, 5, axis=1)))))
+    with tempfile.TemporaryDirectory() as td:
+        proc = MicroresistivityImagingProcessor({'output_dir': td, 'num_pads': 2})
+        n, pl = 40, 6
+        raw = np.concatenate([np.zeros((n, pl)), np.full((n, pl), 10.0)], axis=1)
+        proc.processed_data = {'depth': np.arange(n) * 0.01,
+                               'resistivity': np.zeros((n, 2 * pl)),
+                               'resistivity_raw': raw}
+        proc._orientation = {'P1AZ': np.full(n, 180.0)}
+        image = proc._compose_image()
+        check('极板统计均衡后常量极板合成无人工接缝',
+              np.nanmax(np.abs(np.diff(image, axis=1))) < 1e-8,
+              float(np.nanmax(np.abs(np.diff(image, axis=1)))))
+        check('接缝边界跳变不超过极板内跳变',
+              proc.results['image_seam_jump_ratio'] <= 1.0,
+              proc.results['image_seam_jump_ratio'])
+        check('真方位180°时极板1中心定向到图像中央',
+              '真北定向' in proc.results['image_orientation'],
+              proc.results['image_orientation'])
+        raw[0, 0] = np.nan
+        proc.processed_data['resistivity_raw'] = raw
+        image = proc._compose_image()
+        check('无效按钮保持NaN不被中位数填成假条带', np.isnan(image[0]).any(),
+              int(np.isnan(image[0]).sum()))
+        dep = np.array([0.0, 0.01, 0.04, 0.05, 0.06])
+        proc.data = pd.DataFrame({'MD': dep, 'X': dep * 2})
+        proc._orientation = {'CS': np.full(dep.size, 6.0)}
+        proc._regularize_depth()
+        check('非均匀深度采样重采样为等步长',
+              np.allclose(np.diff(proc.data['MD']), 0.01), proc.data['MD'].tolist())
+        check('重采样后速度曲线同步对齐',
+              proc._orientation['CS'].size == len(proc.data),
+              proc._orientation['CS'].size)
+        proc.results['depth'] = proc.data['MD'].to_numpy()
+        proc.processed_data['depth'] = proc.data['MD'].to_numpy()
+        proc._write_deliverables('TEST')
+        check('图像处理质检与报告完整落盘',
+              (Path(td) / 'image_processing_qc.csv').is_file()
+              and (Path(td) / 'microresistivity_report.md').is_file())
+
 
 def main():
     for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
@@ -683,7 +748,8 @@ def main():
                test_pipeline_nmr_end_to_end, test_pipeline_sonic_end_to_end,
                test_pipeline_c4_new_instruments,
                test_pipeline_aux_qc,
-               test_imaging_static_dynamic_polar):
+               test_imaging_static_dynamic_polar,
+               test_imaging_pad_composition):
         print('\n==', fn.__name__, '==')
         try:
             fn()

@@ -87,10 +87,13 @@ def normalize_image(image, mode='static', window=80, low_pct=2, high_pct=98,
         a = np.where(finite, arr, 0.0)
         cnt = np.where(finite, 1.0, 0.0)
         w = max(3, min(int(window), arr.shape[0]))
-        mean = uniform_filter(a, size=(w, 1), mode='nearest') / np.maximum(
-            uniform_filter(cnt, size=(w, 1), mode='nearest'), 1.0)
-        mean2 = uniform_filter(a * a, size=(w, 1), mode='nearest') / np.maximum(
-            uniform_filter(cnt, size=(w, 1), mode='nearest'), 1.0)
+        # R176: 动态归一化必须在“深度窗×全井周”上统计。旧实现 size=(w,1)
+        # 是按方位列各自统计，极板定向后会把极板响应差异放大成垂直色带。
+        rs = uniform_filter(a.sum(axis=1), size=w, mode='nearest')
+        rc = uniform_filter(cnt.sum(axis=1), size=w, mode='nearest')
+        rs2 = uniform_filter((a * a).sum(axis=1), size=w, mode='nearest')
+        mean = (rs / np.maximum(rc, 1.0))[:, None]
+        mean2 = (rs2 / np.maximum(rc, 1.0))[:, None]
         std = np.sqrt(np.maximum(mean2 - mean * mean, 1e-6))
         out = np.where(finite, 0.5 + (a - mean) / (6 * std), 0.5)
     else:

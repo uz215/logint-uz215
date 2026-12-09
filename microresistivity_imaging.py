@@ -70,12 +70,13 @@ def _read_omri_dlis(file_path):
                 cols['OMRI_%s_%03d' % (arm, j)] = vals
         df = pd.DataFrame(cols)
         df.insert(0, 'MD', depth)
-        df = df.sort_values('MD').reset_index(drop=True)
+        order = np.argsort(depth)
+        df = df.iloc[order].reset_index(drop=True)
         logger.info('OMRI 读取：%d 点 × %d 方位',
                     len(df), df.shape[1] - 1)
         # R172: 捕获方位/井斜通道
         ori = {}
-        for n in ('P1AZ', 'P1NO', 'HAZI', 'HAZIM', 'DEVI', 'RB', 'DDEV', 'AZIM'):
+        for n in ('P1AZ', 'AZI1', 'P1NO', 'HAZI', 'HAZIM', 'DEVI', 'RB', 'DDEV', 'AZIM'):
             ch = chans.get(n)
             if ch is None:
                 continue
@@ -84,7 +85,8 @@ def _read_omri_dlis(file_path):
             except Exception:
                 continue
             if v.ndim == 1 and v.size == len(depth):
-                ori[n] = v
+                # R176: OMRI 原始帧可能深度递减，必须与排序后的图像同序。
+                ori[n] = v[order]
         if ori:
             logger.info('OMRI 方位通道：%s', ','.join(sorted(ori)))
         return df, ori
@@ -151,11 +153,8 @@ def _read_ngi_dlis(file_path):
         img[img <= -999.0] = np.nan  # DLIS 死值
         if prefix == primary:
             img = np.where(img > 0, np.log10(img), np.nan)
-            # R168b: 少量无效点用有效中位数填补，保持图像逐行连续
-            if np.isnan(img).any():
-                med = np.nanmedian(img)
-                if np.isfinite(med):
-                    img = np.where(np.isnan(img), med, img)
+            # R176: 保留无效按钮为 NaN；禁止用全井中位数填补，否则制造
+            # 垂直假条带并掩盖电极/极板失效。显示层统一以中灰表示无效。
 
         cols = {'MD': depth}
         for ai, arm in enumerate(_NGI_ARMS):
@@ -166,7 +165,7 @@ def _read_ngi_dlis(file_path):
                     depth[0], depth[-1], 'log10(ohm.m)' if prefix == primary else 'kohm')
         # R172: 捕获方位/井斜通道（逐行真方位供产状与崩落换算）
         ori = {}
-        for n in ('P1AZ', 'P1NO', 'HAZI', 'HAZIM', 'DEVI', 'RB', 'DDEV', 'AZIM'):
+        for n in ('P1AZ', 'AZI1', 'P1NO', 'HAZI', 'HAZIM', 'DEVI', 'RB', 'DDEV', 'AZIM'):
             ch = chans.get(n)
             if ch is None:
                 continue
@@ -214,7 +213,9 @@ class MicroresistivityImagingProcessor:
             'image_normalization': 'dynamic', 'dynamic_window': 80,
             'azimuth_offset_deg': 0.0, 'dip_min_quality': 1.25,
             'breakout_dark_threshold': 0.3, 'breakout_min_score': 0.45,
-            'image_depth_step': 0.1524,
+            'image_depth_step': 0.00254,
+            'pad_order': None, 'seam_blend_columns': 2,
+            'orient_to_north': True,
             # R172: 构造倾角估计滑窗与成果命名
             'regional_dip_window_m': 20.0,
             'well_name': 'FMI',
@@ -236,6 +237,12 @@ class MicroresistivityImagingProcessor:
                     df, ori = _read_omri_dlis(file_path)
                 self.data = df
                 self._orientation = ori or {}
+                # R176: 成像帧之外的 60B/10B 等帧含真方位、井斜和电缆速度，
+                # 必须按深度插值到成像采样点，不能只读成像帧。
+                aux = self._read_dlis_aux(file_path, df['MD'].to_numpy(dtype=float))
+                self._orientation.update(aux.get('orientation', {}))
+                self._aux_meta = aux.get('meta', {})
+                self._regularize_depth()
                 self._ngi_log = True
                 logger.info(f"数据加载成功，共 {len(self.data)} 条记录")
                 return self.data
@@ -283,6 +290,179 @@ class MicroresistivityImagingProcessor:
             logger.error(f"数据加载失败: {e}")
             return None
     
+    @staticmethod
+    def _read_dlis_aux(file_path, depth):
+        """R176: 跨帧读取速度/井斜/真方位，角度先解缠再插值。"""
+        from dlisio import dlis
+        wanted = ('CS', 'CVEL', 'P1AZ', 'AZI1', 'P1NO', 'HAZI', 'HAZIM',
+                  'INCL', 'SDEV', 'DEVI', 'DEVIM', 'ACCQ', 'MAGQ')
+        angle = {'P1AZ', 'AZI1', 'P1NO', 'HAZI', 'HAZIM', 'RB'}
+        found = {}
+        with dlis.load(str(file_path)) as files:
+            for logical in files:
+                for frame in logical.frames:
+                    chans = {str(c.name).upper(): c for c in frame.channels}
+                    dep_ch = next((chans[k] for k in ('TDEP', 'DEPT', 'DEPTH', 'MD')
+                                   if k in chans), None)
+                    if dep_ch is None:
+                        continue
+                    try:
+                        dd = _depth_to_m_mri(dep_ch.curves(), getattr(dep_ch, 'units', '') or '')
+                        dd = np.asarray(dd, dtype=float).ravel()
+                        okd = np.isfinite(dd)
+                        if okd.sum() < 2:
+                            continue
+                        # R176: OMRI 原始帧深度递减；通道值与深度同序排序。
+                        sort = np.argsort(dd[okd])
+                        sorted_dd = dd[okd][sort]
+                        if np.any(np.diff(sorted_dd) <= 0):
+                            continue
+                        for name in wanted:
+                            ch = chans.get(name)
+                            if ch is None:
+                                continue
+                            vv = np.asarray(ch.curves(), dtype=float).ravel()
+                            if vv.size != dd.size:
+                                continue
+                            vv = vv.copy()
+                            vv[~np.isfinite(vv) | (vv <= -900) | (vv >= 9999)] = np.nan
+                            vv = vv[okd][sort]
+                            good = np.isfinite(vv)
+                            if good.sum() < 2:
+                                continue
+                            old = found.get(name)
+                            if old is None or good.sum() > old[0].sum():
+                                found[name] = (good, sorted_dd[good], vv[good],
+                                               str(getattr(ch, 'units', '') or ''))
+                    except Exception as exc:
+                        logger.warning('辅助帧 %s 读取失败：%s', frame.name, exc)
+        orientation, meta = {}, {}
+        for name, (good, dd, vv, unit) in found.items():
+            if name in angle:
+                vv = np.rad2deg(np.interp(depth, dd, np.unwrap(np.deg2rad(vv)))) % 360.0
+                orientation[name] = vv
+            elif name in ('CS', 'CVEL'):
+                factor = 0.3048 / 60.0 if 'FT' in unit.upper() else 1.0
+                vv = np.interp(depth, dd, vv) * factor
+                orientation[name] = vv
+            elif name in ('ACCQ', 'MAGQ'):
+                orientation[name] = np.interp(depth, dd, vv)
+            else:
+                orientation[name] = np.interp(depth, dd, vv)
+            meta[name] = unit
+        if orientation:
+            logger.info('跨帧辅助通道：%s', ','.join(sorted(orientation)))
+        return {'orientation': orientation, 'meta': meta}
+
+    def _regularize_depth(self):
+        """R176: 仅对非均匀深度采样重采样；速度曲线用于质检而非伪校正。"""
+        if self.data is None or 'MD' not in self.data:
+            return
+        dep = self.data['MD'].to_numpy(dtype=float)
+        if dep.size < 3:
+            return
+        step = np.diff(dep)
+        med = float(np.median(step))
+        self._processing_qc = []
+        cv = float(np.std(step) / med) if med > 0 else float('inf')
+        corrected = bool(med <= 0 or cv > 0.01)
+        if corrected:
+            target = np.arange(dep[0], dep[-1] + med * 0.5, med)
+            cols = {}
+            for col in self.data.columns:
+                if col == 'MD':
+                    continue
+                v = self.data[col].to_numpy(dtype=float)
+                good = np.isfinite(v)
+                cols[col] = (np.interp(target, dep[good], v[good])
+                             if good.sum() >= 2 else np.full(target.size, np.nan))
+            self.data = pd.DataFrame(cols, index=target)
+            self.data.insert(0, 'MD', target)
+            for key, arr in list(getattr(self, '_orientation', {}).items()):
+                self._orientation[key] = np.interp(target, dep, arr)
+            dep = target
+        speed = next((self._orientation[k] for k in ('CS', 'CVEL')
+                      if k in getattr(self, '_orientation', {})), None)
+        dev = next((self._orientation[k] for k in ('INCL', 'SDEV', 'DEVI', 'DEVIM')
+                    if k in getattr(self, '_orientation', {})), None)
+        self._processing_qc.append(('深度采样', '%.5f m' % med,
+                                    '非均匀，已重采样' if corrected else '均匀，无需速度校正'))
+        if speed is not None:
+            self._processing_qc.append(('测井速度', 'P5/中位/P95=%.2f/%.2f/%.2f m/min' %
+                                        tuple(np.percentile(speed, [5, 50, 95])),
+                                        '速度仅作质检；深度已采样时不重复校正'))
+        if dev is not None:
+            self._processing_qc.append(('井斜', '中位=%.2f deg，最大=%.2f deg' %
+                                        (np.median(dev), np.max(dev)),
+                                        '真方位参与图像定向与产状换算'))
+
+    def _compose_image(self):
+        """R176: 电极统计均衡→极板接缝渐变→逐行真北定向。"""
+        raw = self.processed_data.get('resistivity_raw',
+                                      self.processed_data.get('resistivity'))
+        arr = np.asarray(raw, dtype=float)
+        npads = int(self.config.get('num_pads', 8))
+        pl = arr.shape[1] // npads
+        pads = arr[:, :npads * pl].reshape(arr.shape[0], npads, pl).copy()
+        order = self.config.get('pad_order')
+        if order:
+            order = [str(x).upper() for x in order]
+            base = 'ABCDEFGH'
+            if sorted(order) == sorted(base[:npads]):
+                pads = pads[:, [base.index(x) for x in order], :]
+        # 只做稳健位置均衡，不按极板拉伸方差（会放大低噪声极板噪声）。
+        offsets = np.nanmedian(pads, axis=2)
+        fallback = float(np.nanmedian(pads))
+        offsets = np.where(np.isfinite(offsets), offsets, fallback)
+        pads -= (offsets - fallback)[:, :, None]
+        image = pads.reshape(arr.shape[0], npads * pl)
+        ew = max(0, min(int(self.config.get('seam_blend_columns', 2)), pl // 2))
+        for p in range(npads - 1):
+            lo, hi = (p + 1) * pl - ew, (p + 1) * pl + ew
+            left = image[:, lo:lo + ew][:, ::-1]
+            right = image[:, hi - ew:hi]
+            left = np.repeat(left, 2, axis=1)
+            right = np.repeat(right, 2, axis=1)
+            t = np.linspace(0.0, 1.0, 2 * ew)[None, :]
+            mixed = left * (1.0 - t) + right * t
+            mixed[~(np.isfinite(left) & np.isfinite(right))] = np.nan
+            image[:, lo:hi] = mixed
+        # 接缝质量：边界相邻差 / 极板内相邻差（中位数），仅统计有效点。
+        seam_jumps, within_jumps = [], []
+        for p in range(npads - 1):
+            b = (p + 1) * pl
+            pair = np.abs(image[:, b] - image[:, b - 1])
+            seam_jumps.append(pair[np.isfinite(pair)])
+        for p in range(npads):
+            lo, hi = p * pl + ew, (p + 1) * pl - ew
+            if hi - lo > 1:
+                delta = np.abs(np.diff(image[:, lo:hi], axis=1))
+                within_jumps.append(delta[np.isfinite(delta)])
+        seam_jumps = [x for x in seam_jumps if x.size]
+        within_jumps = [x for x in within_jumps if x.size]
+        seam_med = float(np.median(np.concatenate(seam_jumps))) if seam_jumps else np.nan
+        within_med = float(np.median(np.concatenate(within_jumps))) if within_jumps else np.nan
+        self.results['image_seam_jump_ratio'] = seam_med / max(within_med, 1e-12)
+        self._feature_image = image.copy()
+        ori = getattr(self, '_orientation', {})
+        az_ch = next((k for k in ('P1AZ', 'AZI1', 'HAZI') if k in ori), None)
+        az = np.asarray(ori[az_ch], dtype=float) if az_ch else None
+        oriented = False
+        if (self.config.get('orient_to_north', True) and az is not None
+                and az.size == image.shape[0] and np.isfinite(az).mean() > 0.5):
+            az = np.where(np.isfinite(az), az % 360.0, 0.0)
+            shift = np.rint((az - 180.0 / npads) / 360.0 * image.shape[1]).astype(int)
+            idx = (np.arange(image.shape[1])[None, :] - shift[:, None]) % image.shape[1]
+            image = np.take_along_axis(image, idx, axis=1)
+            oriented = True
+        self.results['image_orientation'] = ('%s 逐行真北定向（极板1中心为方位基准）' % az_ch
+                                             if oriented else '仪器参考方位（未定向）')
+        self.results['image_equalization'] = '极板中位数统计均衡（非出厂电极标定）'
+        self.results['image_seam_blend_columns'] = ew
+        logger.info('电成像合成：%d极板×%d方位，接缝渐变%d列，%s',
+                    npads, pl, ew, self.results['image_orientation'])
+        return image
+
     def preprocess_data(self):
         """预处理数据"""
         if hasattr(self, 'image_data') and self.image_data is not None:
@@ -321,8 +501,9 @@ class MicroresistivityImagingProcessor:
             finite = np.isfinite(resistivity_data)
             if not finite.any():
                 raise ValueError('电阻率数据全部无效')
+            resistivity_raw = resistivity_data.copy()
             if getattr(self, '_ngi_log', False):
-                # 对数域缺失值用有效中位数填补，保持图像连续
+                # 仅特征分割使用填补值；原始成像合成保留 NaN。
                 med = np.median(resistivity_data[finite])
                 resistivity_data = np.where(finite, resistivity_data, med)
                 finite = np.isfinite(resistivity_data)
@@ -339,6 +520,7 @@ class MicroresistivityImagingProcessor:
             self.processed_data = {
                 'depth': self.data[depth_col].values,
                 'resistivity': normalized_data,
+                'resistivity_raw': resistivity_raw,
                 'min_res': min_res,
                 'max_res': max_res
             }
@@ -564,13 +746,16 @@ class MicroresistivityImagingProcessor:
             depth = np.arange(src.shape[0], dtype=float) * step
         if src is None:
             return None
-        image = build_fullbore_image(src, num_pads=self.config.get('num_pads', 8),
-                                     pad_gap=self.config.get('pad_gap', 0))
+        # R176: 原始对数域只做一次静/动态归一化；先合成再归一化，
+        # 不再把 preprocess 的全局归一化结果送入第二次归一化。
+        image = self._compose_image() if 'resistivity' in self.processed_data else \
+            build_fullbore_image(src, num_pads=self.config.get('num_pads', 8),
+                                 pad_gap=self.config.get('pad_gap', 0))
         norm = normalize_image(image, mode=self.config.get('image_normalization', 'dynamic'),
                                window=self.config.get('dynamic_window', 80))
         # R172: 逐行真方位（P1AZ/HAZIM 等方位通道参与产状与崩落换算）
         ori = getattr(self, '_orientation', {}) or {}
-        az_ch = next((k for k in ('P1AZ', 'HAZIM', 'HAZI', 'RB') if k in ori), None)
+        az_ch = next((k for k in ('P1AZ', 'AZI1', 'HAZIM', 'HAZI', 'RB') if k in ori), None)
         az_ref = None
         az_source = '仪器参考方位（无可用方位通道）'
         if az_ch is not None:
@@ -578,16 +763,19 @@ class MicroresistivityImagingProcessor:
             if cand.size == len(depth) and np.isfinite(cand).mean() > 0.5:
                 az_ref = np.nan_to_num(cand, nan=0.0)
                 az_source = '%s 逐行真方位' % az_ch
+        # 图像已逐行真北定向时，不能再把工具方位加到拾取方位上（会二次旋转）。
+        north_image = '真北定向' in self.results.get('image_orientation', '')
+        dip_az_ref = None if north_image else az_ref
         dip, dip_az, dip_q = pick_dips(
             norm, depth, borehole_diameter_m=self.config.get('borehole_diameter', 0.216),
-            azimuth_offset_deg=self.config.get('azimuth_offset_deg', 0.0),
+            azimuth_offset_deg=0.0 if north_image else self.config.get('azimuth_offset_deg', 0.0),
             min_quality=self.config.get('dip_min_quality', 1.25),
-            azimuth_ref=az_ref)
+            azimuth_ref=dip_az_ref)
         bflag, baz, bwidth, _ = detect_breakouts(
             norm, depth, dark_threshold=self.config.get('breakout_dark_threshold', 0.3),
             min_score=self.config.get('breakout_min_score', 0.45),
             window=self.config.get('dynamic_window', 80),
-            azimuth_ref=az_ref)
+            azimuth_ref=dip_az_ref)
         # R172: 构造倾角估计（滑动极矢量均值）与残余倾角
         from scipy.ndimage import uniform_filter as _uf
         win_m = float(self.config.get('regional_dip_window_m', 20.0))
@@ -765,6 +953,14 @@ class MicroresistivityImagingProcessor:
         _add('REGIONAL_DIP', res.get('regional_dip'), 'deg', '构造倾角估计（滑窗矢量均值）')
         _add('REGIONAL_AZ', res.get('regional_az'), 'deg', '构造倾向估计')
         _add('RESIDUAL_DIP', res.get('residual_dip'), 'deg', '残余倾角（倾角-构造倾角）')
+        ori = getattr(self, '_orientation', {})
+        for name, keys, unit, descr in (
+                ('LOG_SPEED', ('CS', 'CVEL'), 'm/min', '电缆测井速度'),
+                ('DEVI', ('INCL', 'SDEV', 'DEVI', 'DEVIM'), 'deg', '井斜'),
+                ('TOOL_AZ', ('P1AZ', 'AZI1', 'HAZI'), 'deg', '工具/极板1真方位')):
+            key = next((k for k in keys if k in ori), None)
+            if key:
+                _add(name, ori[key], unit, '%s（%s）' % (descr, key))
         dep_s = np.asarray(res.get('depth', []), dtype=float)
         feature_aligned = dep_s.size == dep.size
         if feature_aligned:
@@ -787,6 +983,11 @@ class MicroresistivityImagingProcessor:
                 ('溶孔/裂缝统计', '抽稀逐点口径，见 microresistivity_results.csv')
                 if not feature_aligned else
                 ('溶孔孔隙度中位', '%.4f' % float(np.nanmedian(res.get('porosity', [np.nan]))))]
+        for k, value, note in getattr(self, '_processing_qc', []):
+            rows.append((k, '%s；%s' % (value, note)))
+        qc_path = self.output_dir / 'image_processing_qc.csv'
+        pd.DataFrame(getattr(self, '_processing_qc', []), columns=['质检项', '统计', '处理说明']).to_csv(
+            qc_path, index=False, encoding='utf-8-sig')
         stat_path = self.output_dir / 'feature_summary.csv'
         pd.DataFrame(rows, columns=['指标', '数值']).to_csv(stat_path, index=False,
                                                            encoding='utf-8-sig')
@@ -813,11 +1014,17 @@ class MicroresistivityImagingProcessor:
              ('统计', ['%s：%s' % (k, v) for k, v in rows]),
              ('成果清单', ['成果 LAS：%s（%d 曲线）' % (las_path, len(written)),
                          '统计汇总：%s' % stat_path,
+                         '图像处理质检：%s' % qc_path,
+                         '合成方向：%s' % res.get('image_orientation', ''),
+                         '电极处理：%s' % res.get('image_equalization', ''),
+                         '极板接缝：交叉渐变 %d 列，边界/极板内跳变中位比=%.3f（统计合成，非仪器标定）' %
+                         (int(res.get('image_seam_blend_columns', 0)),
+                          float(res.get('image_seam_jump_ratio', np.nan))),
                          '成果图：%s' % '; '.join(Path(x).name for x in images if x)])])
         res.update({'las': str(las_path), 'las_curves': written,
                     'summary_csv': str(stat_path), 'report': report,
                     'deliverable': deliverable_summary(self.output_dir, images,
-                                                       [las_path, stat_path], report)})
+                                                       [las_path, stat_path, qc_path], report)})
         logger.info('电成像提交包完成：LAS %d 曲线，统计 %d 项', len(written), len(rows))
         return res.get('deliverable')
 
@@ -831,8 +1038,9 @@ class MicroresistivityImagingProcessor:
             data = self.load_data(file_path)
             
             # 2. 数据预处理
-            logger.info("Step 2: 数据预处理")
+            logger.info("Step 2: 井斜/速度质检与深度采样检查")
             self.preprocess_data()
+            logger.info("Step 2a: 电极均衡、极板合成、方向校正")
             # R150: 静/动态归一化 + 倾角 + 崩落（在逐深度孔隙识别之前）
             logger.info("Step 2b: 全井眼图像 / 倾角 / 崩落")
             self.compute_advanced_features()
