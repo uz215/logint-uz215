@@ -790,7 +790,18 @@ class MicroresistivityImagingProcessor:
         stat_path = self.output_dir / 'feature_summary.csv'
         pd.DataFrame(rows, columns=['指标', '数值']).to_csv(stat_path, index=False,
                                                            encoding='utf-8-sig')
-        images = [res.get(k) for k in ('image_path', 'tadpole_path') if res.get(k)]
+        # R174b: 报告必须与流水线交付清单一致，不能只列高级图/tadpole。
+        priority = ['fmi_static_image.png', 'fmi_dynamic_image.png',
+                    'fmi_advanced_image.png', 'FMI_tadpole.png',
+                    'porosity_depth.png', 'pore_fracture_count.png']
+        viz_dir = self.output_dir / 'visualization'
+        candidates = [viz_dir / n for n in priority]
+        candidates += sorted(viz_dir.glob('sample_*.png'))
+        candidates += [self.output_dir / 'FMI_tadpole.png']
+        images = []
+        for path in candidates:
+            if path.is_file() and str(path) not in images:
+                images.append(str(path))
         report = write_processing_report(
             self.output_dir, 'microresistivity_report.md',
             '%s 电成像处理报告' % well,

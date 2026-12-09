@@ -364,15 +364,15 @@ def qc_file(path, meta, det, qc_data=None):
     for cn in key[:6]:
         if cn not in values:
             note = '维数过大未整读（覆盖率由处理模块统计）' \
-                if _dim_total(cn) > 256 else '未读取到数值'
+                if _dim_total(cn) > 256 else '未纳入基础QC抽样（处理模块读取）'
             items.append({'item': '关键通道 %s' % cn, 'channel': cn,
                           'unit': next((c['units'] for c in meta['channels']
                                         if c['name'] == cn), ''),
                           'points': None, 'coverage': None,
                           'dead_ratio': None,
                           'note': note})
-            if _dim_total(cn) <= 256:
-                grade = 'WARN' if grade == 'PASS' else grade
+            # R174c: 基础QC只抽读 key[:3]，D/E/F 等未抽读≠缺失，
+            # 不得据此把实际可处理的 NGI 数据误判为 WARN。
             continue
         arr = np.asarray(values[cn], dtype=float)
         flat = np.ravel(arr)
@@ -423,13 +423,40 @@ def qc_file(path, meta, det, qc_data=None):
 # 声波频率与采样密度 / 图像噪声与增益。候选通道按仪器实测清单收录。
 _AUX_CANDIDATES = {
     'speed':   ('CVEL', 'TOOL_VELOCITY_S', 'CLSP', 'CSPD'),
-    'acc':     ('ACCX', 'ACCY', 'ACCZ', 'ACCQ', 'ZACC', 'TOOL_ACCELERATION_S'),
-    'mag':     ('MAGX', 'MAGY', 'MAGZ', 'MAGQ'),
+    # R174: NGI/OMRI 实测通道——AX/AY/AZ 加速度、FX/FY/FZ 磁通；
+    # 校正版 FCAX/FCOUAX、OUFX 优先（仪器已完成校正）。
+    'acc':     ('FCAX', 'FCAY', 'FCAZ', 'FCOUAX', 'FCOUAY', 'FCOUAZ',
+                'ACCX', 'ACCY', 'ACCZ', 'ACCQ', 'ZACC', 'TOOL_ACCELERATION_S',
+                'AX', 'AY', 'AZ'),
+    'mag':     ('OUFX', 'OUFY', 'OUFZ', 'RCFX', 'RCFY', 'RCFZ',
+                'MAGX', 'MAGY', 'MAGZ', 'MAGQ', 'FX', 'FY', 'FZ'),
     'azimuth': ('HAZI', 'HAZIM', 'RB', 'DEVIM', 'DEVI'),
     'tension': ('TENS',),
     'time':    ('TIME', 'TIM', 'DATIME'),
     'sonic_tt': ('DTCTIME', 'DTRSTIME', 'DTXXTIME', 'DTYYTIME', 'DTSTTIME'),
 }
+# 成套三轴通道优先级：必须选同一套，禁止把多套分量平方和混在一起
+_ACC_TRIPLETS = (('FCAX', 'FCAY', 'FCAZ'), ('FCOUAX', 'FCOUAY', 'FCOUAZ'),
+                 ('ACCX', 'ACCY', 'ACCZ'), ('AX', 'AY', 'AZ'))
+_MAG_TRIPLETS = (('OUFX', 'OUFY', 'OUFZ'), ('RCFX', 'RCFY', 'RCFZ'),
+                 ('MAGX', 'MAGY', 'MAGZ'), ('FX', 'FY', 'FZ'))
+
+
+def _aux_triplet(got, triplets):
+    """从已读通道中选第一套完整三轴（返回通道名列表及转换到 SI 的系数）。"""
+    for trip in triplets:
+        if all(n in got for n in trip):
+            units = [str(got[n][1]).upper() for n in trip]
+            if all(n.startswith(('FC', 'OU', 'RC')) for n in trip):
+                kind = 'mag'
+            else:
+                kind = 'mag' if trip[0].startswith(('MAG', 'FX')) else 'acc'
+            if kind == 'mag':
+                facs = [100000.0 if ('OE' in u or 'G' == u.strip()) else 1.0 for u in units]  # 1 Oe≈1 G=1e5 nT
+            else:
+                facs = [9.80665 if u in ('G', 'G0', 'G-FORCE') else 1.0 for u in units]
+            return list(trip), facs
+    return None, None
 _SPEED_TO_MMIN = {'FT/H': 0.3048 / 60.0, 'M/S': 60.0, 'M/MIN': 1.0,
                   'FT/MIN': 0.3048, 'M/MIN': 1.0, 'FTH': 0.3048 / 60.0}
 # 速度上限（m/min）：成像类对速度敏感（方位采样/图像质量），其余放宽
@@ -594,9 +621,9 @@ def _qc_aux_dlis(path, family, qc_data=None):
                       'note': '无速度通道（CVEL 等），速度需由深度-时间或加速度核查'})
 
     # ---- 加速度（粘滑/震动）----
-    acc = [n for n in _AUX_CANDIDATES['acc'] if n in got]
+    acc, acc_fac = _aux_triplet(got, _ACC_TRIPLETS)
     if acc:
-        vals = [_clean_aux(got[n][0]) for n in acc]
+        vals = [_clean_aux(got[n][0]) * f for n, f in zip(acc, acc_fac)]
         npts = min(len(v) for v in vals)
         norm = np.sqrt(sum(v[:npts] ** 2 for v in vals))
         if norm.size > 10:
@@ -621,9 +648,9 @@ def _qc_aux_dlis(path, family, qc_data=None):
                       'note': '无加速度通道，粘滑不可评估'})
 
     # ---- 磁通（磁干扰/定向可靠性）----
-    mag = [n for n in ('MAGX', 'MAGY', 'MAGZ') if n in got]
-    if len(mag) == 3:
-        vals = [_clean_aux(got[n][0]) for n in mag]
+    mag, mag_fac = _aux_triplet(got, _MAG_TRIPLETS)
+    if mag:
+        vals = [_clean_aux(got[n][0]) * f for n, f in zip(mag, mag_fac)]
         npts = min(len(v) for v in vals)
         b = np.sqrt(sum(v[:npts] ** 2 for v in vals))
         b_all = b[b > 0] if b.size else b
@@ -729,16 +756,15 @@ def _qc_aux_dlis(path, family, qc_data=None):
                           'note': '未找到高维图像通道'})
     # R171d: 传出加速度/磁通水平分量矢量（圆形 QC 图数据源）
     if isinstance(qc_data, dict):
-        def _hpair(n1, n2):
-            if n1 in got and n2 in got:
-                a = _clean_aux(got[n1][0])
-                b = _clean_aux(got[n2][0])
-                n = min(a.size, b.size)
-                if n >= 10:
-                    return (a[:n], b[:n])
-            return None
-        for k, v in (('acc_h', _hpair('ACCX', 'ACCY')),
-                     ('mag_h', _hpair('MAGX', 'MAGY'))):
+        def _hpair(trip, facs):
+            if not trip:
+                return None
+            a = _clean_aux(got[trip[0]][0]) * facs[0]
+            b = _clean_aux(got[trip[1]][0]) * facs[1]
+            n = min(a.size, b.size)
+            return (a[:n], b[:n]) if n >= 10 else None
+        for k, v in (('acc_h', _hpair(acc, acc_fac)),
+                     ('mag_h', _hpair(mag, mag_fac))):
             if v is not None:
                 qc_data[k] = v
     return items, grade
@@ -866,8 +892,10 @@ def run_imaging(path, out_root, params, det=None):
         raise RuntimeError('电成像工作流返回空结果（详见日志）')
     out = {'well': res.get('well', Path(path).stem),
            'out_dir': str(inst_dir)}
-    for k in ('csv', 'image', 'rows', 'features', 'breakouts'):
-        if k in res:
+    # R174: 只传可序列化标量/路径；禁止把 image 原始二维数组塞进 JSON
+    for k in ('csv', 'image_path', 'rows', 'breakouts', 'las', 'las_curves',
+              'summary_csv', 'report', 'azimuth_source'):
+        if k in res and not isinstance(res[k], (dict, list, np.ndarray)):
             out[k] = res[k]
     res_csv = inst_dir / 'microresistivity_results.csv'
     if res_csv.exists():
@@ -884,7 +912,16 @@ def run_imaging(path, out_root, params, det=None):
             if 'Fracture_Count' in rdf.columns else None
     viz = inst_dir / 'visualization'
     if viz.exists():
-        out['images'] = sorted(str(p) for p in viz.glob('*.png'))
+        # R174: 提交顺序——静态→动态→产状/组合→孔隙度→孔缝→样本切片。
+        # 禁止 sorted() 字母序（会把 advanced 排到第一张，用户看不到静/动图）。
+        priority = ['fmi_static_image.png', 'fmi_dynamic_image.png',
+                    'fmi_advanced_image.png', 'FMI_tadpole.png',
+                    'porosity_depth.png', 'pore_fracture_count.png']
+        rank = {n: i for i, n in enumerate(priority)}
+        pics = list(viz.glob('*.png')) + list(inst_dir.glob('*_tadpole.png'))
+        pics.sort(key=lambda x: (rank.get(x.name, 100), x.name))
+        out['images'] = [str(x) for x in pics]
+        out['deliverable_order'] = priority + ['sample_*.png（代表深度原图/孔缝识别）']
     return out
 
 
@@ -1063,6 +1100,15 @@ def process_one(path, out_root, params=None, qc_only=False,
         elif family == 'SONIC':
             entry['result'] = run_sonic(p, out_root, params, meta)
         entry['status'] = 'done'
+        # R174: 顶层交付入口——圆形 QC 图 + 处理成果图 + 数据/报告
+        rr = entry.get('result') or {}
+        entry['deliverables'] = {
+            'qc_images': [qc_polar_image] if qc_polar_image else [],
+            'processing_images': rr.get('images', []),
+            'data': [rr[k] for k in ('csv', 'results_csv', 'las', 'summary_csv')
+                     if rr.get(k)],
+            'report': rr.get('report'),
+        }
     except Exception as exc:
         logger.exception('处理失败：%s', p)
         entry['status'] = 'error'
@@ -1098,6 +1144,13 @@ def write_pipeline_report(entries, out_root):
         for k, v in r.items():
             if isinstance(v, (str, int, float, bool)) and v is not None:
                 lines.append('- %s：%s' % (k, v))
+        if e.get('qc_polar_image'):
+            lines.append('- 质检圆形图：`%s`' % e['qc_polar_image'])
+        imgs = r.get('images') or []
+        if imgs:
+            lines.append('- 成果图（提交顺序）：')
+            for i, img in enumerate(imgs, 1):
+                lines.append('  %d. `%s`' % (i, img))
         lines.append('')
     report = out_root / 'pipeline_report.md'
     report.write_text('\n'.join(lines), encoding='utf-8')

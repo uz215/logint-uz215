@@ -97,8 +97,19 @@ def test_fmi_workflow():
         df = pd.read_csv(out_csv) if os.path.isfile(out_csv) else pd.DataFrame()
         need = {'dip_mag', 'dip_az', 'breakout_flag', 'breakout_az'}
         check('FMI CSV 含倾角/崩落列', need.issubset(df.columns), list(df.columns))
+        viz = os.path.join(cfg['output_dir'], 'visualization')
         check('FMI 进阶图生成',
-              os.path.isfile(os.path.join(cfg['output_dir'], 'visualization', 'fmi_advanced_image.png')))
+              os.path.isfile(os.path.join(viz, 'fmi_advanced_image.png')))
+        check('FMI 静态/动态图生成',
+              all(os.path.isfile(os.path.join(viz, n)) and
+                  os.path.getsize(os.path.join(viz, n)) > 10000
+                  for n in ('fmi_static_image.png', 'fmi_dynamic_image.png')))
+        report_path = os.path.join(cfg['output_dir'], 'microresistivity_report.md')
+        report_txt = open(report_path, encoding='utf-8').read() if os.path.isfile(report_path) else ''
+        check('FMI 报告登记全部静态/动态/进阶/tadpole成果图',
+              all(n in report_txt for n in ('fmi_static_image.png',
+                  'fmi_dynamic_image.png', 'fmi_advanced_image.png', 'FMI_tadpole.png')),
+              report_txt[-500:])
 
 
 def test_nmr_models():
@@ -578,6 +589,26 @@ def test_pipeline_aux_qc():
         check('专项QC 声波传播时差合理性 DTCTIME',
               it is not None and 'DTCTIME' in str(it.get('channel')),
               it and it.get('note'))
+    # R174: NGI 实测三轴通道 AX/AY/AZ、OUFX/OUFY/OUFZ 必须被消费，
+    # 且 Oe→nT 换算后地磁总场落在合理范围（此前 qc_polar_image=null）。
+    ngi = r'F:/360/Brasil/4-SPS-112/4-sps-112 NGI.dlis'
+    if os.path.isfile(ngi):
+        qd = {}
+        items, grade = ip._qc_aux_dlis(ngi, 'IMAGING', qd)
+        ngi_meta = ip.scan_metadata(ngi)
+        ngi_qc = ip.qc_file(ngi, ngi_meta, ip.detect_instrument(ngi_meta))
+        check('NGI 未抽读的图像通道不误报质检WARN', ngi_qc['grade'] == 'PASS',
+              (ngi_qc['grade'], [(x.get('channel'), x.get('note'))
+                                 for x in ngi_qc['items'] if '未纳入' in str(x.get('note'))]))
+        check('NGI 三轴加速度/磁通水平矢量采集',
+              'acc_h' in qd and 'mag_h' in qd, sorted(qd))
+        if 'acc_h' in qd:
+            amag = float(np.median(np.hypot(*qd['acc_h'])))
+            check('NGI 水平加速度量级合理（m/s²，重力主要在Z轴）', 0.0 < amag < 5.0, amag)
+        if 'mag_h' in qd:
+            # 水平分量不是总场；Oe→nT 后应在数千至数万 nT 量级
+            mmag = float(np.median(np.hypot(*qd['mag_h'])))
+            check('NGI 磁通 Oe→nT 换算量级合理', 1000.0 < mmag < 70000.0, mmag)
     if not ran:
         print('  SKIP 实测文件不存在')
 

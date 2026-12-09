@@ -17865,17 +17865,29 @@ def visualize_electrical_image(image, depth, dip=None, dip_az=None,
         return None
     _proc_setup()
     fig, ax = plt.subplots(figsize=(14, 9))
-    ax.imshow(img, aspect='auto', cmap='gray', vmin=0, vmax=1)
+    dd = np.asarray(depth, dtype=float)
+    # R174: 图像与散点必须同一坐标系统；有真实深度时用 extent 统一到米，
+    # 否则 imshow 的 0..121291 行像素坐标会把 6410..6718m 散点压到顶部。
+    if dd.size == img.shape[0] and np.isfinite(dd).all():
+        ax.imshow(img, aspect='auto', cmap='gray', vmin=0, vmax=1,
+                  extent=(0.0, float(img.shape[1]), float(dd[-1]), float(dd[0])))
+        ax.set_ylim(float(dd[-1]), float(dd[0]))
+    else:
+        ax.imshow(img, aspect='auto', cmap='gray', vmin=0, vmax=1)
     ok = np.isfinite(np.asarray(dip, dtype=float)) if dip is not None else np.zeros(img.shape[0], bool)
     if ok.any():
-        ax.scatter(np.where(ok)[0], np.asarray(dip)[ok],
-                   c=np.asarray(dip_az)[ok], cmap='hsv', s=8, label='倾角/方位')
+        rows = np.where(ok)[0]
+        # R174: x=倾角方位换算到方位像素，y=真实深度（原实现把行号/倾角值当坐标）
+        xaz = np.mod(np.asarray(dip_az, dtype=float)[ok], 360.0) / 360.0 * img.shape[1]
+        ax.scatter(xaz, dd[rows], c=np.asarray(dip_az)[ok],
+                   cmap='hsv', s=8, label='倾角/方位')
     bo = np.asarray(breakout_flag, dtype=bool) if breakout_flag is not None else np.zeros(img.shape[0], bool)
     if bo.any():
-        ax.scatter(np.where(bo)[0], np.full(int(bo.sum()), img.shape[1] - 2),
+        rows_b = np.where(bo)[0]
+        ax.scatter(np.full(int(bo.sum()), img.shape[1] - 2), dd[rows_b],
                    c='red', marker='s', s=6, label='崩落')
-    ax.set_xlabel('Borehole azimuth (pixels)')
-    ax.set_ylabel('Depth index')
+    ax.set_xlabel('井眼方位（像素）')
+    ax.set_ylabel('深度 (m)' if dd.size == img.shape[0] else '深度索引')
     ax.set_title('%s 归一化成像 / 倾角 / 崩落' % well_name)
     if ok.any() or bo.any():
         ax.legend(loc='upper right', fontsize=8)
@@ -17910,8 +17922,22 @@ def visualize_imaging_static_dynamic(image_static, image_dynamic, depth=None,
         extent = None
         if d is not None and d.size == arr.shape[0] and np.isfinite(d).all():
             extent = (0.0, float(arr.shape[1]), float(d[-1]), float(d[0]))
+        # R174b: 全井十几万行压缩到一张图时，滑窗归一化的中间调会被
+        # 平均成灰雾。仅对动态图做显示级降采样+百分位拉伸+轻度 gamma，
+        # 不改变已落盘的 norm 数据，也不影响倾角/崩落识别结果。
+        display = arr
+        if name == prefix + '_dynamic_image.png':
+            import cv2
+            target_h = min(arr.shape[0], 2400)
+            if arr.shape[0] > target_h:
+                display = cv2.resize(arr.astype(np.float32),
+                                     (max(1, arr.shape[1] * 2), target_h),
+                                     interpolation=cv2.INTER_AREA)
+            lo, hi = np.percentile(display, [1.0, 99.0])
+            if np.isfinite(lo) and np.isfinite(hi) and hi > lo:
+                display = np.clip((display - lo) / (hi - lo), 0.0, 1.0) ** 0.75
         fig, ax = plt.subplots(figsize=(9, 12))
-        ax.imshow(arr, aspect='auto', cmap='gray', vmin=0, vmax=1,
+        ax.imshow(display, aspect='auto', cmap='gray', vmin=0, vmax=1,
                   extent=extent)
         ax.set_title('%s %s' % (title, sub))
         if extent:
@@ -17962,8 +17988,15 @@ def visualize_qc_polar(acc_xy=None, mag_xy=None, well_name='QC',
         ax.plot(th_ref, np.ones_like(th_ref), 'r--', lw=1.2,
                 label='r=1 参考（中位）')
         dev = float(np.percentile(np.abs(rn - 1.0), 95))
-        verdict = ('矢量偏离参考圆：磁干扰/粘滑风险' if dev > 0.20
-                   else '绕圆分布正常')
+        unit = 'm/s²' if '加速度' in ttl else 'nT'
+        ttl = '%s\n中位水平幅值=%.4g %s' % (ttl, med, unit)
+        if '加速度' in ttl:
+            # R174: 水平加速度天然离散，不能用绕圆偏离直接判粘滑；
+            # 粘滑以 QC 报告“合加速度抖动 P95”为准，本图只展示离散度。
+            verdict = '离散度展示（粘滑以合加速度抖动P95为准）'
+        else:
+            verdict = ('矢量偏离参考圆：磁干扰风险' if dev > 0.20
+                       else '绕圆分布正常')
         ax.set_title('%s\n|r-1| P95=%.2f，%s' % (ttl, dev, verdict),
                      fontsize=10)
         ax.legend(loc='upper right', bbox_to_anchor=(1.28, 1.10), fontsize=8)
