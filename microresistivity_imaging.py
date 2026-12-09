@@ -73,7 +73,21 @@ def _read_omri_dlis(file_path):
         df = df.sort_values('MD').reset_index(drop=True)
         logger.info('OMRI 读取：%d 点 × %d 方位',
                     len(df), df.shape[1] - 1)
-        return df
+        # R172: 捕获方位/井斜通道
+        ori = {}
+        for n in ('P1AZ', 'P1NO', 'HAZI', 'HAZIM', 'DEVI', 'RB', 'DDEV', 'AZIM'):
+            ch = chans.get(n)
+            if ch is None:
+                continue
+            try:
+                v = np.asarray(ch.curves(), dtype=float)
+            except Exception:
+                continue
+            if v.ndim == 1 and v.size == len(depth):
+                ori[n] = v
+        if ori:
+            logger.info('OMRI 方位通道：%s', ','.join(sorted(ori)))
+        return df, ori
 
 def _depth_to_m_mri(depth, unit):
     """R168: 按通道单位把深度换算为米。"""
@@ -150,7 +164,21 @@ def _read_ngi_dlis(file_path):
         logger.info('NGI 定向读取：%d 点 × 8臂×%d方位（%s，深度 %.1f-%.1f m，%s）',
                     len(depth), arms[0].shape[1], prefix,
                     depth[0], depth[-1], 'log10(ohm.m)' if prefix == primary else 'kohm')
-        return pd.DataFrame(cols)
+        # R172: 捕获方位/井斜通道（逐行真方位供产状与崩落换算）
+        ori = {}
+        for n in ('P1AZ', 'P1NO', 'HAZI', 'HAZIM', 'DEVI', 'RB', 'DDEV', 'AZIM'):
+            ch = chans.get(n)
+            if ch is None:
+                continue
+            try:
+                v = np.asarray(ch.curves(), dtype=float)
+            except Exception:
+                continue
+            if v.ndim == 1 and v.size == len(depth):
+                ori[n] = v[mask][order]
+        if ori:
+            logger.info('NGI 方位通道：%s', ','.join(sorted(ori)))
+        return pd.DataFrame(cols), ori
 
 
 class MicroresistivityImagingProcessor:
@@ -186,7 +214,10 @@ class MicroresistivityImagingProcessor:
             'image_normalization': 'dynamic', 'dynamic_window': 80,
             'azimuth_offset_deg': 0.0, 'dip_min_quality': 1.25,
             'breakout_dark_threshold': 0.3, 'breakout_min_score': 0.45,
-            'image_depth_step': 0.1524
+            'image_depth_step': 0.1524,
+            # R172: 构造倾角估计滑窗与成果命名
+            'regional_dip_window_m': 20.0,
+            'well_name': 'FMI',
         }
     
     def load_data(self, file_path):
@@ -200,9 +231,11 @@ class MicroresistivityImagingProcessor:
             if file_ext == '.dlis':
                 # R168: NGI 定向读取；R170b: OMRI（油基 6 极板）回退
                 try:
-                    self.data = _read_ngi_dlis(file_path)
+                    df, ori = _read_ngi_dlis(file_path)
                 except ValueError:
-                    self.data = _read_omri_dlis(file_path)
+                    df, ori = _read_omri_dlis(file_path)
+                self.data = df
+                self._orientation = ori or {}
                 self._ngi_log = True
                 logger.info(f"数据加载成功，共 {len(self.data)} 条记录")
                 return self.data
@@ -535,19 +568,52 @@ class MicroresistivityImagingProcessor:
                                      pad_gap=self.config.get('pad_gap', 0))
         norm = normalize_image(image, mode=self.config.get('image_normalization', 'dynamic'),
                                window=self.config.get('dynamic_window', 80))
+        # R172: 逐行真方位（P1AZ/HAZIM 等方位通道参与产状与崩落换算）
+        ori = getattr(self, '_orientation', {}) or {}
+        az_ch = next((k for k in ('P1AZ', 'HAZIM', 'HAZI', 'RB') if k in ori), None)
+        az_ref = None
+        az_source = '仪器参考方位（无可用方位通道）'
+        if az_ch is not None:
+            cand = np.asarray(ori[az_ch], dtype=float)
+            if cand.size == len(depth) and np.isfinite(cand).mean() > 0.5:
+                az_ref = np.nan_to_num(cand, nan=0.0)
+                az_source = '%s 逐行真方位' % az_ch
         dip, dip_az, dip_q = pick_dips(
             norm, depth, borehole_diameter_m=self.config.get('borehole_diameter', 0.216),
             azimuth_offset_deg=self.config.get('azimuth_offset_deg', 0.0),
-            min_quality=self.config.get('dip_min_quality', 1.25))
+            min_quality=self.config.get('dip_min_quality', 1.25),
+            azimuth_ref=az_ref)
         bflag, baz, bwidth, _ = detect_breakouts(
             norm, depth, dark_threshold=self.config.get('breakout_dark_threshold', 0.3),
             min_score=self.config.get('breakout_min_score', 0.45),
-            window=self.config.get('dynamic_window', 80))
+            window=self.config.get('dynamic_window', 80),
+            azimuth_ref=az_ref)
+        # R172: 构造倾角估计（滑动极矢量均值）与残余倾角
+        from scipy.ndimage import uniform_filter as _uf
+        win_m = float(self.config.get('regional_dip_window_m', 20.0))
+        dz = float(np.median(np.diff(depth))) if len(depth) > 1 else 0.1524
+        w_win = max(3, int(round(win_m / max(dz, 1e-6))))
+        ww = np.isfinite(dip) & np.isfinite(dip_az) & (dip > 0) & (dip <= 90)
+        wt = ww.astype(float)
+        dip_r = np.deg2rad(np.where(np.isfinite(dip), dip, 0.0))
+        az_r = np.deg2rad(np.where(np.isfinite(dip_az), dip_az, 0.0))
+        sx = _uf(np.sin(dip_r) * np.sin(az_r) * wt, size=w_win, mode='nearest')
+        sy = _uf(np.sin(dip_r) * np.cos(az_r) * wt, size=w_win, mode='nearest')
+        sz = _uf(np.cos(dip_r) * wt, size=w_win, mode='nearest')
+        sw = np.maximum(_uf(wt, size=w_win, mode='nearest'), 1e-6)
+        with np.errstate(invalid='ignore'):
+            reg_dip = np.degrees(np.arccos(np.clip(sz / sw, -1.0, 1.0)))
+            reg_az = np.degrees(np.arctan2(sx / sw, sy / sw)) % 360.0
+            reg_dip = np.where(sw > 0.05, reg_dip, np.nan)
+            reg_az = np.where(sw > 0.05, reg_az, np.nan)
+            res_dip = np.where(ww, dip - reg_dip, np.nan)
         self.results.update({
             'dip_mag': dip, 'dip_az': dip_az, 'dip_quality': dip_q,
             'breakout_flag': bflag.astype(int), 'breakout_az': baz,
             'breakout_width_deg': bwidth, 'image': norm,
             'image_static': normalize_image(image, mode='static'),
+            'regional_dip': reg_dip, 'regional_az': reg_az,
+            'residual_dip': res_dip, 'azimuth_source': az_source,
         })
 
         viz_dir = self.output_dir / 'visualization'
@@ -563,8 +629,18 @@ class MicroresistivityImagingProcessor:
             logger.warning('静态/动态归一化图生成失败：%s', exc)
         img_path = logvis.visualize_electrical_image(
             norm, depth, dip, dip_az, bflag.astype(bool),
-            well_name='FMI', output_dir=str(self.output_dir))
+            well_name=self.config.get('well_name', 'FMI'), output_dir=str(self.output_dir))
         self.results['image_path'] = str(img_path) if img_path else ''
+        # R172: 倾角矢量（tadpole）+ 崩落方位道
+        try:
+            tp = logvis.visualize_tadpole(
+                depth, dip, dip_az, quality=dip_q, breakout_az=baz,
+                well_name=self.config.get('well_name', 'FMI'),
+                output_dir=str(self.output_dir))
+            self.results['tadpole_path'] = str(tp) if tp else ''
+        except Exception as exc:
+            logger.warning('tadpole 图生成失败：%s', exc)
+            self.results['tadpole_path'] = ''
         np.save(str(viz_dir / 'fmi_normalized_image.npy'), norm)
         logger.info('电成像进阶处理完成：%s，倾角拾取 %d 点，崩落 %d 点',
                     img_path, int(np.isfinite(dip).sum()), int(np.asarray(bflag).sum()))
@@ -661,6 +737,79 @@ class MicroresistivityImagingProcessor:
         logger.info("电成像可视化完成：%d 张图均由 logvis 生成", len(made or []))
         return str(self.output_dir / 'visualization')
 
+    def _write_deliverables(self, well):
+        """R172: 提交包——成果 LAS（产状/崩落/构造倾角）+ 统计汇总 CSV + 处理报告。"""
+        from deliverable_utils import (deliverable_summary, write_processing_report,
+                                       write_result_las)
+        res = self.results
+        if self.processed_data is not None and 'depth' in self.processed_data:
+            dep = np.asarray(self.processed_data['depth'], dtype=float)
+        elif getattr(self, 'image_data', None) is not None:
+            step = float(self.config.get('image_depth_step', 0.1524))
+            dep = np.arange(np.asarray(self.image_data).shape[0], dtype=float) * step
+        else:
+            dep = np.asarray(res.get('depth', []), dtype=float)
+        if dep.size == 0:
+            return None
+        curves = {}
+        def _add(name, arr, unit, descr):
+            a = np.asarray(arr, dtype=float)
+            if a.size == dep.size:
+                curves[name] = (a, unit, descr)
+        _add('DIP', res.get('dip_mag'), 'deg', '倾角')
+        _add('DIP_AZ', res.get('dip_az'), 'deg', '倾角方位')
+        _add('DIP_QUALITY', res.get('dip_quality'), '', '倾角拾取质量')
+        _add('BREAKOUT_FLAG', res.get('breakout_flag'), '', '崩落标志')
+        _add('BREAKOUT_AZ', res.get('breakout_az'), 'deg', '崩落方位')
+        _add('BREAKOUT_WIDTH', res.get('breakout_width_deg'), 'deg', '崩落张角')
+        _add('REGIONAL_DIP', res.get('regional_dip'), 'deg', '构造倾角估计（滑窗矢量均值）')
+        _add('REGIONAL_AZ', res.get('regional_az'), 'deg', '构造倾向估计')
+        _add('RESIDUAL_DIP', res.get('residual_dip'), 'deg', '残余倾角（倾角-构造倾角）')
+        dep_s = np.asarray(res.get('depth', []), dtype=float)
+        feature_aligned = dep_s.size == dep.size
+        if feature_aligned:
+            _add('VUG_POROSITY', res.get('porosity'), 'v/v', '溶孔面孔率（抽稀口径）')
+            _add('PORE_COUNT', res.get('pore_count'), '', '溶孔数（抽稀口径）')
+            _add('FRACT_COUNT', res.get('fracture_count'), '', '裂缝数（抽稀口径）')
+        las_path = self.output_dir / 'microresistivity_results.las'
+        _las, written = write_result_las(las_path, dep, curves, well=well)
+
+        dip = np.asarray(res.get('dip_mag', []), dtype=float)
+        dip_az = np.asarray(res.get('dip_az', []), dtype=float)
+        bflag = np.asarray(res.get('breakout_flag', []), dtype=float)
+        reg = np.asarray(res.get('regional_dip', []), dtype=float)
+        rows = [('有效倾角拾取数', '%d（%.1f%%）' % (int(np.isfinite(dip).sum()),
+                                                  100.0 * np.isfinite(dip).mean() if dip.size else 0)),
+                ('崩落点数', '%d（%.1f%%）' % (int(np.nansum(bflag)),
+                                              100.0 * np.nanmean(bflag) if bflag.size else 0)),
+                ('构造倾角中位（估计）', '%.2f deg' % float(np.nanmedian(reg)) if np.isfinite(reg).any() else '无'),
+                ('方位基准', res.get('azimuth_source', '仪器参考方位')),
+                ('溶孔/裂缝统计', '抽稀逐点口径，见 microresistivity_results.csv')
+                if not feature_aligned else
+                ('溶孔孔隙度中位', '%.4f' % float(np.nanmedian(res.get('porosity', [np.nan]))))]
+        stat_path = self.output_dir / 'feature_summary.csv'
+        pd.DataFrame(rows, columns=['指标', '数值']).to_csv(stat_path, index=False,
+                                                           encoding='utf-8-sig')
+        images = [res.get(k) for k in ('image_path', 'tadpole_path') if res.get(k)]
+        report = write_processing_report(
+            self.output_dir, 'microresistivity_report.md',
+            '%s 电成像处理报告' % well,
+            [('输入', ['文件井名：%s' % well, '深度范围：%.1f - %.1f m（%d 行）' %
+                      (float(np.nanmin(dep)), float(np.nanmax(dep)), dep.size)]),
+             ('方位与构造', ['方位基准：%s' % res.get('azimuth_source', ''),
+                           '构造倾角窗口：%.0f m（滑动极矢量均值）' %
+                           float(self.config.get('regional_dip_window_m', 20.0))]),
+             ('统计', ['%s：%s' % (k, v) for k, v in rows]),
+             ('成果清单', ['成果 LAS：%s（%d 曲线）' % (las_path, len(written)),
+                         '统计汇总：%s' % stat_path,
+                         '成果图：%s' % '; '.join(Path(x).name for x in images if x)])])
+        res.update({'las': str(las_path), 'las_curves': written,
+                    'summary_csv': str(stat_path), 'report': report,
+                    'deliverable': deliverable_summary(self.output_dir, images,
+                                                       [las_path, stat_path], report)})
+        logger.info('电成像提交包完成：LAS %d 曲线，统计 %d 项', len(written), len(rows))
+        return res.get('deliverable')
+
     def run_workflow(self, file_path):
         """运行完整工作流"""
         logger.info("开始微电阻率成像处理工作流")
@@ -704,6 +853,13 @@ class MicroresistivityImagingProcessor:
             logger.info("Step 4: 结果可视化")
             self.visualize_results()
             
+            # 5. 提交包（R172）：成果 LAS + 统计汇总 + 处理报告
+            logger.info("Step 5: 提交包（LAS/统计/报告）")
+            try:
+                self._write_deliverables(Path(file_path).stem)
+            except Exception as exc:
+                logger.warning("提交包生成失败：%s", exc)
+            
             logger.info("微电阻率成像处理工作流完成")
             return self.results
             
@@ -712,8 +868,9 @@ class MicroresistivityImagingProcessor:
             return None
 
 if __name__ == "__main__":
-    # 示例用法
+    import sys
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    if len(sys.argv) < 2:
+        raise SystemExit("用法：python microresistivity_imaging.py <NGI/OMRI dlis 或 csv/las>")
     processor = MicroresistivityImagingProcessor()
-    # 替换为实际的微电阻率成像数据文件路径
-    data_file = "path/to/microresistivity_data.csv"
-    processor.run_workflow(data_file)
+    processor.run_workflow(sys.argv[1])

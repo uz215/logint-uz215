@@ -895,7 +895,28 @@ _SONIC_UNIT_TO_USFT = {'US/M': 0.3048, 'US/FT': 1.0, 'US/F': 1.0,
 
 
 def run_sonic(path, out_root, params, meta=None):
-    """常规声波：读取纵横波时差 + 各向异性通道，QC 后由 logvis 出图。"""
+    """声波完整处理链（R172）：SonicProcessor 独立复算 VPVS/泊松比/动态弹性模量/
+    声波孔隙度/横波各向异性，产出 成果CSV+LAS+成果图+交会图+处理报告；
+    完整链失败时回退 _run_sonic_basic 简单出图。"""
+    cfg = _merge_params(_DEFAULT_PARAMS['sonic'], params.get('sonic'))
+    from sonic_processing import SonicProcessor
+    sp_cfg = {k: cfg[k] for k in ('dt_min_usft', 'dt_max_usft') if k in cfg}
+    sp_cfg['output_dir'] = str(Path(out_root) / 'sonic' / Path(path).stem)
+    try:
+        sp = SonicProcessor(sp_cfg)
+        res = sp.run_workflow(path)
+        res['fallback'] = False
+        return res
+    except Exception as exc:
+        logger.warning('声波完整处理链失败，回退简单出图：%s', exc)
+        res = _run_sonic_basic(path, out_root, params, meta)
+        if res is not None:
+            res['fallback'] = True
+        return res
+
+
+def _run_sonic_basic(path, out_root, params, meta=None):
+    """常规声波（回退口径）：读取纵横波时差 + 各向异性通道，QC 后由 logvis 出图。"""
     cfg = _merge_params(_DEFAULT_PARAMS['sonic'], params.get('sonic'))
     meta = meta or scan_metadata(path)
     det = detect_instrument(meta)

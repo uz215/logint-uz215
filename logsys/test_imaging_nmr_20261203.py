@@ -335,7 +335,7 @@ def test_usit_ngi_real_dlis():
         print('  SKIP USIT 实测数据不存在')
     if os.path.isfile(ngi):
         from microresistivity_imaging import _read_ngi_dlis
-        d2 = _read_ngi_dlis(ngi)
+        d2, ori2 = _read_ngi_dlis(ngi)   # R172: 返回 (df, 方位通道)
         check('NGI 读出 8臂×24 方位', d2.shape[1] == 193, d2.shape)
         md = d2['MD'].values
         check('NGI 深度升序且换算正确',
@@ -391,7 +391,7 @@ def test_quanta_geo_reader():
         print('  SKIP QuantaGeo 文件不存在')
         return
     from microresistivity_imaging import _read_ngi_dlis
-    df = _read_ngi_dlis(src)
+    df, ori = _read_ngi_dlis(src)   # R172: 返回 (df, 方位通道)
     check('QuantaGeo 读出 192 方位成像列', df.shape[1] == 193, df.shape)
     check('QuantaGeo 深度段 6740-6800m',
           6739 < df['MD'].iloc[0] < 6741 and 6799 < df['MD'].iloc[-1] < 6801,
@@ -527,7 +527,7 @@ def test_pipeline_c4_new_instruments():
     src = base + '1-bra-1063-sps_6_omri.dlis'
     if os.path.isfile(src):
         from microresistivity_imaging import _read_omri_dlis
-        df = _read_omri_dlis(src)
+        df, ori = _read_omri_dlis(src)   # R172: 返回 (df, 方位通道)
         check('OMRI OMIT1-6 读取 36 方位（6 极板×6）',
               df.shape[1] - 1 == 36 and 'OMRI_A_000' in df.columns, df.shape)
     src = base + '1-bra-1063-sps_6_mril.dlis'

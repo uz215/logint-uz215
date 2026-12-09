@@ -1456,7 +1456,70 @@ class NMRProcessor:
             report_path = os.path.join(str(self.output_dir), '%s_nmr_report.json' % well_name)
             with open(report_path, 'w', encoding='utf-8') as fh:
                 json.dump(report, fh, ensure_ascii=False, indent=2)
-            
+
+            # R172: 提交包——成果 LAS + 中文处理报告 md
+            try:
+                from deliverable_utils import (deliverable_summary,
+                                               write_processing_report,
+                                               write_result_las)
+                las_curves = {
+                    'TCMR': (porosity, 'v/v', '核磁总孔隙度（%s）' % report['porosity_source']),
+                    'T2GM': (T2_values, 'ms', 'T2 几何平均'),
+                    'T1_EST': (T1_values, 'ms', 'T1 估计（经验 T1=1.8*T2g，非测量）'),
+                    'D_EST': (D_values, 'um2/s', '扩散系数估计（经验，非测量）'),
+                    'KSDR': (permeability_sdr, 'mD', 'SDR 渗透率（C=%s%s）' % (
+                        sdr_coefficient, '，KSDR 实测标定' if calibrated else '')),
+                    'KCOATES': (permeability_coates, 'mD', 'Coates 渗透率'),
+                    'CBW': (clay_bound_fluid, 'v/v', '粘土束缚水'),
+                    'BVI': (capillary_bound_fluid, 'v/v', '毛细管束缚水'),
+                    'FFI': (free_fluid, 'v/v', '自由流体'),
+                    'T2CUTOFF': (cutoff_used if isinstance(cutoff_used, np.ndarray)
+                                 else np.full(len(depth), float(cutoff_used)),
+                                 'ms', 'T2 截止值（%s）' % report['cutoff_source']),
+                    'PORETHROAT': (pore_throat_um, 'um', '孔喉半径估计'),
+                }
+                interval_labels = ['0.3-1ms', '1-10ms', '10-33ms', '33-100ms',
+                                   '100-300ms', '300-1000ms', '1000-3000ms']
+                for i, label in enumerate(interval_labels):
+                    if i < len(interval_porosities):
+                        las_curves['PHI_' + label.replace('-', '_').replace('.', '')] = (
+                            np.asarray(interval_porosities[i], dtype=float), 'v/v',
+                            '区间孔隙度 %s' % label)
+                las_path = os.path.join(nmr_dir, '%s_nmr_results.las' % well_name)
+                _l, written = write_result_las(las_path, np.asarray(depth, dtype=float),
+                                               las_curves, well=well_name)
+                sec = [
+                    ('输入', ['文件：%s' % file_path, '井名：%s' % well_name,
+                             '深度范围：%.1f - %.1f m（%d 点，T2 %d bins）' %
+                             (float(np.nanmin(depth)), float(np.nanmax(depth)),
+                              len(depth), len(t2_centers))]),
+                    ('处理参数', ['岩性口径：%s（T2 截止 %s ms）' %
+                                (self.config['lithology'], cutoff_ms),
+                                'SDR 系数：%s%s' % (sdr_coefficient,
+                                                   '（KSDR 实测标定）' if calibrated else '（默认）'),
+                                '孔隙度来源：%s' % report['porosity_source'],
+                                'T2 谱 bin 中心：%s' % report['t2_centers_source'],
+                                '表面弛豫率：%.3f um/ms；孔形因子：%.1f' %
+                                (self.config['surface_relaxivity_um_per_ms'],
+                                 self.config['pore_shape_factor'])]),
+                    ('局限声明', ['T1/D 为经验关系估计（非测量/非二维反演）',
+                                'SDR/Coates 系数需岩心标定后才可作为最终成果',
+                                '参考曲线（仪器成果）已随 CSV 交付，交叉验证见 JSON 报告']),
+                    ('成果清单', ['成果 LAS：%s（%d 曲线）' % (las_path, len(written)),
+                                 '逐点 CSV：%s' % csv_path,
+                                 '参数/QC JSON：%s' % report_path]),
+                ]
+                md_path = write_processing_report(
+                    nmr_dir, '%s_nmr_report.md' % well_name,
+                    '%s 核磁共振处理报告' % well_name, sec)
+                report['las'] = las_path
+                report['report_md'] = md_path
+                report['deliverable'] = deliverable_summary(
+                    nmr_dir, [], [las_path, csv_path], md_path)
+                logger.info('核磁提交包完成：LAS %d 曲线 + 报告 %s', len(written), md_path)
+            except Exception as exc:
+                logger.warning('核磁提交包生成失败：%s', exc)
+
             logger.info("NMR测井数据处理工作流完成")
             return {
                 'depth': depth,

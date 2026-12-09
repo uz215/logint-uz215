@@ -18119,7 +18119,8 @@ def visualize_sonic_slowness(depth, curves, well_name='SONIC', output_dir='',
     """
     d = np.asarray(depth, dtype=float)
     plot_items = [(n, np.asarray(v, dtype=float)) for n, v in (curves or {}).items()]
-    if d.size == 0 or not plot_items:
+    # R172: 允许仅有方位道的出图（curves 为空但 azimuth 有效）
+    if d.size == 0 or (not plot_items and azimuth is None):
         logger.warning('声波出图输入为空：%s', well_name)
         return None
     _proc_setup()
@@ -18159,4 +18160,202 @@ def visualize_sonic_slowness(depth, curves, well_name='SONIC', output_dir='',
         return None
     fig.tight_layout()
     out = os.path.join(_proc_dir(output_dir), '%s_sonic_slowness.png' % well_name)
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_sonic_results(depth, tracks, well_name='SONIC', output_dir='',
+                            dpi=180, title=None):
+    """【R172】声波成果图：多道深度对齐（提交级布局）。
+
+    tracks: [{'curves': {通道名: 一维数组}, 'xlabel': str, 'title': str}, ...]
+    每个元素渲染为一列；深度轴统一、倒置。输出 <well_name>_sonic_results.png。
+    """
+    d = np.asarray(depth, dtype=float)
+    tracks = [t for t in (tracks or []) if t.get('curves')]
+    if d.size == 0 or not tracks:
+        logger.warning('声波成果图输入为空：%s', well_name)
+        return None
+    _proc_setup()
+    ncol = len(tracks)
+    fig, axes = plt.subplots(
+        1, ncol, figsize=(3.6 * ncol + 1.2, max(8, min(30, d.size * 0.008))),
+        squeeze=False, sharey=True)
+    ax0 = axes[0][0]
+    try:
+        for i, tr in enumerate(tracks):
+            ax = axes[0][i]
+            for j, (n, v) in enumerate(tr['curves'].items()):
+                v = np.asarray(v, dtype=float)
+                m = np.isfinite(v)
+                if not np.any(m):
+                    continue
+                ax.plot(v[m], d[m], lw=0.9, label=n,
+                        color=plt.cm.tab10(j % 10))
+            ax.set_xlabel(tr.get('xlabel', ''))
+            ax.set_title(tr.get('title', ''), fontsize=10)
+            ax.grid(True, ls='--', c='0.75', alpha=0.6)
+            if len(tr['curves']) > 1:
+                ax.legend(fontsize=7, loc='best')
+        ax0.invert_yaxis()
+        ax0.set_ylabel('深度 (m)')
+        fig.suptitle(title or ('%s - 声波处理成果图' % well_name), fontsize=13)
+    except Exception as exc:
+        plt.close(fig)
+        logger.warning('声波成果图绘制失败：%s', exc)
+        return None
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    out = os.path.join(_proc_dir(output_dir), '%s_sonic_results.png' % well_name)
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_sonic_crossplot(dt_c, dt_s, depth=None, well_name='SONIC',
+                              output_dir='', dpi=180):
+    """【R172】DTC-DTS 交会图：Pickett 岩性参考线（砂 1.60/灰岩 1.80/云岩 1.90）
+    + Castagna 泥岩线；颜色按深度，气层点向高 DTS 偏离。输出
+    <well_name>_sonic_crossplot.png。
+    """
+    x = np.asarray(dt_c, dtype=float)
+    y = np.asarray(dt_s, dtype=float)
+    m = np.isfinite(x) & np.isfinite(y) & (x > 20) & (x < 300) & (y > 20) & (y < 300)
+    if m.sum() < 10:
+        logger.warning('声波交会图有效点不足：%d', int(m.sum()))
+        return None
+    _proc_setup()
+    fig, ax = plt.subplots(figsize=(7.2, 7.2))
+    try:
+        if depth is not None:
+            dz = np.asarray(depth, dtype=float)[m]
+            sc = ax.scatter(x[m], y[m], c=dz, s=6, cmap='viridis', alpha=0.6)
+            cb = fig.colorbar(sc, ax=ax, shrink=0.85)
+            cb.set_label('深度 (m)')
+        else:
+            ax.scatter(x[m], y[m], s=6, c='#2c3e50', alpha=0.5)
+        xs = np.linspace(40, 200, 50)
+        for r, lab, cc in ((1.60, '砂岩 Vp/Vs=1.60', '#b9770e'),
+                           (1.80, '石灰岩 1.80', '#7d3c98'),
+                           (1.90, '白云岩 1.90', '#1e8449')):
+            ax.plot(xs, xs * r, ls='--', lw=1.2, c=cc, label=lab)
+        # Castagna 泥岩线: Vp=1.16Vs+1363 (m/s) -> us/ft 域
+        vp = 304800.0 / xs
+        vs = (vp - 1363.0) / 1.16
+        ax.plot(xs, np.where(vs > 0, 304800.0 / np.maximum(vs, 1), np.nan),
+                ls=':', lw=1.2, c='#5d6d7e', label='Castagna 泥岩线')
+        ax.set_xlim(40, 200)
+        ax.set_ylim(40, 300)
+        ax.set_xlabel('纵波时差 DTC (us/ft)')
+        ax.set_ylabel('横波时差 DTS (us/ft)')
+        ax.set_title('%s - DTC-DTS 交会（Pickett）' % well_name)
+        ax.legend(fontsize=8, loc='best')
+        ax.grid(True, ls='--', c='0.8', alpha=0.6)
+    except Exception as exc:
+        plt.close(fig)
+        logger.warning('声波交会图绘制失败：%s', exc)
+        return None
+    fig.tight_layout()
+    out = os.path.join(_proc_dir(output_dir), '%s_sonic_crossplot.png' % well_name)
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_tadpole(depth, dip, dip_az, quality=None, breakout_az=None,
+                      well_name='IMAGING', output_dir='', dpi=180):
+    """【R172】倾角矢量图（tadpole）：蝌蚪头=方位，尾长=倾角大小；
+    提供崩落方位时右侧叠加散点道。输出 <well_name>_tadpole.png。"""
+    d = np.asarray(depth, dtype=float)
+    dp = np.asarray(dip, dtype=float)
+    da = np.asarray(dip_az, dtype=float)
+    m = np.isfinite(dp) & np.isfinite(da) & (dp > 0) & (dp <= 90)
+    if d.size == 0 or m.sum() == 0:
+        logger.warning('倾角矢量图输入为空：%s', well_name)
+        return None
+    _proc_setup()
+    ncol = 2 if breakout_az is not None else 1
+    fig, axes = plt.subplots(1, ncol, figsize=(4.6 * ncol + 1.0,
+                                              max(8, min(30, d.size * 0.01))),
+                             squeeze=False)
+    try:
+        ax = axes[0][0]
+        az = da[m]
+        dd = dp[m]
+        dz = d[m]
+        # 尾长正比倾角（0.15in/度）
+        ax.scatter(az, dz, s=14, c='#1f4e79', marker='o', alpha=0.65)
+        for a, dg, z in zip(az, dd, dz):
+            ax.plot([a, a], [z, z + dg * 0.15], lw=0.7, c='#1f4e79', alpha=0.5)
+        ax.set_xlim(0, 360)
+        ax.set_xticks(np.arange(0, 361, 90))
+        ax.set_xlabel('倾角方位 (deg)')
+        ax.set_ylabel('深度 (m)')
+        ax.set_title('%s - 倾角矢量（尾长=倾角）' % well_name, fontsize=11)
+        ax.grid(True, ls='--', c='0.8', alpha=0.6)
+        ax.invert_yaxis()
+        if breakout_az is not None:
+            b = np.asarray(breakout_az, dtype=float)
+            mb = np.isfinite(b)
+            if np.any(mb):
+                ax2 = axes[0][1]
+                ax2.scatter(b[mb], d[mb], s=5, c='#c0392b', alpha=0.5)
+                ax2.set_xlim(0, 360)
+                ax2.set_xticks(np.arange(0, 361, 90))
+                ax2.set_xlabel('崩落方位 (deg)')
+                ax2.set_title('崩落方位', fontsize=11)
+                ax2.grid(True, ls='--', c='0.8', alpha=0.6)
+                ax2.invert_yaxis()
+    except Exception as exc:
+        plt.close(fig)
+        logger.warning('倾角矢量图绘制失败：%s', exc)
+        return None
+    fig.tight_layout()
+    out = os.path.join(_proc_dir(output_dir), '%s_tadpole.png' % well_name)
+    return _proc_save(fig, out, dpi)
+
+
+def visualize_borehole_sections(radius_2d, depth, bit_diameter_mm=None,
+                               well_name='IMAGING', output_dir='', dpi=180,
+                               n_sections=4):
+    """【R172】井眼横截面图：均匀取 n_sections 个深度做极坐标剖面。
+
+    radius_2d: (深度×方位) 半径 mm 二维阵（None 时不出图）；
+    bit_diameter_mm: 钻头直径参考圆。输出 <well_name>_borehole_sections.png。
+    """
+    if radius_2d is None or np.ndim(radius_2d) != 2:
+        logger.info('无方位向半径数据，井眼横截面图跳过')
+        return None
+    r = np.asarray(radius_2d, dtype=float)
+    d = np.asarray(depth, dtype=float)
+    if r.shape[0] != d.size:
+        logger.info('半径阵列与深度长度不一致，横截面图跳过')
+        return None
+    valid = np.isfinite(r).sum(axis=1) >= max(4, r.shape[1] // 4)
+    if valid.sum() < 4:
+        logger.info('有效横截面不足，跳过')
+        return None
+    _proc_setup()
+    idx = np.linspace(0, d.size - 1, n_sections).astype(int)
+    idx = [i for i in idx if valid[i]]
+    if not idx:
+        return None
+    theta = np.linspace(0, 2 * np.pi, r.shape[1], endpoint=False)
+    theta = np.concatenate([theta, theta[:1]])
+    fig, axes = plt.subplots(1, len(idx), figsize=(3.2 * len(idx), 3.6),
+                             subplot_kw={'projection': 'polar'})
+    try:
+        axes = np.atleast_1d(axes)
+        for ax, i in zip(axes, idx):
+            rr = r[i]
+            rr = np.concatenate([rr, rr[:1]])
+            ax.plot(theta, rr, lw=1.2, c='#1f4e79')
+            if bit_diameter_mm:
+                ax.axhline(bit_diameter_mm / 2.0, ls='--', c='#c0392b', lw=1.0)
+            ax.set_title('%.1f m' % d[i], fontsize=9, pad=8)
+            ax.set_theta_zero_location('N')
+            ax.set_theta_direction(-1)
+            ax.tick_params(labelsize=6)
+            ax.grid(True, alpha=0.5)
+        fig.suptitle('%s - 井眼横截面（虚线=钻头直径/2）' % well_name, fontsize=11)
+    except Exception as exc:
+        plt.close(fig)
+        logger.warning('井眼横截面图绘制失败：%s', exc)
+        return None
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    out = os.path.join(_proc_dir(output_dir), '%s_borehole_sections.png' % well_name)
     return _proc_save(fig, out, dpi)

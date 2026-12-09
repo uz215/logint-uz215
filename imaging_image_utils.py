@@ -50,15 +50,38 @@ def build_fullbore_image(values, num_pads=8, pad_gap=0):
     return image
 
 
-def normalize_image(image, mode='static', window=80, low_pct=2, high_pct=98):
-    """静/动态归一化到 0-1。static=全井统一百分位；dynamic=沿深度滑窗均衡。"""
+_IMG_DEAD_VALS = (-999.25, -999.0, -998.0, 9999.0, -9999.0, -9999.25, -999.8)
+
+
+def normalize_image(image, mode='static', window=80, low_pct=2, high_pct=98,
+                    equalize=True):
+    """静/动态归一化到 0-1。
+
+    static=全井统一口径：先剔除死值哨兵（R173：死值不参与统计、不渲染为
+    黑白极值——曾把 2-98 百分位窗口拉宽导致整图发白"不清楚"），百分位截断
+    后默认做全井统一 CDF 直方图均衡（工业静态图标准做法，全局单调映射，
+    岩相/岩性对比口径不变而对比度充分展开；equalize=False 回退线性映射）。
+    dynamic=沿深度滑窗均衡。死值/无效点渲染为中灰 0.5。
+    """
     arr = np.asarray(image, dtype=float)
     finite = np.isfinite(arr)
-    if not finite.any():
+    for dv in _IMG_DEAD_VALS:
+        finite &= (arr != dv)
+    valid = arr[finite]
+    if valid.size < 10:
         return np.full(arr.shape, 0.5)
     if mode == 'static':
-        lo, hi = np.nanpercentile(arr, [low_pct, high_pct])
-        out = (arr - lo) / max(hi - lo, 1e-6)
+        lo, hi = np.percentile(valid, [low_pct, high_pct])
+        out = np.full(arr.shape, np.nan)
+        out[finite] = (valid - lo) / max(hi - lo, 1e-6)
+        out = np.clip(out, 0.0, 1.0)
+        if equalize and valid.size > 1000:
+            # 全井统一 CDF 均衡：仅用有效点的累积分布做单调映射
+            sv = np.sort(out[finite])
+            ys = np.linspace(0.0, 1.0, sv.size)
+            eq = np.interp(out[finite], sv, ys)
+            out = np.full(arr.shape, np.nan)
+            out[finite] = eq
     elif mode == 'dynamic':
         from scipy.ndimage import uniform_filter
         a = np.where(finite, arr, 0.0)
@@ -76,7 +99,10 @@ def normalize_image(image, mode='static', window=80, low_pct=2, high_pct=98):
 
 
 def pick_dips(image, depth, borehole_diameter_m=0.216, azimuth_offset_deg=0.0,
-              max_amplitude_pixels=16, n_phases=48, min_quality=1.25, stride=1):
+              max_amplitude_pixels=16, n_phases=48, min_quality=1.25, stride=1,
+              azimuth_ref=None):
+    # R172: azimuth_ref——逐行真方位（工具参考方位通道，如 UBAZ/P1AZ），
+    # 提供时拾取方位 = 正弦相位 + 该行工具方位（真北口径）；否则用常数偏移。
     """正弦轨迹拟合拾取层面/裂缝产状。
 
     z = z0 + (D/2)*tan(dip)*cos(theta-phi)，故 dip=atan(2*A_depth/D)。
@@ -110,13 +136,18 @@ def pick_dips(image, depth, borehole_diameter_m=0.216, azimuth_offset_deg=0.0,
                 best = (float(scores[k]), int(a), float(phases[k]))
         if best is not None and best[0] >= min_quality:
             mag[i] = np.degrees(np.arctan(2 * best[1] * dz / max(borehole_diameter_m, 1e-3)))
-            az[i] = (np.degrees(best[2]) + float(azimuth_offset_deg)) % 360.0
+            if azimuth_ref is not None and np.ndim(azimuth_ref) == 1 \
+                    and np.asarray(azimuth_ref).size == n:
+                az[i] = (np.degrees(best[2]) + float(azimuth_ref[i])) % 360.0
+            else:
+                az[i] = (np.degrees(best[2]) + float(azimuth_offset_deg)) % 360.0
             qual[i] = best[0]
     return mag, az, qual
 
 
 def detect_breakouts(image, depth, arc_fraction=0.12, dark_threshold=0.3,
-                     min_score=0.45, window=40):
+                     min_score=0.45, window=40, azimuth_ref=None):
+    # R172: azimuth_ref——逐行真方位，提供时崩落方位换算到真北口径。
     """对称低阻/低幅度扇区 = 井壁崩落。返回 (flag, azimuth, width_deg, score)。"""
     arr = np.asarray(image, dtype=float)
     n, w = arr.shape
@@ -135,7 +166,11 @@ def detect_breakouts(image, depth, arc_fraction=0.12, dark_threshold=0.3,
     # 每个深度点取得分最高方位作为代表值（供曲线登记），flag 也压成逐深度。
     depth_flag = np.any(flag, axis=1)
     best = np.argmax(score, axis=1)
-    return (depth_flag, np.where(depth_flag, az[best], np.nan),
+    best_az = az[best]
+    if azimuth_ref is not None and np.ndim(azimuth_ref) == 1 \
+            and np.asarray(azimuth_ref).size == n:
+        best_az = (az[best] + np.asarray(azimuth_ref, dtype=float)) % 360.0
+    return (depth_flag, np.where(depth_flag, best_az, np.nan),
             np.where(depth_flag, arc / w * 360.0, np.nan), score)
 
 
