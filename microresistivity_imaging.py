@@ -261,7 +261,7 @@ class MicroresistivityImagingProcessor:
             'azimuth_offset_deg': 0.0, 'dip_min_quality': 1.25,
             'breakout_dark_threshold': 0.3, 'breakout_min_score': 0.45,
             'image_depth_step': 0.00254,
-            'pad_order': None, 'seam_blend_columns': 2,
+            'pad_order': None, 'seam_blend_columns': 0,
             'orient_to_north': True,
             # R172: 构造倾角估计滑窗与成果命名
             'regional_dip_window_m': 20.0,
@@ -456,7 +456,7 @@ class MicroresistivityImagingProcessor:
                                         '真方位参与图像定向与产状换算'))
 
     def _compose_image(self):
-        """R176: 电极统计均衡→极板接缝渐变→逐行真北定向。"""
+        """R179: 电极统计均衡→保留极板原始边界/空隙→逐行真北定向。"""
         raw = self.processed_data.get('resistivity_raw',
                                       self.processed_data.get('resistivity'))
         arr = np.asarray(raw, dtype=float)
@@ -475,17 +475,8 @@ class MicroresistivityImagingProcessor:
         offsets = np.where(np.isfinite(offsets), offsets, fallback)
         pads -= (offsets - fallback)[:, :, None]
         image = pads.reshape(arr.shape[0], npads * pl)
-        ew = max(0, min(int(self.config.get('seam_blend_columns', 2)), pl // 2))
-        for p in range(npads - 1):
-            lo, hi = (p + 1) * pl - ew, (p + 1) * pl + ew
-            left = image[:, lo:lo + ew][:, ::-1]
-            right = image[:, hi - ew:hi]
-            left = np.repeat(left, 2, axis=1)
-            right = np.repeat(right, 2, axis=1)
-            t = np.linspace(0.0, 1.0, 2 * ew)[None, :]
-            mixed = left * (1.0 - t) + right * t
-            mixed[~(np.isfinite(left) & np.isfinite(right))] = np.nan
-            image[:, lo:hi] = mixed
+        # R179: 不对极板接缝插值或填平；无数据处保持 NaN/空白。
+        ew = 0
         # 接缝质量：边界相邻差 / 极板内相邻差（中位数），仅统计有效点。
         seam_jumps, within_jumps = [], []
         for p in range(npads - 1):
@@ -519,8 +510,8 @@ class MicroresistivityImagingProcessor:
                                              if oriented else '仪器参考方位（未定向）')
         self.results['image_equalization'] = '极板中位数统计均衡（非出厂电极标定）'
         self.results['image_seam_blend_columns'] = ew
-        logger.info('电成像合成：%d极板×%d方位，接缝渐变%d列，%s',
-                    npads, pl, ew, self.results['image_orientation'])
+        logger.info('电成像合成：%d极板×%d方位，保留极板边界不插值，%s',
+                    npads, pl, self.results['image_orientation'])
         return image
 
     def preprocess_data(self):
@@ -1088,9 +1079,8 @@ class MicroresistivityImagingProcessor:
                          '图像处理质检：%s' % qc_path,
                          '合成方向：%s' % res.get('image_orientation', ''),
                          '电极处理：%s' % res.get('image_equalization', ''),
-                         '极板接缝：交叉渐变 %d 列，边界/极板内跳变中位比=%.3f（统计合成，非仪器标定）' %
-                         (int(res.get('image_seam_blend_columns', 0)),
-                          float(res.get('image_seam_jump_ratio', np.nan))),
+                         '极板接缝：保留原始边界与空白，不插值；边界/极板内跳变中位比=%.3f' %
+                         float(res.get('image_seam_jump_ratio', np.nan)),
                          '成果图：%s' % '; '.join(Path(x).name for x in images if x)])])
         res.update({'las': str(las_path), 'las_curves': written,
                     'summary_csv': str(stat_path), 'report': report,

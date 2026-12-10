@@ -696,7 +696,7 @@ def test_imaging_static_dynamic_polar():
         print('  SKIP OMRI 实测不存在')
 
 def test_imaging_pad_composition():
-    """R176: 电极均衡、接缝连续、真北定向与非均匀深度重采样。"""
+    """R176/R179: 电极均衡、保留极板边界、真北定向与深度重采样。"""
     import tempfile
     from pathlib import Path
     from imaging_image_utils import normalize_image
@@ -720,9 +720,24 @@ def test_imaging_pad_composition():
         check('极板统计均衡后常量极板合成无人工接缝',
               np.nanmax(np.abs(np.diff(image, axis=1))) < 1e-8,
               float(np.nanmax(np.abs(np.diff(image, axis=1)))))
-        check('接缝边界跳变不超过极板内跳变',
-              proc.results['image_seam_jump_ratio'] <= 1.0,
-              proc.results['image_seam_jump_ratio'])
+        check('R179 不对极板接缝插值或填平',
+              proc.results['image_seam_blend_columns'] == 0,
+              proc.results['image_seam_blend_columns'])
+        raw[1, :pl] = np.linspace(1.0, 1.5, pl)
+        raw[1, pl:] = np.linspace(2.0, 3.0, pl)
+        proc.processed_data['resistivity_raw'] = raw
+        proc.config['seam_blend_columns'] = 2  # 旧配置不得重新启用接缝插值
+        proc.config['orient_to_north'] = False
+        expected_pads = raw.reshape(n, 2, pl).astype(float).copy()
+        fallback = float(np.nanmedian(expected_pads))
+        offsets = np.nanmedian(expected_pads, axis=2)
+        expected_pads -= (offsets - fallback)[:, :, None]
+        image = proc._compose_image()
+        check('R179 极板边界两侧仅做均衡、不插值不改写',
+              np.allclose(image, expected_pads.reshape(n, 2 * pl), equal_nan=True),
+              float(np.nanmax(np.abs(image - expected_pads.reshape(n, 2 * pl)))))
+        proc.config['orient_to_north'] = True
+        proc._compose_image()
         check('真方位180°时极板1中心定向到图像中央',
               '真北定向' in proc.results['image_orientation'],
               proc.results['image_orientation'])
