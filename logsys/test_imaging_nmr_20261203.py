@@ -748,6 +748,60 @@ def test_imaging_pad_composition():
               and (Path(td) / 'microresistivity_report.md').is_file())
 
 
+def test_imaging_techlog_style():
+    """R178: Techlog 风格单张长图（不分页）与 SPS-108 FMI 数据契约。"""
+    import tempfile
+    from PIL import Image
+    import logvis
+    from microresistivity_imaging import (_read_fmi_dlis,
+        MicroresistivityImagingProcessor)
+    rng = np.random.default_rng(178)
+    depth = np.linspace(6285.0, 6385.0, 400)
+    img = rng.random((400, 192))
+    aux = {k: np.linspace(0.0, 1.0, 400) for k in
+           ('C1', 'C2', 'DEVIM', 'HAZI', 'P1NO', 'FBCR')}
+    with tempfile.TemporaryDirectory() as td:
+        made = logvis.visualize_imaging_static_dynamic(
+            None, img, depth=depth, prefix='fmi', title='电成像',
+            output_dir=td, output_style='techlog', aux_curves=aux,
+            well_name='TEST-FMI')
+        check('Techlog 风格只输出一张长图且不分页',
+              isinstance(made, list) and len(made) == 1
+              and os.path.isfile(made[0]) if made else False, made)
+        if made:
+            with Image.open(made[0]) as im:
+                expected_h = round((100.0 / 40.0 * 1000.0 / 25.4 + 1.5) * 160)
+                check('Techlog 风格长图保持1:40与A4宽度',
+                      abs(im.height - expected_h) <= 1
+                      and abs(im.width - round(8.27 * 160)) <= 1,
+                      {'size': im.size, 'dpi': im.info.get('dpi')})
+    src = (r'C:/Users/Administrator/Desktop/C4/巴西/Curacao-1/1117/'
+           r'1-SPS-108_DDP_Cabo_8a_GR-IMres_campo.dlis')
+    if not os.path.isfile(src):
+        print('  SKIP SPS-108 FMI 文件不存在')
+        return
+    df, _ = _read_fmi_dlis(src)
+    check('SPS-108 FMI 四极板192方位读取',
+          df.shape[1] == 193 and len(df) > 80000
+          and np.isfinite(df.MD).all(), df.shape)
+    proc = MicroresistivityImagingProcessor({'output_dir': tempfile.mkdtemp(),
+                                            'num_pads': 4})
+    proc.load_data(src)
+    check('FMI 自动采用4极板与P1NO_FBST方位基准',
+          proc.config['num_pads'] == 4
+          and getattr(proc, '_pad_az_channel', None) == 'P1NO_FBST'
+          and 'P1NO_FBST' in proc._orientation,
+          {'num_pads': proc.config['num_pads'],
+           'pad_az': getattr(proc, '_pad_az_channel', None),
+           'orientation': sorted(proc._orientation)})
+    proc.preprocess_data()
+    image = proc._compose_image()
+    check('FMI 合成192方位且按P1NO_FBST真北定向',
+          image.shape == (len(df), 192)
+          and 'P1NO_FBST' in proc.results['image_orientation'],
+          proc.results['image_orientation'])
+
+
 def main():
     for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
                test_nmr_models, test_nmr_workflow, test_nmr_real_las_reference,
@@ -759,7 +813,8 @@ def main():
                test_pipeline_c4_new_instruments,
                test_pipeline_aux_qc,
                test_imaging_static_dynamic_polar,
-               test_imaging_pad_composition):
+               test_imaging_pad_composition,
+               test_imaging_techlog_style):
         print('\n==', fn.__name__, '==')
         try:
             fn()

@@ -17901,7 +17901,8 @@ def visualize_electrical_image(image, depth, dip=None, dip_az=None,
 def visualize_imaging_static_dynamic(image_static, image_dynamic, depth=None,
                                      prefix='fmi', title='电成像',
                                      output_dir='output', dpi=160,
-                                     depth_scale=40.0):
+                                     depth_scale=40.0, output_style='standard',
+                                     aux_curves=None, well_name=None):
     """【R171d/R177】成像静态/动态归一化成对图（先静态后动态）。
 
     static=全井统一百分位均衡（岩相/岩性对比用）；dynamic=滑窗均衡（缝洞增强）。
@@ -17916,6 +17917,77 @@ def visualize_imaging_static_dynamic(image_static, image_dynamic, depth=None,
     viz = os.path.join(_proc_dir(output_dir), 'visualization')
     os.makedirs(viz, exist_ok=True)
     d = np.asarray(depth, dtype=float) if depth is not None else None
+    if output_style == 'techlog':
+        # R178: 用户指定不分页。单张长图保持 1:40，版式参照 SPS-108 Techlog：
+        # 动态等化井眼图 + N-E-S-W 真北方位 + 深度网格 + 辅助曲线道。
+        from matplotlib.colors import LinearSegmentedColormap
+        arr = np.asarray(image_dynamic, dtype=float)
+        if arr is None or arr.ndim != 2 or d is None or d.size != arr.shape[0]:
+            return []
+        span = float(d[-1] - d[0])
+        plot_h = span * 1000.0 / float(depth_scale) / 25.4
+        margin = 1.5
+        fig_h = plot_h + margin
+        fig_w = 8.27  # A4 宽度；用户要求不分页，仅复用 Techlog 横向图版比例
+        fig = plt.figure(figsize=(fig_w, fig_h))
+        bottom = 0.75 / fig_h
+        height = plot_h / fig_h
+        ax = fig.add_axes((0.075, bottom, 0.40, height))
+        cmap = LinearSegmentedColormap.from_list(
+            'techlog_fmi', ['#24120a', '#6b3d20', '#b9824e', '#ead2aa'])
+        ax.imshow(arr, aspect='auto', cmap=cmap, vmin=0, vmax=1,
+                  extent=(0.0, 360.0, float(d[-1]), float(d[0])),
+                  interpolation='antialiased')
+        ax.set_xlim(0, 360)
+        ax.set_xticks([0, 90, 180, 270, 360], ['N', 'E', 'S', 'W', 'N'])
+        ax.xaxis.tick_top()
+        ax.set_xlabel('Orientation: North Azimuth', labelpad=5)
+        ax.set_ylabel('Measured Depth (m)')
+        step = 5.0 if span > 25 else 1.0
+        ticks = np.arange(np.floor(d[0] / step) * step, d[-1] + step * 0.5, step)
+        ax.set_yticks(ticks)
+        ax.set_yticks(np.arange(np.floor(d[0]) , np.ceil(d[-1]) + 1, 1.0), minor=True)
+        ax.grid(which='major', color='#777777', linewidth=0.35, alpha=0.65)
+        ax.grid(which='minor', color='#bbbbbb', linewidth=0.18, alpha=0.45)
+        ax.tick_params(axis='both', labelsize=7)
+        # 辅助道顺序参照 Techlog：C1/C2、井斜、井眼方位、极板1方位、相关电阻率。
+        specs = [('C1', 'C1 (in)'), ('C2', 'C2 (in)'), ('DEVIM', 'DEVIM (deg)'),
+                 ('HAZI', 'HAZI (deg)'), ('P1NO', 'P1NO (deg)'),
+                 ('FBCR', 'FBCR (kohm)')]
+        aux = aux_curves or {}
+        tracks = [(k, lab, np.asarray(aux.get(k), dtype=float)) for k, lab in specs
+                  if k in aux and np.asarray(aux.get(k)).size == d.size
+                  and np.isfinite(aux[k]).any()]
+        start, width, gap = 0.545, 0.057, 0.010
+        for i, (key, label, vals) in enumerate(tracks):
+            a = fig.add_axes((start + i * (width + gap), bottom, width, height),
+                             sharey=ax)
+            x = vals / 1000.0 if key == 'FBCR' else vals
+            if key == 'FBCR':
+                good = np.isfinite(x) & (x > 0)
+                a.plot(x[good], d[good], color='#7a2f1c', linewidth=0.45)
+                a.set_xscale('log')
+            else:
+                a.plot(x, d, color='#7a2f1c', linewidth=0.45)
+            a.set_title(label, fontsize=7, pad=6)
+            a.tick_params(axis='both', labelsize=6)
+            a.grid(True, color='#dddddd', linewidth=0.2)
+            a.tick_params(axis='y', left=False, labelleft=False)
+        fig.text(0.5, 1.0 - 0.22 / fig_h,
+                 '%s  |  FMI P1NO-Oriented Image Log  |  Index Scale: 1:%g' %
+                 (well_name or title, float(depth_scale)),
+                 ha='center', va='center', fontsize=10, fontweight='bold')
+        fig.text(0.5, 1.0 - 0.48 / fig_h,
+                 'Dynamic Histogram Normalization - FMI Equalized Borehole Image',
+                 ha='center', va='center', fontsize=8)
+        fig.text(0.5, 0.012,
+                 '纵向比例 1:%g（100%% 打印/显示）｜井段 %.2f–%.2f m｜图面井深 %.1f mm｜不分页' %
+                 (float(depth_scale), float(d[0]), float(d[-1]), plot_h * 25.4),
+                 ha='center', va='bottom', fontsize=8)
+        out = os.path.join(viz, prefix + '_techlog_image.png')
+        fig.savefig(out, dpi=_proc_dpi(dpi), facecolor='white')
+        plt.close(fig)
+        return [os.path.abspath(out)]
     for name, img, sub in (
             (prefix + '_static_image.png', image_static,
              '静态归一化（全井统一，岩相对比）'),

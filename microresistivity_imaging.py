@@ -180,6 +180,53 @@ def _read_ngi_dlis(file_path):
         return pd.DataFrame(cols), ori
 
 
+def _read_fmi_dlis(file_path):
+    """R178: Schlumberger FMI 四极板按钮阵列读取。
+
+    1B 帧 BCEGA1..BCEGD4 已做增益/EMEX 校正，每通道 12 方位，
+    4 极板 x 4 行 x 12 = 192 方位。数值为对数电阻率域，保留无效按钮。
+    真方位/井斜/速度由 _read_dlis_aux 从 60B/10B/15B 跨帧插值。
+    """
+    from dlisio import dlis
+    pads = 'ABCD'
+    names_wanted = ['BCEG%s%d' % (p, r) for p in pads for r in range(1, 5)]
+    target = None
+    with dlis.load(str(file_path)) as files:
+        for logical in files:
+            for frame in logical.frames:
+                chans = {c.name: c for c in frame.channels}
+                if all(n in chans for n in names_wanted):
+                    target = (frame, chans)
+                    break
+            if target:
+                break
+        if not target:
+            raise ValueError('DLIS 中未找到 FMI 按钮通道 BCEGA1..BCEGD4')
+        frame, chans = target
+        dep_ch = next((chans[n] for n in ('TDEP', 'DEPT', 'DEPTH', 'MD') if n in chans), None)
+        if dep_ch is None:
+            raise ValueError('FMI 帧中未找到深度通道')
+        depth = _depth_to_m_mri(dep_ch.curves(), getattr(dep_ch, 'units', '') or '')
+        cols = {'MD': depth}
+        offset = 0
+        for pad in pads:
+            for row in range(1, 5):
+                arr = np.asarray(chans['BCEG%s%d' % (pad, row)].curves(), dtype=float)
+                if arr.ndim == 1:
+                    arr = arr[:, None]
+                arr = arr.reshape(len(depth), -1).copy()
+                arr[~np.isfinite(arr) | (arr <= -900)] = np.nan
+                for j in range(arr.shape[1]):
+                    cols['FMI_%s_%03d' % (pad, offset + j)] = arr[:, j]
+                offset += arr.shape[1]
+        df = pd.DataFrame(cols)
+        order = np.argsort(depth)
+        df = df.iloc[order].reset_index(drop=True)
+        logger.info('FMI 定向读取：%d 点 × 4极板×4行×12方位（深度 %.1f-%.1f m，log10(ohm.m)）',
+                    len(df), float(df.MD.iloc[0]), float(df.MD.iloc[-1]))
+        return df, {}
+
+
 class MicroresistivityImagingProcessor:
     """微电阻率成像处理器"""
     
@@ -234,7 +281,18 @@ class MicroresistivityImagingProcessor:
                 try:
                     df, ori = _read_ngi_dlis(file_path)
                 except ValueError:
-                    df, ori = _read_omri_dlis(file_path)
+                    try:
+                        df, ori = _read_omri_dlis(file_path)
+                    except ValueError:
+                        df, ori = _read_fmi_dlis(file_path)
+                # R178: 极板数由实际通道契约决定，不能沿用默认 8 极板。
+                if any(str(c).startswith('FMI_') for c in df.columns):
+                    self.config['num_pads'] = 4
+                    self._pad_az_channel = 'P1NO_FBST'
+                elif any(str(c).startswith('OMRI_') for c in df.columns):
+                    self.config['num_pads'] = 6
+                else:
+                    self.config['num_pads'] = 8
                 self.data = df
                 self._orientation = ori or {}
                 # R176: 成像帧之外的 60B/10B 等帧含真方位、井斜和电缆速度，
@@ -294,9 +352,10 @@ class MicroresistivityImagingProcessor:
     def _read_dlis_aux(file_path, depth):
         """R176: 跨帧读取速度/井斜/真方位，角度先解缠再插值。"""
         from dlisio import dlis
-        wanted = ('CS', 'CVEL', 'P1AZ', 'AZI1', 'P1NO', 'HAZI', 'HAZIM',
-                  'INCL', 'SDEV', 'DEVI', 'DEVIM', 'ACCQ', 'MAGQ')
-        angle = {'P1AZ', 'AZI1', 'P1NO', 'HAZI', 'HAZIM', 'RB'}
+        wanted = ('CS', 'CVEL', 'P1AZ', 'AZI1', 'P1NO', 'P1NO_FBST', 'HAZI', 'HAZIM',
+                  'INCL', 'SDEV', 'DEVI', 'DEVIM', 'ACCQ', 'MAGQ',
+                  'C1', 'C2', 'FBCR', 'TENS', 'STIT')
+        angle = {'P1AZ', 'AZI1', 'P1NO', 'P1NO_FBST', 'HAZI', 'HAZIM', 'RB'}
         found = {}
         with dlis.load(str(file_path)) as files:
             for logical in files:
@@ -445,7 +504,8 @@ class MicroresistivityImagingProcessor:
         self.results['image_seam_jump_ratio'] = seam_med / max(within_med, 1e-12)
         self._feature_image = image.copy()
         ori = getattr(self, '_orientation', {})
-        az_ch = next((k for k in ('P1AZ', 'AZI1', 'HAZI') if k in ori), None)
+        preferred = getattr(self, '_pad_az_channel', None)
+        az_ch = preferred if preferred in ori else next((k for k in ('P1AZ', 'AZI1', 'P1NO', 'HAZI') if k in ori), None)
         az = np.asarray(ori[az_ch], dtype=float) if az_ch else None
         oriented = False
         if (self.config.get('orient_to_north', True) and az is not None
@@ -755,7 +815,8 @@ class MicroresistivityImagingProcessor:
                                window=self.config.get('dynamic_window', 80))
         # R172: 逐行真方位（P1AZ/HAZIM 等方位通道参与产状与崩落换算）
         ori = getattr(self, '_orientation', {}) or {}
-        az_ch = next((k for k in ('P1AZ', 'AZI1', 'HAZIM', 'HAZI', 'RB') if k in ori), None)
+        preferred = getattr(self, '_pad_az_channel', None)
+        az_ch = preferred if preferred in ori else next((k for k in ('P1AZ', 'AZI1', 'P1NO', 'HAZIM', 'HAZI', 'RB') if k in ori), None)
         az_ref = None
         az_source = '仪器参考方位（无可用方位通道）'
         if az_ch is not None:
@@ -815,6 +876,16 @@ class MicroresistivityImagingProcessor:
                 prefix='fmi', title='电成像', output_dir=str(self.output_dir))
         except Exception as exc:
             logger.warning('静态/动态归一化图生成失败：%s', exc)
+        # R178: Techlog 风格单张长图（用户明确不分页），保留标准静/动态图。
+        try:
+            ori = getattr(self, '_orientation', {}) or {}
+            logvis.visualize_imaging_static_dynamic(
+                self.results.get('image_static'), self.results.get('image'),
+                depth=depth, prefix='fmi', title='电成像',
+                output_dir=str(self.output_dir), output_style='techlog',
+                aux_curves=ori, well_name=self.config.get('well_name', 'FMI'))
+        except Exception as exc:
+            logger.warning('Techlog 风格图生成失败：%s', exc)
         img_path = logvis.visualize_electrical_image(
             norm, depth, dip, dip_az, bflag.astype(bool),
             well_name=self.config.get('well_name', 'FMI'), output_dir=str(self.output_dir))
@@ -957,7 +1028,7 @@ class MicroresistivityImagingProcessor:
         for name, keys, unit, descr in (
                 ('LOG_SPEED', ('CS', 'CVEL'), 'm/min', '电缆测井速度'),
                 ('DEVI', ('INCL', 'SDEV', 'DEVI', 'DEVIM'), 'deg', '井斜'),
-                ('TOOL_AZ', ('P1AZ', 'AZI1', 'HAZI'), 'deg', '工具/极板1真方位')):
+                ('TOOL_AZ', ('P1AZ', 'AZI1', 'P1NO', 'HAZI'), 'deg', '工具/极板1真方位')):
             key = next((k for k in keys if k in ori), None)
             if key:
                 _add(name, ori[key], unit, '%s（%s）' % (descr, key))
@@ -992,7 +1063,7 @@ class MicroresistivityImagingProcessor:
         pd.DataFrame(rows, columns=['指标', '数值']).to_csv(stat_path, index=False,
                                                            encoding='utf-8-sig')
         # R174b: 报告必须与流水线交付清单一致，不能只列高级图/tadpole。
-        priority = ['fmi_static_image.png', 'fmi_dynamic_image.png',
+        priority = ['fmi_techlog_image.png', 'fmi_static_image.png', 'fmi_dynamic_image.png',
                     'fmi_advanced_image.png', 'FMI_tadpole.png',
                     'porosity_depth.png', 'pore_fracture_count.png']
         viz_dir = self.output_dir / 'visualization'

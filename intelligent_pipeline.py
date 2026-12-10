@@ -87,7 +87,7 @@ INSTRUMENT_RULES = [
     {
         'family': 'IMAGING', 'instrument': 'FMI/FMS(电成像)',
         'channels': (r'^FMI', r'^FMS', r'^PASY', r'^PINC', r'^PDIT',
-                     r'^FBIA', r'^FBU_'),
+                     r'^FBIA', r'^FBU_', r'^BCEG[A-D][1-4]', r'^FC[A-D][1-4]'),
         'tools': ('FMI', 'FMS'),
     },
     {
@@ -914,7 +914,7 @@ def run_imaging(path, out_root, params, det=None):
     if viz.exists():
         # R174: 提交顺序——静态→动态→产状/组合→孔隙度→孔缝→样本切片。
         # 禁止 sorted() 字母序（会把 advanced 排到第一张，用户看不到静/动图）。
-        priority = ['fmi_static_image.png', 'fmi_dynamic_image.png',
+        priority = ['fmi_techlog_image.png', 'fmi_static_image.png', 'fmi_dynamic_image.png',
                     'fmi_advanced_image.png', 'FMI_tadpole.png',
                     'porosity_depth.png', 'pore_fracture_count.png']
         rank = {n: i for i, n in enumerate(priority)}
