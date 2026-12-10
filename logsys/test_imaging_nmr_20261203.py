@@ -640,6 +640,16 @@ def test_imaging_static_dynamic_polar():
                 color_counts.append(len(np.unique(rgb.reshape(-1, 3), axis=0)))
         check('静态/动态图均为彩色且颜色层次丰富',
               len(color_counts) == 2 and min(color_counts) > 500, color_counts)
+        # R177: PNG 高度 = 100 m / 40 的物理井深高度 + 1.5 in 页边余量。
+        # 同时验证 1 m = 25 mm，而不是仅在图名写一个比例标签。
+        for path in made:
+            with Image.open(path) as im:
+                expected_h = round(((100.0 / 40.0 * 1000.0 / 25.4) + 1.5) * 160)
+                check('静态/动态图纵轴物理比例为 1:40 (%s)' % os.path.basename(path),
+                      abs(im.height - expected_h) <= 1
+                      and abs(im.width - 7.5 * 160) <= 1,
+                      {'height_px': im.height, 'expected_height_px': expected_h,
+                       'width_px': im.width, 'dpi': im.info.get('dpi')})
         th = rng.uniform(0.0, 2.0 * np.pi, 500)
         acc = (np.cos(th), np.sin(th))                       # 绕圆正常
         mag = (0.5 * np.cos(th) + rng.normal(0.0, 0.4, 500),  # 偏离圆

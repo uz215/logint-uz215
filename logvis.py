@@ -17900,12 +17900,16 @@ def visualize_electrical_image(image, depth, dip=None, dip_az=None,
 
 def visualize_imaging_static_dynamic(image_static, image_dynamic, depth=None,
                                      prefix='fmi', title='电成像',
-                                     output_dir='output', dpi=160):
-    """【R171d】成像静态/动态归一化成对图（先静态后动态）。
+                                     output_dir='output', dpi=160,
+                                     depth_scale=40.0):
+    """【R171d/R177】成像静态/动态归一化成对图（先静态后动态）。
 
     static=全井统一百分位均衡（岩相/岩性对比用）；dynamic=滑窗均衡（缝洞增强）。
-    depth 存在时 y 轴用真实深度。静/动态均用 turbo 彩色图显示归一化响应，
-    色条仅表示相对高低，不代表绝对电阻率；处理数据保持不变。
+    depth 存在时 y 轴用真实深度，图像纵轴按 depth_scale（默认 1:40）物理比例
+    输出：1 m 井深对应 25 mm 图面。图幅高度由井段长度计算，保存时不得使用
+    bbox_inches='tight' 裁切，否则会破坏比例。DPI 写入 PNG，按 100% 打印/显示
+     即可与 Techlog 同比例对比；横向为展开显示宽度，不参与深度比例定义。
+    静/动态均用 turbo 彩色图显示归一化响应，色条仅表示相对高低。
     """
     made = []
     _proc_setup()
@@ -17923,34 +17927,49 @@ def visualize_imaging_static_dynamic(image_static, image_dynamic, depth=None,
         extent = None
         if d is not None and d.size == arr.shape[0] and np.isfinite(d).all():
             extent = (0.0, float(arr.shape[1]), float(d[-1]), float(d[0]))
-        # R174b: 全井十几万行压缩到一张图时，滑窗归一化的中间调会被
-        # 平均成灰雾。仅对动态图做显示级降采样+百分位拉伸+轻度 gamma，
-        # 不改变已落盘的 norm 数据，也不影响倾角/崩落识别结果。
+        # R177: 不再将显示高度截断到 2400 行；由最终物理图幅决定分辨率，
+        # 避免 1:40 输出时每行数据被放大成粗大色块。图像数据本身不变。
         display = arr
-        if name == prefix + '_dynamic_image.png':
-            import cv2
-            target_h = min(arr.shape[0], 2400)
-            if arr.shape[0] > target_h:
-                display = cv2.resize(arr.astype(np.float32),
-                                     (max(1, arr.shape[1] * 2), target_h),
-                                     interpolation=cv2.INTER_AREA)
-            lo, hi = np.percentile(display, [1.0, 99.0])
-            if np.isfinite(lo) and np.isfinite(hi) and hi > lo:
-                display = np.clip((display - lo) / (hi - lo), 0.0, 1.0) ** 0.75
-        fig, ax = plt.subplots(figsize=(9, 12))
+        valid_scale = (extent is not None and np.isfinite(depth_scale)
+                       and depth_scale > 0 and d[-1] > d[0])
+        if valid_scale:
+            scale = float(depth_scale)
+            # 1:scale -> 1 m 深度 = 1000/scale mm 图面。
+            plot_height_in = (float(d[-1] - d[0]) * 1000.0 / scale) / 25.4
+            margin_in = 1.5  # 上下各 0.75 in，留给标题、轴标和比例说明
+            fig_h = plot_height_in + margin_in
+            fig_w = 7.5
+            fig = plt.figure(figsize=(fig_w, fig_h))
+            # add_axes 使用物理坐标，确保图像轴高度严格满足深度比例。
+            bottom = 0.75 / fig_h
+            height = plot_height_in / fig_h
+            ax = fig.add_axes((0.13, bottom, 0.66, height))
+        else:
+            fig, ax = plt.subplots(figsize=(9, 12))
         im = ax.imshow(display, aspect='auto', cmap='turbo', vmin=0, vmax=1,
                        extent=extent)
-        cb = fig.colorbar(im, ax=ax, pad=0.02, fraction=0.035)
+        cb = fig.colorbar(im, ax=ax, pad=0.03, fraction=0.045)
         cb.set_label('归一化响应（相对高低）')
-        ax.set_title('%s %s' % (title, sub))
+        ax.set_title('%s %s' % (title, sub), pad=8)
         if extent:
             ax.set_ylabel('深度 (m)')
             ax.set_xlabel('方位（像素，0° 起）')
         else:
             ax.set_xlabel('方位（像素）')
             ax.set_ylabel('深度索引')
-        fig.tight_layout()
-        made.append(_proc_save(fig, os.path.join(viz, name), dpi))
+        if valid_scale:
+            fig.text(0.5, 0.012,
+                     '纵向比例 1:%g（100%% 打印/显示）｜井段 %.2f–%.2f m｜'
+                     '图面井深 %.1f mm' %
+                     (scale, float(d[0]), float(d[-1]), plot_height_in * 25.4),
+                     ha='center', va='bottom', fontsize=9)
+            # 禁用 tight 裁边：任何裁切都会改变已标定的物理比例。
+            out = os.path.join(viz, name)
+            fig.savefig(out, dpi=_proc_dpi(dpi), facecolor='white')
+            plt.close(fig)
+            made.append(os.path.abspath(out))
+        else:
+            made.append(_proc_save(fig, os.path.join(viz, name), dpi))
     return made
 
 
