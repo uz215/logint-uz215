@@ -264,6 +264,34 @@ class SonicProcessor:
 
         n = len(depth_m)
         res, warns = {}, []
+        # R180: 原始辅助道与厂商参考曲线进入提交包和图版，不回填计算成果。
+        aux_curves = {}
+        for tag, candidates in (
+                ('GR', ('GR_EDTC', 'GR', 'GR_ARC_FILT')),
+                ('TENS', ('TENS',)), ('BS', ('BS',)),
+                ('HDAR', ('HDAR',)), ('INCL', ('INCL', 'SDEV', 'DEVI'))):
+            src = _pick(candidates, names)
+            if src is None:
+                continue
+            vv = pd.to_numeric(df[src], errors='coerce').values[order].astype(float)
+            vv[~np.isfinite(vv) | (vv <= -900) | (vv >= 9999)] = np.nan
+            if np.isfinite(vv).mean() > 0.05:
+                aux_curves[tag] = vv
+                unit_notes[tag] = (src, units.get(src, ''))
+        reference_curves = {}
+        for tag, candidates in (('VPVS_REF', _VENDOR_VPVS), ('PR_REF', _VENDOR_PR)):
+            src = _pick(candidates, names)
+            if src is not None:
+                vv = pd.to_numeric(df[src], errors='coerce').values[order].astype(float)
+                vv[~np.isfinite(vv) | (vv <= -900) | (vv >= 9999)] = np.nan
+                if np.isfinite(vv).mean() > 0.05:
+                    reference_curves[tag] = vv
+
+        for tag, vv in aux_curves.items():
+            unit = unit_notes[tag][1]
+            res[tag] = (vv, unit, '原始辅助道（源 %s）' % unit_notes[tag][0])
+        for tag, vv in reference_curves.items():
+            res[tag] = (vv, '', '厂商参考曲线，仅用于对照')
 
         # 原始时差也是成果曲线（提交包必须含 DTC/DTS 本身）
         if 'DTC' in curves:
@@ -446,6 +474,30 @@ class SonicProcessor:
             cur = {k: res[k][0] for k in keys if k in res}
             if cur:
                 tracks.append({'curves': cur, 'xlabel': xlabel, 'title': title})
+        techlog_tracks = [
+            {'curves': {'GR': aux_curves['GR']} if 'GR' in aux_curves else {},
+             'xlabel': 'GR (gAPI)', 'title': 'GR', 'xlim': (0, 150), 'color': 'green'},
+            {'curves': {'TENS': aux_curves['TENS']} if 'TENS' in aux_curves else {},
+             'xlabel': 'TENS (lbf)', 'title': 'TENS', 'color': 'black'},
+            {'curves': {'BS': aux_curves['BS']} if 'BS' in aux_curves else {},
+             'xlabel': 'BS (in)', 'title': 'BS', 'xlim': (6, 12), 'color': 'black'},
+            {'curves': {'HDAR': aux_curves['HDAR']} if 'HDAR' in aux_curves else {},
+             'xlabel': 'HDAR (in)', 'title': 'HDAR', 'xlim': (6, 12), 'color': 'red'},
+            {'curves': {'VPVS': res['VPVS'][0]} if 'VPVS' in res else {},
+             'xlabel': 'Vp/Vs', 'title': 'VPVS', 'xlim': (1.4, 2.4), 'color': '#c8a000'},
+            {'curves': {'PR': res['PR'][0]} if 'PR' in res else {},
+             'xlabel': 'PR', 'title': 'PR', 'xlim': (-0.2, 0.45), 'color': 'red'},
+            {'curves': {'DTSM': res['DTS'][0]} if 'DTS' in res else {},
+             'xlabel': 'DTSM (us/ft)', 'title': 'DTSM', 'xlim': (40, 240), 'color': '#c8a000'},
+            {'curves': {'DTCO': res['DTC'][0]} if 'DTC' in res else {},
+             'xlabel': 'DTCO (us/ft)', 'title': 'DTCO', 'xlim': (40, 240), 'color': 'blue'},
+        ]
+        techlog_tracks = [t for t in techlog_tracks if t['curves']]
+        img = logvis.visualize_sonic_techlog(
+            depth_m, techlog_tracks, well_name=well,
+            output_dir=str(self.output_dir), depth_scale=200.0)
+        if img:
+            images.insert(0, img)
         if tracks:
             img = logvis.visualize_sonic_results(
                 depth_m, tracks, well_name=well,
@@ -489,6 +541,8 @@ class SonicProcessor:
             'rows': int(n),
             'curves': {k: d for k, (v, u, d) in res.items()},
             'unit_notes': {k: v[0] for k, v in unit_notes.items()},
+            'auxiliary_curves': sorted(aux_curves),
+            'reference_curves': sorted(reference_curves),
             'warnings': warns,
             'grade': 'WARN' if warns else 'PASS',
             'csv': str(csv_path), 'las': str(las_path),

@@ -17355,6 +17355,147 @@ def _proc_valid(*arrays):
     return mask, arrs
 
 
+def _techlog_depth_canvas(depth, track_widths, depth_scale=200.0, dpi=160,
+                          left=0.55, right=0.22, top=0.65, bottom=0.45,
+                          gap=0.06):
+    """R180: 单张长图物理深度坐标；1:200 时 1 m 井深=5 mm 图面。"""
+    d = np.asarray(depth, dtype=float)
+    d = d[np.isfinite(d)]
+    if d.size < 2:
+        raise ValueError('有效深度点不足')
+    span = float(d.max() - d.min())
+    axis_h = span * 1000.0 / float(depth_scale) / 25.4
+    widths = list(track_widths)
+    fig_w = left + sum(widths) + gap * max(0, len(widths) - 1) + right
+    fig_h = axis_h + top + bottom
+    fig = plt.figure(figsize=(fig_w, fig_h), dpi=_proc_dpi(dpi))
+    axes = []
+    x0 = left
+    for width in widths:
+        axes.append(fig.add_axes([x0 / fig_w, bottom / fig_h,
+                                  width / fig_w, axis_h / fig_h]))
+        x0 += width + gap
+    for ax in axes:
+        ax.set_ylim(float(d.max()), float(d.min()))
+        lo, hi = float(np.floor(d.min())), float(np.ceil(d.max()))
+        major, minor = 5.0, 1.0
+        ax.set_yticks(np.arange(lo, hi + major, major))
+        ax.set_yticks(np.arange(lo, hi + minor, minor), minor=True)
+        ax.grid(True, which='major', color='0.55', lw=0.45)
+        ax.grid(True, which='minor', color='0.82', lw=0.25)
+        ax.tick_params(axis='both', labelsize=6, length=2, width=0.4)
+        for side in ('top', 'right'):
+            ax.spines[side].set_visible(False)
+    for ax in axes[1:]:
+        ax.tick_params(axis='y', labelleft=False)
+    axes[0].set_ylabel('深度 (m)', fontsize=7)
+    axes[0].yaxis.set_label_coords(-0.10, 0.5)
+    return fig, axes, fig_h
+
+
+def _techlog_save(fig, path, dpi=160):
+    """物理比例图禁止 tight 裁边，否则 1:200 失真。"""
+    fig.savefig(str(path), dpi=_proc_dpi(dpi), facecolor='white')
+    plt.close(fig)
+    return os.path.abspath(str(path))
+
+
+def visualize_nmr_techlog(depth, t2_centers, t2_spectra, well_name='NMR',
+                          output_dir='output', porosity=None, t2_values=None,
+                          permeability_sdr=None, t2_cutoff=None,
+                          reference_curves=None, auxiliary_curves=None,
+                          depth_scale=200.0, dpi=160):
+    """R180: Techlog 风格核磁单张长图，1:200，不分页。"""
+    d = np.asarray(depth, dtype=float)
+    refs = reference_curves or {}
+    aux = auxiliary_curves or {}
+    tcmr = refs.get('tcmr', porosity)
+    cmff = refs.get('ffi')
+    t2lm = refs.get('t2lm', t2_values)
+    cutoff = refs.get('t2_cutoff', t2_cutoff)
+    ksdr = refs.get('ksdr', permeability_sdr)
+    _proc_setup()
+    widths = [1.05, 1.02, 1.02, 0.88, 3.10]
+    fig, axes, fig_h = _techlog_depth_canvas(d, widths, depth_scale, dpi)
+    try:
+        for ax, name, vals, color, log in (
+                (axes[0], 'GR', aux.get('gr_edtc', aux.get('ecgr_edtc')), 'green', False),
+                (axes[1], 'TCMR', tcmr, 'black', False),
+                (axes[2], 'T2LM', t2lm, 'red', True),
+                (axes[3], 'KSDR', ksdr, 'blue', True)):
+            if vals is None:
+                ax.set_axis_off()
+                continue
+            v = np.asarray(vals, dtype=float)
+            if v.ndim > 1:
+                v = v.ravel()
+            if v.size == 1:
+                v = np.full(d.size, float(v[0]))
+            m = np.isfinite(v[:d.size]) & (v[:d.size] > 0 if log else True)
+            if m.any():
+                ax.plot(v[:d.size][m], d[:d.size][m], color=color, lw=0.55)
+            ax.set_title(name, fontsize=7, loc='left', pad=2)
+            if log:
+                ax.set_xscale('log')
+            if name == 'GR':
+                ax.set_xlim(0, 150)
+                tens = aux.get('tens')
+                if tens is not None:
+                    a2 = ax.twinx()
+                    a2.plot(np.asarray(tens), d, color='black', lw=0.45)
+                    a2.set_ylim(ax.get_ylim())
+                    a2.tick_params(labelsize=5, length=2)
+                    a2.set_title('TENS', fontsize=6, loc='right', pad=2)
+            elif name == 'TCMR':
+                ax.set_xlim(0, 0.25)
+                if cmff is not None:
+                    ax.plot(np.asarray(cmff), d, color='blue', lw=0.5, ls='--')
+                    ax.set_title('TCMR / CMFF', fontsize=6, loc='left', pad=2)
+            elif name == 'T2LM':
+                ax.set_xlim(10, 3000)
+                if cutoff is not None:
+                    cv = np.asarray(cutoff, dtype=float)
+                    if cv.ndim == 0 or cv.size == 1:
+                        ax.axvline(float(cv.ravel()[0]), color='red', lw=0.55)
+                    else:
+                        ax.plot(cv[:d.size], d, color='red', lw=0.55)
+                    ax.set_title('T2LM / T2CUTOFF', fontsize=5.5, loc='left', pad=2)
+            elif name == 'KSDR':
+                ax.set_xlim(0.01, 1000)
+        ax = axes[-1]
+        spec = np.clip(np.asarray(t2_spectra, dtype=float), 0, None)
+        centers = np.asarray(t2_centers, dtype=float)
+        edges = np.sqrt(centers[:-1] * centers[1:]) if centers.size > 1 else centers
+        edges = np.r_[centers[0] * np.sqrt(centers[0] / centers[1]),
+                      edges, centers[-1] * np.sqrt(centers[-1] / centers[-2])]
+        vmax = float(np.percentile(spec[spec > 0], 99.5)) if np.any(spec > 0) else 1.0
+        yedges = np.r_[d[0] - (d[1] - d[0]) / 2.0,
+                       (d[:-1] + d[1:]) / 2.0,
+                       d[-1] + (d[-1] - d[-2]) / 2.0]
+        pc = ax.pcolormesh(edges, yedges, spec, cmap='jet',
+                           norm=matplotlib.colors.Normalize(0, max(vmax, 1e-12)),
+                           shading='flat', rasterized=True)
+        ax.set_xscale('log')
+        ax.set_xlim(float(centers[0]), float(centers[-1]))
+        ax.set_xticks([1, 10, 100, 1000])
+        ax.set_xticklabels(['1', '10', '100', '1000'])
+        ax.set_xlabel('T2 (ms)', fontsize=6, labelpad=1)
+        ax.set_title('T2 DISTRIBUTION', fontsize=7, loc='left', pad=2)
+        fig_w = float(fig.get_size_inches()[0])
+        cax = fig.add_axes([(fig_w - 0.17) / fig_w, 0.45 / fig_h,
+                            0.035 / fig_w, (fig_h - 1.1) / fig_h])
+        cb = fig.colorbar(pc, cax=cax)
+        cb.ax.tick_params(labelsize=5, length=2)
+        cb.set_label('V/V', fontsize=5)
+        fig.suptitle('%s  |  CMR NMR  |  1:%d' % (well_name, int(depth_scale)),
+                     fontsize=9, y=1.0 - 0.18 / fig_h)
+        out = os.path.join(_proc_dir(output_dir), '%s_nmr_techlog.png' % well_name)
+        return _techlog_save(fig, out, dpi)
+    except Exception:
+        plt.close(fig)
+        raise
+
+
 def visualize_nmr_spectrum(depth, t2_centers, t2_spectra, well_name='NMR',
                            output_dir='output', target_depth=None, dpi=200):
     """【R166】核磁 T2 谱图：左侧深度-弛豫时间伪彩，右侧指定深度的 bin 谱。
@@ -17576,6 +17717,7 @@ def visualize_nmr_results(depth, t2_centers, t2_spectra, well_name='NMR',
                           pore_throat=None, t2_cutoff=None,
                           t1_t2_matrix=None, t1_axis=None,
                           d_t2_matrix=None, d_axis=None, dpi=200,
+                          reference_curves=None, auxiliary_curves=None,
                           make_pdf=True):
     """【R166】核磁全套可视化总入口（处理模块唯一需要调用的绘图函数）。
 
@@ -17594,6 +17736,11 @@ def visualize_nmr_results(depth, t2_centers, t2_spectra, well_name='NMR',
         except Exception as exc:
             logger.warning('核磁图版 %s 生成失败：%s', getattr(fn, '__name__', fn), exc)
 
+    _add(visualize_nmr_techlog, d, t2_centers, t2_spectra, well_name, out_dir,
+         porosity=porosity, t2_values=t2_values,
+         permeability_sdr=permeability_sdr, t2_cutoff=t2_cutoff,
+         reference_curves=reference_curves, auxiliary_curves=auxiliary_curves,
+         dpi=160)
     _add(visualize_nmr_spectrum, d, t2_centers, t2_spectra, well_name, out_dir,
          dpi=dpi)
     _add(visualize_nmr_t1t2_section, t1_values, t2_values, d, well_name, out_dir, dpi=dpi)
@@ -18235,6 +18382,40 @@ if __name__ == "__main__":
 
 
 
+
+
+def visualize_sonic_techlog(depth, tracks, well_name='SONIC', output_dir='',
+                            depth_scale=200.0, dpi=160):
+    """R180: Techlog 风格声波单张长图，固定图道/刻度/线宽，1:200。"""
+    d = np.asarray(depth, dtype=float)
+    tracks = [t for t in (tracks or []) if t.get('curves')]
+    if d.size < 2 or not tracks:
+        return None
+    _proc_setup()
+    track_w = (8.27 - 0.55 - 0.16 - 0.075 * (len(tracks) - 1)) / len(tracks)
+    widths = [track_w] * len(tracks)
+    fig, axes, fig_h = _techlog_depth_canvas(d, widths, depth_scale, dpi,
+                                            left=0.55, right=0.16, gap=0.075)
+    try:
+        for ax, tr in zip(axes, tracks):
+            for j, (name, vals) in enumerate(tr['curves'].items()):
+                v = np.asarray(vals, dtype=float)
+                m = np.isfinite(v[:d.size])
+                if m.any():
+                    ax.plot(v[:d.size][m], d[:d.size][m], lw=0.55,
+                            color=tr.get('color', plt.cm.tab10(j % 10)))
+            if tr.get('xlim'):
+                ax.set_xlim(*tr['xlim'])
+            ax.set_title(tr.get('title', ''), fontsize=7, loc='left', pad=2)
+            ax.set_xlabel(tr.get('xlabel', ''), fontsize=5, labelpad=1)
+            ax.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(3))
+        fig.suptitle('%s  |  MAST-B  |  1:%d' % (well_name, int(depth_scale)),
+                     fontsize=9, y=1.0 - 0.18 / fig_h)
+        out = os.path.join(_proc_dir(output_dir), '%s_sonic_techlog.png' % well_name)
+        return _techlog_save(fig, out, dpi)
+    except Exception:
+        plt.close(fig)
+        raise
 
 
 def visualize_sonic_slowness(depth, curves, well_name='SONIC', output_dir='',

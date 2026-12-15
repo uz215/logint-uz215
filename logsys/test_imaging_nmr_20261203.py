@@ -480,6 +480,16 @@ def test_pipeline_nmr_end_to_end():
                   r.get('bins_trusted') == 'tool T2_DISTRIBUTION_V', r.get('bins_trusted'))
             charts = r.get('charts') or []
             check('核磁 logvis 图件 >=5 张', len(charts) >= 5, len(charts))
+            delivery = e.get('deliverables') or {}
+            check('核磁图件与报告进入顶层交付清单',
+                  len(delivery.get('processing_images') or []) >= 5
+                  and bool(delivery.get('report'))
+                  and os.path.isfile(delivery['report']),
+                  {'images': len(delivery.get('processing_images') or []),
+                   'report': delivery.get('report')})
+            check('核磁 Techlog 长图排在第一张',
+                  bool(charts) and 'techlog' in os.path.basename(charts[0]).lower(),
+                  charts[:1])
             ip.write_pipeline_report([e], td)
             check('流水线报告落盘', os.path.isfile(os.path.join(td, 'pipeline_report.md')))
         finally:
@@ -504,6 +514,8 @@ def test_pipeline_sonic_end_to_end():
         check('声波 logvis 图落盘', bool(imgs) and all(os.path.isfile(p) for p in imgs),
               imgs)
         check('声波 CSV 落盘', os.path.isfile(r.get('csv', '')), r.get('csv'))
+        check('声波 Techlog 长图已交付',
+              any('techlog' in os.path.basename(p).lower() for p in imgs), imgs)
 
 
 
@@ -817,6 +829,65 @@ def test_imaging_techlog_style():
           proc.results['image_orientation'])
 
 
+def test_techlog_nmr_sonic_style():
+    """R180: 核磁/声波 Techlog 风格单张长图、1:200 与真实辅助通道。"""
+    import tempfile
+    from PIL import Image
+    import logvis
+    from NMR20260318 import DataLoader
+    rng = np.random.default_rng(180)
+    depth = np.linspace(6390.0, 6400.0, 200)
+    centers = np.geomspace(1.0, 3000.0, 64)
+    spectra = rng.random((200, 64)) * 0.02
+    with tempfile.TemporaryDirectory() as td:
+        p = logvis.visualize_nmr_techlog(
+            depth, centers, spectra, 'TEST-NMR', td,
+            porosity=np.full(200, 0.1), t2_values=np.full(200, 100.0),
+            reference_curves={'tcmr': np.full(200, 0.1),
+                              'ffi': np.full(200, 0.07),
+                              't2lm': np.full(200, 150.0),
+                              't2_cutoff': np.full(200, 100.0),
+                              'ksdr': np.full(200, 10.0)},
+            auxiliary_curves={'gr_edtc': np.full(200, 80.0),
+                              'tens': np.full(200, 9000.0)})
+        check('核磁 Techlog 长图文件存在', bool(p) and os.path.isfile(p), p)
+        if p:
+            with Image.open(p) as im:
+                expected = (10.0 / 200.0 * 1000.0 / 25.4 + 1.1) * 160
+                check('核磁长图保持1:200物理高度与DPI',
+                      abs(im.height - expected) <= 1
+                      and abs(im.info.get('dpi', (0, 0))[0] - 160) <= 1,
+                      {'height': im.height, 'expected': expected,
+                       'dpi': im.info.get('dpi')})
+        tracks = [{'curves': {'GR': np.full(200, 80.0)}, 'xlim': (0, 150),
+                   'title': 'GR', 'xlabel': 'GR (gAPI)', 'color': 'green'},
+                  {'curves': {'DTCO': np.full(200, 70.0)}, 'xlim': (40, 240),
+                   'title': 'DTCO', 'xlabel': 'DTCO (us/ft)', 'color': 'blue'}]
+        p = logvis.visualize_sonic_techlog(depth, tracks, 'TEST-SONIC', td)
+        check('声波 Techlog 长图文件存在', bool(p) and os.path.isfile(p), p)
+        if p:
+            with Image.open(p) as im:
+                expected = (10.0 / 200.0 * 1000.0 / 25.4 + 1.1) * 160
+                check('声波长图保持1:200物理高度与DPI',
+                      abs(im.height - expected) <= 1
+                      and abs(im.info.get('dpi', (0, 0))[0] - 160) <= 1,
+                      {'height': im.height, 'expected': expected,
+                       'dpi': im.info.get('dpi')})
+    src = (r'C:/Users/Administrator/Desktop/C4/巴西/Curacao-1/1116/'
+           r'1-SPS-108_DDP_Cabo_8a_GR-GRspec-LITHspec-NMR_6450-6390_campo.dlis')
+    if os.path.isfile(src):
+        loader = DataLoader()
+        d, bins, spec, _ = loader._load_dlis_nmr(src, {})
+        refs = loader.last_reference
+        check('SPS-108 核磁跨帧GR/张力接入',
+              'aux_gr_edtc' in refs and 'aux_tens' in refs
+              and len(refs['aux_gr_edtc']) == len(d),
+              sorted(k for k in refs if k.startswith('aux_')))
+        check('SPS-108 核磁仪器TCMR/CMFF/KSDR可用',
+              all(k in refs for k in ('tcmr', 'ffi', 'ksdr', 't2lm', 't2_cutoff')),
+              sorted(refs))
+
+
 def main():
     for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
                test_nmr_models, test_nmr_workflow, test_nmr_real_las_reference,
@@ -829,7 +900,8 @@ def main():
                test_pipeline_aux_qc,
                test_imaging_static_dynamic_polar,
                test_imaging_pad_composition,
-               test_imaging_techlog_style):
+               test_imaging_techlog_style,
+               test_techlog_nmr_sonic_style):
         print('\n==', fn.__name__, '==')
         try:
             fn()

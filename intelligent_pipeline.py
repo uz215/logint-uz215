@@ -844,7 +844,8 @@ def run_nmr(path, out_root, params):
     rep_data = {}
     if rep and Path(rep).exists():
         rep_data = json.loads(Path(rep).read_text(encoding='utf-8'))
-    charts = sorted(str(p) for p in inst_dir.glob('*.png'))
+    charts = sorted((str(p) for p in inst_dir.glob('*.png')),
+                    key=lambda p: ('techlog' not in p.lower(), p))
     summary = {
         'well': res['well_name'], 'rows': int(len(res['depth'])),
         't2_bins': int(len(res['t2_centers'])),
@@ -854,7 +855,8 @@ def run_nmr(path, out_root, params):
         'results_csv': rep_data.get('csv'),
         'bins_trusted': rep_data.get('t2_centers_source'),
         'report_json': str(rep) if rep else None,
-        'charts': charts,
+        'charts': charts, 'images': charts,
+        'las': rep_data.get('las'), 'report': rep_data.get('report_md'),
         'out_dir': str(inst_dir),
     }
     return summary

@@ -335,6 +335,56 @@ class DataLoader:
             for key in self.last_reference:
                 self.last_reference[key] = np.asarray(self.last_reference[key])[order]
 
+            # R180: Techlog 图版需要跨帧 GR/张力/井斜/速度/井径辅助道。
+            # 只插值到核磁采样深度，不改变谱数据或处理成果。
+            aux_names = ('GR_EDTC', 'ECGR_EDTC', 'TENS', 'CS', 'CVEL',
+                         'INCL', 'SDEV', 'DEVI', 'HDAR', 'BS', 'CALI')
+            aux = {}
+            for logical in files:
+                for fp in logical.frames:
+                    if fp is target:
+                        continue
+                    chans = {str(getattr(c, 'name', '')).upper(): c for c in fp.channels}
+                    dep_ch = next((chans[k] for k in ('TDEP', 'DEPT', 'DEPTH', 'MD')
+                                   if k in chans), None)
+                    if dep_ch is None:
+                        continue
+                    try:
+                        dd = np.asarray(dep_ch.curves(), dtype=float).ravel()
+                        du = str(getattr(dep_ch, 'units', '') or '').upper()
+                        if 'IN' in du:
+                            dd *= (0.1 * 0.0254 if '0.1' in du else 0.0254)
+                        elif 'FT' in du or 'FOOT' in du:
+                            dd *= 0.3048
+                        good_d = np.isfinite(dd)
+                        if good_d.sum() < 2:
+                            continue
+                        sort = np.argsort(dd[good_d])
+                        dd = dd[good_d][sort]
+                        if np.any(np.diff(dd) <= 0):
+                            continue
+                        for name in aux_names:
+                            ch = chans.get(name)
+                            if ch is None:
+                                continue
+                            vv = np.asarray(ch.curves(), dtype=float).ravel()
+                            if vv.size != good_d.sum():
+                                continue
+                            vv = vv[good_d][sort].copy()
+                            vv[~np.isfinite(vv) | (vv <= -900) | (vv >= 9999)] = np.nan
+                            good = np.isfinite(vv)
+                            if good.sum() < 2:
+                                continue
+                            if name not in aux or good.sum() > aux[name][0].sum():
+                                aux[name] = (good, dd[good], vv[good])
+                    except Exception as exc:
+                        logger.warning('核磁辅助帧 %s 读取失败：%s', getattr(fp, 'name', '?'), exc)
+            for name, (good, dd, vv) in aux.items():
+                vals = np.interp(depth, dd, vv)
+                if name in ('CS', 'CVEL'):
+                    vals *= 0.3048 / 60.0  # ft/h -> m/min
+                self.last_reference['aux_' + name.lower()] = vals
+
             well_name = os.path.basename(str(file_path)).split(' ')[0]
             _say('R167 DLIS 核磁读取：%d 点 × %d bins，深度 %.2f-%.2f m，参考曲线 %s'
                  % (len(depth), len(bins), depth[0], depth[-1],
@@ -1364,14 +1414,16 @@ class NMRProcessor:
             # 7.6 绘制渗透率随深度变化图
             
             # 7.7 绘制100-1000区间孔隙度随深度变化图
-            self.visualizer.visualize_all(
+            nmr_images = self.visualizer.visualize_all(
                 depth, t2_centers, t2_spectra, well_name,
                 t1_values=T1_values, d_values=D_values, t2_values=T2_values,
                 interval_porosities=interval_porosities, porosity=porosity,
                 clay_bound=clay_bound_fluid, bvi=capillary_bound_fluid,
                 ffi=free_fluid, permeability_sdr=permeability_sdr,
                 permeability_coates=permeability_coates,
-                pore_throat=pore_throat_um, t2_cutoff=cutoff_ms)
+                pore_throat=pore_throat_um, t2_cutoff=cutoff_ms,
+                reference_curves=refs,
+                auxiliary_curves={k[4:]: v for k, v in refs.items() if k.startswith('aux_')})
             
             # 保存处理结果到CSV文件
             import pandas as pd
@@ -1436,6 +1488,8 @@ class NMRProcessor:
                 'sdr_coefficient': sdr_coefficient,
                 'sdr_coefficient_calibrated_by_ksdr': bool(calibrated),
                 'cutoff_source': 'tool T2CUTOFF' if isinstance(cutoff_used, np.ndarray) else 'config',
+                't2_cutoff_used_ms': ([float(np.nanmin(cutoff_used)), float(np.nanmax(cutoff_used))]
+                                      if isinstance(cutoff_used, np.ndarray) else float(cutoff_used)),
                 'porosity_source': 'tool MRP/CMRP' if ref_por is not None else 'spectrum normalized',
                 'reference_curves': sorted(refs.keys()),
                 't2_centers_source': ('tool T2_DISTRIBUTION_V' if getattr(self.data_loader, 'last_spectrum_trusted', True)
@@ -1478,6 +1532,15 @@ class NMRProcessor:
                                  'ms', 'T2 截止值（%s）' % report['cutoff_source']),
                     'PORETHROAT': (pore_throat_um, 'um', '孔喉半径估计'),
                 }
+                for _key, _name, _unit in (
+                        ('aux_gr_edtc', 'GR_EDTC', 'gAPI'),
+                        ('aux_tens', 'TENS', 'lbf'),
+                        ('aux_incl', 'INCL', 'deg'),
+                        ('aux_cs', 'CS', 'm/min'),
+                        ('aux_hdar', 'HDAR', 'in')):
+                    if _key in refs and len(refs[_key]) == len(depth):
+                        las_curves[_name] = (np.asarray(refs[_key], dtype=float),
+                                             _unit, '跨帧辅助道')
                 interval_labels = ['0.3-1ms', '1-10ms', '10-33ms', '33-100ms',
                                    '100-300ms', '300-1000ms', '1000-3000ms']
                 for i, label in enumerate(interval_labels):
@@ -1514,8 +1577,10 @@ class NMRProcessor:
                     '%s 核磁共振处理报告' % well_name, sec)
                 report['las'] = las_path
                 report['report_md'] = md_path
+                with open(report_path, 'w', encoding='utf-8') as fh:
+                    json.dump(report, fh, ensure_ascii=False, indent=2)
                 report['deliverable'] = deliverable_summary(
-                    nmr_dir, [], [las_path, csv_path], md_path)
+                    nmr_dir, nmr_images, [las_path, csv_path], md_path)
                 logger.info('核磁提交包完成：LAS %d 曲线 + 报告 %s', len(written), md_path)
             except Exception as exc:
                 logger.warning('核磁提交包生成失败：%s', exc)
