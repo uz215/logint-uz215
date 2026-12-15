@@ -246,6 +246,22 @@ class AcousticImagingProcessor:
             'fluid_velocity_mps': None,
         }
 
+    @staticmethod
+    def _drop_dead(a, signed=False):
+        """R181: 剔除声成像负哨兵/死值（-999.25/-9999 等）→ NaN。
+
+        幅度、传播时间、半径物理上非负，负值必为仪器死值；方位允许负值
+        （-180~180），仅剔除 < -900 的哨兵。负离群不剔除会把动态归一化
+        拉偏，整幅成像图饱和成单色。
+        """
+        if a is None:
+            return None
+        x = np.asarray(a, dtype=float).copy()
+        thr = -900.0 if signed else 0.0
+        with np.errstate(invalid='ignore'):
+            x[(~np.isfinite(x)) | (x < thr)] = np.nan
+        return x
+
     def load_data(self, file_path):
         file_path = Path(file_path)
         ext = file_path.suffix.lower()
@@ -255,8 +271,9 @@ class AcousticImagingProcessor:
             try:
                 df, extras = _read_usit_dlis(file_path)
                 self._fullbore = True
-                self._radius = extras.get('radius')
-                self._orientation = extras.get('orientation', {})
+                self._radius = self._drop_dead(extras.get('radius'))
+                self._orientation = {k: self._drop_dead(v, signed=True)
+                                     for k, v in extras.get('orientation', {}).items()}
                 self._fluid_velocity = extras.get('fluid_velocity_mps')
             except ValueError:
                 df = _read_dlis(file_path)
@@ -279,6 +296,9 @@ class AcousticImagingProcessor:
                              '请使用 UBI_AMP_* / UBI_TT_* 命名' % (len(amp_cols), len(tt_cols)))
         amp = df[amp_cols].apply(pd.to_numeric, errors='coerce').values
         tt = df[tt_cols].apply(pd.to_numeric, errors='coerce').values
+        # R181: 哨兵死值统一置 NaN（CAST-V -999.25 等），避免归一化饱和成单色。
+        amp = self._drop_dead(amp)
+        tt = self._drop_dead(tt)
         order = np.argsort(depth)
         return depth[order], amp[order], tt[order]
 
@@ -430,6 +450,25 @@ class AcousticImagingProcessor:
             well_name=well, output_dir=str(self.output_dir))
         if img_path:
             images.append(img_path)
+        # R181: Techlog 风格声成像单张长图（1:40、N-E-S-W、幅度/传播时间
+        # 动态彩色展开 + 辅助道），与电成像/核磁/声波成果图同口径对比。
+        aux_acoustic = {
+            'CALIPER': caliper, 'DIP': dip, 'DIP_AZ': dip_az,
+            'BREAKOUT_AZ': baz, 'FRAC_DENSITY': density,
+        }
+        for _gk in ('GR', 'GR_EDTC', 'ECGR', 'ECGR_EDTC'):
+            _gv = np.asarray(ori.get(_gk), dtype=float)
+            if _gv.size == len(depth) and np.isfinite(_gv).any():
+                aux_acoustic['GR'] = _gv
+                break
+        try:
+            tech_path = logvis.visualize_acoustic_techlog(
+                amp_n, tt_n, depth, auxiliary_curves=aux_acoustic,
+                well_name=well, output_dir=str(self.output_dir))
+            if tech_path:
+                images.append(tech_path)
+        except Exception as exc:
+            logger.warning('声成像 Techlog 长图生成失败：%s', exc)
         # R172: 倾角矢量（tadpole）+ 崩落方位道 + 井眼横截面
         try:
             tp = logvis.visualize_tadpole(depth, dip, dip_az, quality=dip_q,

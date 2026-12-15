@@ -888,6 +888,51 @@ def test_techlog_nmr_sonic_style():
               sorted(refs))
 
 
+def test_acoustic_techlog_style():
+    """R181: 声成像 Techlog 风格单张长图——1:40、彩色双成像道、N-E-S-W 与辅助道。"""
+    import tempfile
+    from PIL import Image
+    import logvis
+    from acoustic_imaging import AcousticImagingProcessor
+    # R181: 负哨兵死值（-999.25）必须剔除，否则动态归一化饱和成单色图。
+    _proc = AcousticImagingProcessor()
+    _arr = np.array([[10.0, -999.25, 20.0], [-999.25, 30.0, -9999.0]])
+    _clean = _proc._drop_dead(_arr)
+    check('声成像负哨兵死值置NaN',
+          np.isnan(_clean[0, 1]) and np.isnan(_clean[1, 0])
+          and np.isnan(_clean[1, 2]) and _clean[0, 0] == 10.0,
+          _clean.tolist())
+    _signed = _proc._drop_dead(np.array([45.0, -30.0, -999.25]), signed=True)
+    check('声成像方位负值保留但哨兵剔除',
+          _signed[0] == 45.0 and _signed[1] == -30.0 and np.isnan(_signed[2]),
+          _signed.tolist())
+    rng = np.random.default_rng(181)
+    depth = np.linspace(6390.0, 6400.0, 200)  # 10 m
+    amp = rng.random((200, 180))
+    tt = rng.random((200, 180))
+    with tempfile.TemporaryDirectory() as td:
+        p = logvis.visualize_acoustic_techlog(
+            amp, tt, depth,
+            auxiliary_curves={'CALIPER': np.full(200, 216.0),
+                              'DIP': rng.random(200) * 30,
+                              'GR': rng.random(200) * 120},
+            well_name='TEST-CAST', output_dir=td)
+        check('声成像 Techlog 长图文件存在', bool(p) and os.path.isfile(p), p)
+        if p:
+            with Image.open(p) as im:
+                expected = (10.0 / 40.0 * 1000.0 / 25.4 + 1.5) * 160
+                check('声成像长图保持1:40物理高度与DPI',
+                      abs(im.height - expected) <= 1
+                      and abs(im.info.get('dpi', (0, 0))[0] - 160) <= 1,
+                      {'height': im.height, 'expected': expected,
+                       'dpi': im.info.get('dpi')})
+            with open(p, 'rb') as fh:
+                head = fh.read(4096)
+            check('声成像长图未分页且为彩色PNG',
+                  b'PNG' in head[:16] and im.width > 800,
+                  {'width': im.width})
+
+
 def main():
     for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
                test_nmr_models, test_nmr_workflow, test_nmr_real_las_reference,
@@ -901,7 +946,8 @@ def main():
                test_imaging_static_dynamic_polar,
                test_imaging_pad_composition,
                test_imaging_techlog_style,
-               test_techlog_nmr_sonic_style):
+               test_techlog_nmr_sonic_style,
+               test_acoustic_techlog_style):
         print('\n==', fn.__name__, '==')
         try:
             fn()

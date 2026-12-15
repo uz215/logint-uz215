@@ -872,11 +872,15 @@ def run_acoustic(path, out_root, params):
     res = AcousticImagingProcessor(cfg).run_workflow(str(path))
     if not res:
         raise RuntimeError('声成像工作流返回空结果（详见日志）')
+    # R181: 声成像成果图清单/报告/LAS 一并上送，顶层交付与电成像/核磁同口径；
+    # 新图（Techlog 单张长图）由 acoustic_imaging 追加进 res['images']。
     return {'well': res['well'], 'rows': res['rows'],
             'dips': int(np.isfinite(np.asarray(res['dip'])).sum()),
             'breakouts': int(np.asarray(res['breakout_flag']).sum()),
             'caliper_source': res['caliper_source'], 'csv': res['csv'],
-            'image': res['image'], 'out_dir': str(inst_dir)}
+            'image': res['image'], 'out_dir': str(inst_dir),
+            'images': res.get('images', []), 'report': res.get('report'),
+            'las': res.get('las')}
 
 
 def run_imaging(path, out_root, params, det=None):

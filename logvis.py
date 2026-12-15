@@ -18667,3 +18667,92 @@ def visualize_borehole_sections(radius_2d, depth, bit_diameter_mm=None,
     fig.tight_layout(rect=(0, 0, 1, 0.94))
     out = os.path.join(_proc_dir(output_dir), '%s_borehole_sections.png' % well_name)
     return _proc_save(fig, out, dpi)
+
+
+
+def visualize_acoustic_techlog(amplitude_image, traveltime_image, depth,
+                               auxiliary_curves=None, well_name='UBI',
+                               output_dir='output', depth_scale=40.0, dpi=160):
+    """R181: Techlog 风格声成像单张长图（1:40、A4 宽、不分页）。
+
+    幅度与传播时间动态彩色井眼展开图（0–360 真北方位、N-E-S-W）、真实深度
+    网格、辅助曲线道（井径/倾角/倾角方位/崩落方位/裂缝密度/自然伽马）。
+    图幅纵向按 depth_scale 物理比例输出：1 m 井深=25 mm 图面（1:40）；保存
+    时不得用 bbox_inches='tight' 裁切，否则比例失真。静/动态对照仍由
+    visualize_imaging_static_dynamic 单独产出，本图是与 Techlog 对比的主成果图。
+    """
+    a = np.asarray(amplitude_image, dtype=float)
+    t = np.asarray(traveltime_image, dtype=float)
+    d = np.asarray(depth, dtype=float)
+    if a.ndim != 2 or t.ndim != 2 or a.shape[0] != t.shape[0] \
+            or d.size != a.shape[0] or d.size < 3:
+        return None
+    if not np.all(np.diff(d) > 0):
+        order = np.argsort(d)
+        d, a, t = d[order], a[order], t[order]
+    _proc_setup()
+    aux = auxiliary_curves or {}
+    span = float(d[-1] - d[0])
+    plot_h = span * 1000.0 / float(depth_scale) / 25.4
+    margin = 1.5
+    fig_h = plot_h + margin
+    fig_w = 8.27  # A4 宽度；不分页，横向仅作展开显示
+    fig = plt.figure(figsize=(fig_w, fig_h))
+    bottom = 0.75 / fig_h
+    height = plot_h / fig_h
+    step = 5.0 if span > 25 else 1.0
+    ticks = np.arange(np.floor(d[0] / step) * step, d[-1] + step * 0.5, step)
+
+    ax_a = fig.add_axes((0.075, bottom, 0.25, height))
+    ax_t = fig.add_axes((0.355, bottom, 0.25, height))
+    for ax, arr, title in ((ax_a, a, 'Amplitude (dynamic)'),
+                           (ax_t, t, 'Travel Time (dynamic)')):
+        ax.imshow(arr, aspect='auto', cmap='turbo', vmin=0, vmax=1,
+                  extent=(0.0, 360.0, float(d[-1]), float(d[0])),
+                  interpolation='antialiased')
+        ax.set_xlim(0, 360)
+        ax.set_xticks([0, 90, 180, 270, 360], ['N', 'E', 'S', 'W', 'N'])
+        ax.xaxis.tick_top()
+        ax.set_title(title, fontsize=7, pad=24)
+        ax.set_yticks(ticks)
+        ax.grid(which='major', color='#777777', linewidth=0.35, alpha=0.65)
+        ax.tick_params(axis='both', labelsize=6)
+        for side in ('top', 'right'):
+            ax.spines[side].set_visible(False)
+    ax_a.set_ylabel('Measured Depth (m)')
+    ax_t.tick_params(axis='y', left=False, labelleft=False)
+
+    specs = [('CALIPER', 'CALI (mm)'), ('DIP', 'DIP (deg)'),
+             ('DIP_AZ', 'DIP AZ (deg)'), ('BREAKOUT_AZ', 'BO AZ (deg)'),
+             ('FRAC_DENSITY', 'FRAC (1/m)'), ('GR', 'GR (API)')]
+    start, width, gap = 0.645, 0.050, 0.008
+    drawn = 0
+    for key, label in specs:
+        vals = np.asarray(aux.get(key), dtype=float)
+        if vals.size != d.size or not np.isfinite(vals).any():
+            continue
+        ax = fig.add_axes((start + drawn * (width + gap), bottom, width, height),
+                          sharey=ax_a)
+        good = np.isfinite(vals)
+        ax.plot(vals[good], d[good], color='#7a2f1c', linewidth=0.45)
+        ax.set_title(label, fontsize=6.5, pad=4)
+        ax.tick_params(axis='both', labelsize=5)
+        ax.grid(True, color='#dddddd', linewidth=0.2)
+        ax.tick_params(axis='y', left=False, labelleft=False)
+        drawn += 1
+
+    fig.text(0.5, 1.0 - 0.22 / fig_h,
+             '%s  |  Acoustic Borehole Image  |  Index Scale: 1:%g' %
+             (well_name, float(depth_scale)),
+             ha='center', va='center', fontsize=10, fontweight='bold')
+    fig.text(0.5, 0.012,
+             '纵向比例 1:%g（100%% 打印/显示）｜井段 %.2f–%.2f m｜'
+             '图面井深 %.1f mm｜不分页' %
+             (float(depth_scale), float(d[0]), float(d[-1]), plot_h * 25.4),
+             ha='center', va='bottom', fontsize=8)
+    viz = os.path.join(_proc_dir(output_dir), 'visualization')
+    os.makedirs(viz, exist_ok=True)
+    out = os.path.join(viz, '%s_acoustic_techlog.png' % well_name)
+    fig.savefig(out, dpi=_proc_dpi(dpi), facecolor='white')
+    plt.close(fig)
+    return os.path.abspath(out)
