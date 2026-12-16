@@ -17524,6 +17524,9 @@ def visualize_nmr_spectrum(depth, t2_centers, t2_spectra, well_name='NMR',
         ax1.set_xlim(float(np.min(c)), float(np.max(c)))
         ax1.set_xlabel('T2 弛豫时间 (ms)')
         ax1.set_title('%s - T2 谱随深度分布' % well_name)
+        ax1.text(0.02, 0.96, 'T2 bin: 工具原始 T2_DIST（非反演）',
+                 transform=ax1.transAxes, va='top', ha='left', fontsize=7,
+                 color='0.25', bbox=dict(fc='white', ec='none', alpha=0.7))
         _proc_depth_axis(ax1, d)
         fig.colorbar(pc, ax=ax1, label='信号幅度 (a.u.)')
 

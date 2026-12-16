@@ -487,9 +487,14 @@ def test_pipeline_nmr_end_to_end():
                   and os.path.isfile(delivery['report']),
                   {'images': len(delivery.get('processing_images') or []),
                    'report': delivery.get('report')})
-            check('核磁 Techlog 长图排在第一张',
-                  bool(charts) and 'techlog' in os.path.basename(charts[0]).lower(),
+            # R182: 按用户新口径，独立 T2 谱图排第一张（此前是 techlog），
+            # 避免只看到 techlog 就误以为"没有谱图"。
+            check('核磁 T2 谱图排在第一张',
+                  bool(charts) and 't2_spectra_depth' in os.path.basename(charts[0]).lower(),
                   charts[:1])
+            check('核磁 techlog 图仍在成果清单内',
+                  any('techlog' in os.path.basename(c).lower() for c in charts),
+                  [os.path.basename(c) for c in charts if 'techlog' in os.path.basename(c).lower()])
             ip.write_pipeline_report([e], td)
             check('流水线报告落盘', os.path.isfile(os.path.join(td, 'pipeline_report.md')))
         finally:

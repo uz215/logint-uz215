@@ -844,8 +844,12 @@ def run_nmr(path, out_root, params):
     rep_data = {}
     if rep and Path(rep).exists():
         rep_data = json.loads(Path(rep).read_text(encoding='utf-8'))
-    charts = sorted((str(p) for p in inst_dir.glob('*.png')),
-                    key=lambda p: ('techlog' not in p.lower(), p))
+    # R182: 全井 T2 谱图排首位——核磁成果第一张就是独立、来源清楚的 T2 谱；
+    # 其后依次 techlog 长图、其它解释图版。避免只看到一张 techlog 而误以为"没有谱图"。
+    _chart_rank = lambda p: (
+        0 if 't2_spectra_depth' in p.lower() else
+        1 if 'techlog' in p.lower() else 2, p)
+    charts = sorted((str(p) for p in inst_dir.glob('*.png')), key=_chart_rank)
     summary = {
         'well': res['well_name'], 'rows': int(len(res['depth'])),
         't2_bins': int(len(res['t2_centers'])),
