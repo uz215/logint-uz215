@@ -18759,3 +18759,112 @@ def visualize_acoustic_techlog(amplitude_image, traveltime_image, depth,
     fig.savefig(out, dpi=_proc_dpi(dpi), facecolor='white')
     plt.close(fig)
     return os.path.abspath(out)
+
+
+# -*- coding: utf-8 -*-
+"""R183 独立函数源码：电成像裂缝自动标注图（供精确 blob 暂存 logvis.py）。"""
+
+
+# -*- coding: utf-8 -*-
+"""R183 独立函数源码：电成像裂缝自动标注图（供精确 blob 暂存 logvis.py）。"""
+
+
+# -*- coding: utf-8 -*-
+"""R183 独立函数源码：电成像裂缝自动标注图（供精确 blob 暂存 logvis.py）。"""
+
+
+def visualize_fmi_fracture_marked(image_static, feature_depth, fracture_boxes,
+                                  fracture_count, depth=None, well_name='FMI',
+                                  output_dir='output', depth_scale=40.0, dpi=160):
+    """R183: 静态归一化成像图上自动标注识别到的裂缝（红色轮廓/色块）。
+
+    image_static: (n_depth, n_az) 静态归一化图。
+    feature_depth: 抽稀深度轴（与 fracture_boxes 逐行对应）。
+    fracture_boxes: 每个抽稀深度的裂缝 bbox 列表 [(minr,minc,maxr,maxc), ...]；
+                    minc/maxc 为井周方位列，直接映射成像图列。
+    fracture_count: 每个抽稀深度的裂缝数。
+    """
+    import numpy as np
+    import matplotlib
+    import matplotlib.pyplot as plt
+    img = np.asarray(image_static, dtype=float) if image_static is not None else None
+    if img is None or img.ndim != 2 or img.size == 0:
+        return None
+    # R183: 静态图用 turbo 彩色显示（静/动态均彩色），死值中灰
+    finite = np.isfinite(img)
+    vmin = float(np.nanmin(img[finite])) if finite.any() else 0.0
+    vmax = float(np.nanmax(img[finite])) if finite.any() else 1.0
+    rgba = plt.get_cmap('turbo')(np.clip((img - vmin) / max(vmax - vmin, 1e-12), 0, 1))
+    rgba[~finite] = [0.5, 0.5, 0.5, 1.0]
+    marked = (rgba[:, :, :3] * 255).astype(np.uint8)
+    fd = np.asarray(feature_depth, dtype=float)
+    boxes = fracture_boxes or []
+    cnt = np.asarray(fracture_count, dtype=float) if fracture_count is not None else np.zeros(len(fd))
+    if fd.size == 0 or len(boxes) != fd.size:
+        return None
+    _proc_setup()
+    n_dep, n_az = img.shape
+
+    # 深度轴：优先用完整 depth（成像图行），否则用抽稀深度
+    d = np.asarray(depth, dtype=float) if depth is not None and len(depth) == n_dep else fd
+    if d.size < 2:
+        return None
+
+    # 在静态图上叠加裂缝：R183 的 bbox 直接是 2D 图坐标
+    # (深度行 minr/maxr, 井周列 minc/maxc)，按连通域逐段描红。
+    red = np.array([255, 0, 0], dtype=np.uint8)
+    drawn = 0
+    seen = set()
+    for row_boxes in boxes:
+        for b in row_boxes:
+            key = tuple(int(x) for x in b)
+            if key in seen:
+                continue  # 同一裂缝域在多行重复出现，只画一次
+            seen.add(key)
+            minr, minc, maxr, maxc = key
+            r0, r1 = max(0, minr), min(n_dep, maxr)
+            c0, c1 = max(0, minc), min(n_az, maxc)
+            if r1 <= r0 or c1 <= c0:
+                continue
+            # 填充整个裂缝域为红色（低阻细长带）
+            marked[r0:r1, c0:c1] = red
+            drawn += 1
+
+    # 1:40 物理图幅，不分页
+    fig_w = 7.5
+    span = float(d[-1] - d[0]) if d[-1] > d[0] else 1.0
+    plot_h = (span * 1000.0 / depth_scale) / 25.4
+    fig_h = plot_h + 1.5
+    fig = plt.figure(figsize=(fig_w, fig_h))
+    bottom = 0.75 / fig_h
+    height = plot_h / fig_h
+    ax = fig.add_axes((0.13, bottom, 0.66, height))
+    ax.imshow(marked, aspect='auto', extent=(0.0, float(n_az), float(d[-1]), float(d[0])))
+    ax.set_ylabel('深度 (m)')
+    ax.set_xlabel('井周方位（展开）')
+    ax.set_title('%s - 裂缝自动识别标注（静态图 + 红色裂缝）' % well_name)
+    ax.grid(False)
+
+    # 右侧裂缝计数道
+    ax2 = fig.add_axes((0.80, bottom, 0.11, height), sharey=ax)
+    ax2.plot(cnt, fd, color='#c00000', lw=0.7)
+    ax2.set_title('裂缝数', fontsize=8)
+    ax2.set_xlabel('计数', fontsize=7)
+    ax2.grid(True, color='#dddddd', lw=0.2)
+    ax2.tick_params(labelsize=6)
+    ax2.set_ylim(ax.get_ylim())
+
+    fig.text(0.5, 1.0 - 0.22 / fig_h,
+             'FMI 自动裂缝识别标注  |  1:%d  |  裂缝点 %d' % (int(depth_scale), int(np.sum(cnt > 0))),
+             ha='center', va='center', fontsize=9, fontweight='bold')
+    fig.text(0.5, 0.012,
+             '红色=自动识别裂缝（静态归一化底图）｜井段 %.2f–%.2f m｜不分页' % (d[0], d[-1]),
+             ha='center', va='bottom', fontsize=8)
+    viz = os.path.join(_proc_dir(output_dir), 'visualization')
+    os.makedirs(viz, exist_ok=True)
+    out = os.path.join(viz, 'fmi_fracture_marked.png')
+    try:
+        fig.savefig(out, dpi=_proc_dpi(dpi), facecolor='white')
+        return os.path.abspath(out)
+    finally:
+        plt.close(fig)

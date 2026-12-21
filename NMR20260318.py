@@ -76,7 +76,45 @@ class DataLoader:
     def __init__(self):
         """初始化数据加载器"""
         pass
-    
+
+    @staticmethod
+    def _resample_spectrum(spec, bins, n_target):
+        """R183: 按对数 T2 轴把谱重采样到 n_target 个 bin，分箱积分守恒。
+
+        新 bin 中心按 logspace 生成；每个新 bin 的能量 = 落入该 bin 区间的
+        原谱能量按重叠宽度加权分配，保证总孔隙度（谱积分）不变。
+        """
+        import numpy as np
+        spec = np.asarray(spec, dtype=float)
+        bins = np.asarray(bins, dtype=float)
+        n_target = int(n_target)
+        if spec.size == 0 or bins.size == 0 or n_target <= 0:
+            return spec, bins
+        old_c = np.asarray(bins, dtype=float)
+        lo, hi = float(np.min(old_c)), float(np.max(old_c))
+        if hi <= lo:
+            return spec, bins
+        # 由原 bin 中心反推边界（几何中点）
+        log_c = np.log(old_c)
+        edges = np.exp(np.r_[log_c[0] - (log_c[1] - log_c[0]) / 2.0,
+                             (log_c[:-1] + log_c[1:]) / 2.0,
+                             log_c[-1] + (log_c[-1] - log_c[-2]) / 2.0])
+        new_c = np.geomspace(lo, hi, n_target)
+        new_edges = np.exp(np.r_[np.log(lo) - (np.log(new_c[1]) - np.log(lo)) / 2.0,
+                                 (np.log(new_c[:-1]) + np.log(new_c[1:])) / 2.0,
+                                 np.log(hi) + (np.log(hi) - np.log(new_c[-2])) / 2.0])
+        # 重叠矩阵：old bin i 对 new bin j 的贡献权重（按 log 宽度）
+        w = np.zeros((len(old_c), n_target), dtype=float)
+        old_w = np.diff(edges)
+        for i in range(len(old_c)):
+            l, r = edges[i], edges[i + 1]
+            ov_l = np.maximum(l, new_edges[:-1])
+            ov_r = np.minimum(r, new_edges[1:])
+            ov = np.maximum(ov_r - ov_l, 0.0)
+            w[i] = ov / old_w[i] if old_w[i] > 0 else 0.0
+        new_spec = spec @ w
+        return new_spec, new_c
+
     def load_data(self, file_path):
         """加载测井数据"""
         try:
@@ -285,6 +323,16 @@ class DataLoader:
                 self.last_spectrum_trusted = False
                 _say('R169 bin 中心缺失，使用近似 geomspace（不标定 SDR）')
             bins = np.asarray(bins, dtype=float)
+
+            # R183: 谱数可调——工具 T2_DIST 通常为 64 bin；若配置 echo_t2_bins
+            # 指定不同谱数，按对数 T2 轴重采样（分箱积分守恒），使谱图/区间孔隙度
+            # 口径随参数一致变化。仅在谱数为工具原始值时跳过，保证默认口径不变。
+            _want_bins = int(cfg.get('echo_t2_bins', 0) or 0)
+            if _want_bins > 0 and spec.shape[1] > 0 and _want_bins != spec.shape[1]:
+                _src_bins = spec.shape[1]
+                spec, bins = self._resample_spectrum(spec, bins, _want_bins)
+                _say('R183 谱数重采样：%d -> %d bins' % (_src_bins, spec.shape[1]))
+                self.last_inversion_info['resampled_bins'] = _want_bins
 
             mask = np.isfinite(depth)
             for key, names in (

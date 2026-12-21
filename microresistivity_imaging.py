@@ -255,6 +255,9 @@ class MicroresistivityImagingProcessor:
             'vug_area_threshold': 200,  # 溶孔面积阈值
             'vug_elongation_threshold': 0.5,  # 溶孔细长度阈值
             'fracture_elongation_threshold': 0.7,  # 裂缝细长度阈值
+            'fracture_abs_threshold': 0.20,  # R183: 2D 裂缝低阻绝对阈值（动态图 0-1）
+            'fracture_max_width': 8,  # R183: 裂缝最大井周宽度（列），排除连片层理
+            'fracture_vertical_kernel': 5,  # R183: 纵向闭运算核（连接断续裂缝）
             # R150: Techlog 式成像处理参数
             'num_pads': 8, 'pad_gap': 0, 'borehole_diameter': 0.216,
             'image_normalization': 'dynamic', 'dynamic_window': 80,
@@ -782,7 +785,64 @@ class MicroresistivityImagingProcessor:
         }
         
         return result
-    
+
+    def _detect_fractures_2d(self, image, depth):
+        """R183: 在深度×井周方位 2D 成像图上识别裂缝（正确坐标系）。
+
+        原 identify_features 把单深度 1D reshape 成 (pad,az)，bbox 覆盖整幅，
+        裂缝恒为1、不可用。本方法在完整 2D 图上做逐行自适应阈值 + 形态学，
+        只保留细长连通域（长宽比>3，长度>=min_fracture_length）作为裂缝。
+
+        返回 (count_by_depth, boxes_by_depth)，boxes 为 (minr,minc,maxr,maxc)
+        直接是 2D 图的 (深度行, 井周列)，可用于成像图标注。
+        """
+        from skimage import filters as _filters, measure as _measure, morphology as _morph
+        from scipy import ndimage as _ndi
+        img = np.asarray(image, dtype=float)
+        d = np.asarray(depth, dtype=float)
+        n_dep, n_az = img.shape
+        cnt = np.zeros(n_dep, dtype=int)
+        boxes = [[] for _ in range(n_dep)]
+        if n_dep == 0 or n_az == 0:
+            return cnt, boxes
+        finite = np.isfinite(img)
+        if finite.sum() == 0:
+            return cnt, boxes
+        # 归一化到 0-1（死值置中值）
+        med = float(np.nanmedian(img[finite]))
+        work = np.where(finite, img, med)
+        lo, hi = float(np.nanmin(work)), float(np.nanmax(work))
+        if hi > lo:
+            work = (work - lo) / (hi - lo)
+        else:
+            work = np.zeros_like(work)
+        # R183b: 全局绝对低阻阈值（不用逐行分位——逐行分位每行强制产生低阻点，
+        # 闭运算后连成全井细长带，裂缝铺满全井）。默认动态图 0.25 以下为裂缝候选。
+        thr = float(self.config.get('fracture_abs_threshold', 0.25))
+        binary = work < thr
+        # 纵向闭运算连接断续裂缝
+        vlen = max(3, int(self.config.get('fracture_vertical_kernel', 5)))
+        kernel = np.ones((vlen, 1), dtype=bool)
+        binary = _ndi.binary_closing(binary, structure=kernel)
+        binary = _morph.remove_small_objects(binary,
+                                             min_size=int(self.config.get('min_fracture_pixels', 30)))
+        labels = _measure.label(binary)
+        min_len = int(self.config.get('min_fracture_length', 10))
+        max_w = max(4, int(self.config.get('fracture_max_width', 8)))
+        n_frac = 0
+        for region in _measure.regionprops(labels):
+            minr, minc, maxr, maxc = [int(x) for x in region.bbox]
+            h, w = maxr - minr, maxc - minc
+            ar = max(h, w) / max(min(h, w), 1)
+            # 裂缝：沿深度延伸的细长低阻带，且宽度受限（排除连片低阻层理）
+            if h >= min_len and ar >= 5.0 and w <= max_w:
+                n_frac += 1
+                for r in range(minr, maxr):
+                    cnt[r] += 1
+                    boxes[r].append((minr, minc, maxr, maxc))
+        logger.info('R183 2D 裂缝识别：%d 个深度有裂缝，共 %d 裂缝段',
+                    int(np.sum(cnt > 0)), int(cnt.sum()))
+        return cnt, boxes
 
     def compute_advanced_features(self):
         """R150: 全井眼静/动态归一化图像 + 层面/裂缝倾角 + 井壁崩落。"""
@@ -908,6 +968,8 @@ class MicroresistivityImagingProcessor:
             porosity_values = []
             pore_counts = []
             fracture_counts = []
+            # R183: 保存每个抽稀深度的裂缝连通域 bbox，供成像图裂缝标注使用。
+            fracture_boxes = []
 
             # R168: 实测成像可达 10 万+ 深度点，逐点 skimage 识别过重；
             # 超过上限时按等间隔抽稀（特征统计），归一化图像/倾角/崩落仍全井计算。
@@ -916,6 +978,13 @@ class MicroresistivityImagingProcessor:
             stride = max(1, int(np.ceil(n / max_rows))) if n > max_rows else 1
             if stride > 1:
                 logger.info("特征识别按 1/%d 抽稀：%d -> %d 点", stride, n, int(np.ceil(n / stride)))
+
+            # R183: 裂缝识别改用 2D 成像图（深度×井周），修正原 identify_features
+            # 把 1D 行 reshape 成 pad×az 导致 bbox 覆盖整幅、裂缝恒为1的缺陷。
+            static_img = self.results.get('image_static')
+            if static_img is None:
+                static_img = self.results.get('image')
+            frac_cnt_2d, frac_boxes_2d = self._detect_fractures_2d(static_img, depths)
 
             for i in range(0, n, stride):
                 depth = depths[i]
@@ -926,11 +995,12 @@ class MicroresistivityImagingProcessor:
                 if result:
                     porosity_values.append(result['porosity'])
                     pore_counts.append(len(result['pores']))
-                    fracture_counts.append(len(result['fractures']))
                 else:
                     porosity_values.append(0)
                     pore_counts.append(0)
-                    fracture_counts.append(0)
+                # R183: 裂缝来自 2D 识别（正确坐标系）
+                fracture_counts.append(int(frac_cnt_2d[i]))
+                fracture_boxes.append(frac_boxes_2d[i])
 
             # 保存结果
             depths_out = depths[::stride] if stride > 1 else depths
@@ -939,7 +1009,11 @@ class MicroresistivityImagingProcessor:
             self.results['porosity'] = np.array(porosity_values)
             self.results['pore_count'] = np.array(pore_counts)
             self.results['fracture_count'] = np.array(fracture_counts)
-            
+            self.results['fracture_boxes'] = fracture_boxes  # R183: 2D bbox
+            self.results['fracture_count_2d'] = frac_cnt_2d    # R183: 全井逐点裂缝数
+            self.results['fracture_boxes_2d'] = frac_boxes_2d  # R183: 全井逐点 bbox
+            self.results['feature_depth'] = depths_out.copy()
+
             # 保存到CSV文件
             results_df = pd.DataFrame({
                 'MD': depths_out,
@@ -984,6 +1058,25 @@ class MicroresistivityImagingProcessor:
         made = logvis.visualize_fmi_results(
             self.results, str(self.output_dir), samples=samples,
             color_img=self.results.get('color_img'))
+        # R183: 成像图上自动标注裂缝——静态归一化图上叠加抽稀深度识别到的
+        # 裂缝连通域轮廓，红色标注，供裂缝识别与人工核查。
+        if (self.results.get('fracture_boxes_2d') is not None
+                and self.results.get('image_static') is not None):
+            try:
+                # R183: 用全井 2D 识别结果（逐深度 bbox），而非抽稀近似
+                all_dep = self.processed_data.get('depth') if self.processed_data else None
+                marked = logvis.visualize_fmi_fracture_marked(
+                    self.results.get('image_static'),
+                    all_dep if all_dep is not None else self.results.get('feature_depth'),
+                    self.results.get('fracture_boxes_2d'),
+                    self.results.get('fracture_count_2d'),
+                    depth=all_dep if all_dep is not None else self.results.get('depth'),
+                    well_name=self.config.get('well_name', 'FMI'),
+                    output_dir=str(self.output_dir))
+                if marked:
+                    logger.info("裂缝标注图已生成：%s", marked)
+            except Exception as exc:
+                logger.warning('裂缝标注图生成失败：%s', exc)
         logger.info("电成像可视化完成：%d 张图均由 logvis 生成", len(made or []))
         return str(self.output_dir / 'visualization')
 
@@ -1055,7 +1148,7 @@ class MicroresistivityImagingProcessor:
                                                            encoding='utf-8-sig')
         # R174b: 报告必须与流水线交付清单一致，不能只列高级图/tadpole。
         priority = ['fmi_techlog_image.png', 'fmi_static_image.png', 'fmi_dynamic_image.png',
-                    'fmi_advanced_image.png', 'FMI_tadpole.png',
+                    'fmi_fracture_marked.png', 'fmi_advanced_image.png', 'FMI_tadpole.png',
                     'porosity_depth.png', 'pore_fracture_count.png']
         viz_dir = self.output_dir / 'visualization'
         candidates = [viz_dir / n for n in priority]

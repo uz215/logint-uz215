@@ -938,6 +938,41 @@ def test_acoustic_techlog_style():
                   {'width': im.width})
 
 
+def test_nmr_bin_resample():
+    """R183: 谱数可调——按 echo_t2_bins 重采样，谱积分（孔隙度）守恒。"""
+    import numpy as np
+    from NMR20260318 import DataLoader
+    centers = np.geomspace(0.3, 3000.0, 64)
+    spec = np.zeros((20, 64))
+    spec[:, 10:14] = 0.02   # 两个谱峰
+    spec[:, 40:46] = 0.015
+    new_spec, new_c = DataLoader._resample_spectrum(spec, centers, 32)
+    check('R183 谱数重采样 bin 数正确', len(new_c) == 32 and new_spec.shape == (20, 32),
+          (len(new_c), new_spec.shape))
+    d = np.abs(spec.sum(axis=1) - new_spec.sum(axis=1)).max()
+    check('R183 谱积分守恒', d < 1e-9, d)
+    check('R183 谱非负', np.all(new_spec >= 0))
+
+
+def test_fmi_fracture_2d():
+    """R183: 2D 裂缝识别——细长低阻带识别为裂缝，圆孔不误判。"""
+    import numpy as np
+    from microresistivity_imaging import MicroresistivityImagingProcessor
+    p = MicroresistivityImagingProcessor(
+        {'output_dir': os.path.join(tempfile.gettempdir(), 'r183_frac_test')})
+    img = np.full((500, 100), 0.7)
+    img[100:300, 30:33] = 0.1   # 沿深度的细长裂缝
+    img[350:450, 70:72] = 0.1
+    img[50:55, 10:15] = 0.1     # 圆形溶孔（不应算裂缝）
+    depth = np.linspace(6000, 6100, 500)
+    cnt, boxes = p._detect_fractures_2d(img, depth)
+    check('R183 2D 裂缝识别长度一致', len(cnt) == 500 and len(boxes) == 500,
+          (len(cnt), len(boxes)))
+    check('R183 细长裂缝被识别', cnt[150] > 0 and cnt[400] > 0,
+          (cnt[150], cnt[400]))
+    check('R183 圆孔不误判为裂缝', cnt[52] == 0, cnt[52])
+
+
 def main():
     for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
                test_nmr_models, test_nmr_workflow, test_nmr_real_las_reference,
@@ -952,7 +987,8 @@ def main():
                test_imaging_pad_composition,
                test_imaging_techlog_style,
                test_techlog_nmr_sonic_style,
-               test_acoustic_techlog_style):
+               test_acoustic_techlog_style,
+               test_nmr_bin_resample, test_fmi_fracture_2d):
         print('\n==', fn.__name__, '==')
         try:
             fn()
