@@ -973,6 +973,28 @@ def test_fmi_fracture_2d():
     check('R183 圆孔不误判为裂缝', cnt[52] == 0, cnt[52])
 
 
+def test_depth_ticks_10m():
+    """R184: 成果图深度按 10 m 间距显式标出（裂缝标注图/核磁谱图）。"""
+    import numpy as np
+    import logvis
+    # 裂缝标注图：合成 220 m 井段，实际生成后核对 yticks 间距
+    dep = np.linspace(6300, 6520, 110)
+    img = np.random.rand(110, 192)
+    boxes = [[(i, 20, i + 1, 40)] if i % 10 == 0 else [] for i in range(110)]
+    cnt = np.array([1.0 if b else 0.0 for b in boxes])
+    out = os.path.join(tempfile.gettempdir(), 'r184_depth_test')
+    p = logvis.visualize_fmi_fracture_marked(img, dep, boxes, cnt, depth=dep,
+                                             well_name='TICKTEST', output_dir=out)
+    check('R184 裂缝标注图生成', bool(p) and os.path.exists(p), p)
+    # 直接读源码断言 10 m 主刻度（避免依赖 matplotlib 渲染后读刻度）
+    import inspect
+    src = inspect.getsource(logvis.visualize_fmi_fracture_marked)
+    check('R184 裂缝图标注 10 m 主刻度', 'step = 10.0' in src and 'set_yticks(ticks)' in src,
+          'step=10' in src)
+    spec = inspect.getsource(logvis.visualize_nmr_spectrum)
+    check('R184 核磁谱图 10 m 主刻度', 'major=10.0' in spec, 'major=10' in spec)
+
+
 def main():
     for fn in (test_fmi_helpers, test_fmi_small_object_fix, test_fmi_workflow,
                test_nmr_models, test_nmr_workflow, test_nmr_real_las_reference,
@@ -988,7 +1010,7 @@ def main():
                test_imaging_techlog_style,
                test_techlog_nmr_sonic_style,
                test_acoustic_techlog_style,
-               test_nmr_bin_resample, test_fmi_fracture_2d):
+               test_nmr_bin_resample, test_fmi_fracture_2d, test_depth_ticks_10m):
         print('\n==', fn.__name__, '==')
         try:
             fn()

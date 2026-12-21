@@ -19827,7 +19827,7 @@ def visualize_nmr_spectrum(depth, t2_centers, t2_spectra, well_name='NMR',
         ax1.text(0.02, 0.96, 'T2 bin: 工具原始 T2_DIST（非反演）',
                  transform=ax1.transAxes, va='top', ha='left', fontsize=7,
                  color='0.25', bbox=dict(fc='white', ec='none', alpha=0.7))
-        _proc_depth_axis(ax1, d)
+        _proc_depth_axis(ax1, d, major=10.0, minor=2.0)  # R184: 10 m 主刻度
         fig.colorbar(pc, ax=ax1, label='信号幅度 (a.u.)')
 
         if target_depth is None:
@@ -21143,7 +21143,14 @@ def visualize_fmi_fracture_marked(image_static, feature_depth, fracture_boxes,
     ax.set_ylabel('深度 (m)')
     ax.set_xlabel('井周方位（展开）')
     ax.set_title('%s - 裂缝自动识别标注（静态图 + 红色裂缝）' % well_name)
-    ax.grid(False)
+    # R184: 10 m 间距显式深度刻度 + 网格（此前依赖自动刻度，长图仅剩 1 个数字）
+    step = 10.0
+    ticks = np.arange(np.floor(d[0] / step) * step, d[-1] + step * 0.5, step)
+    ax.set_yticks(ticks)
+    ax.set_yticks(np.arange(np.floor(d[0]), np.ceil(d[-1]) + 1, 1.0), minor=True)
+    ax.grid(which='major', color='#777777', linewidth=0.35, alpha=0.65)
+    ax.grid(which='minor', color='#bbbbbb', linewidth=0.18, alpha=0.45)
+    ax.tick_params(axis='both', labelsize=7)
 
     # 右侧裂缝计数道
     ax2 = fig.add_axes((0.80, bottom, 0.11, height), sharey=ax)
