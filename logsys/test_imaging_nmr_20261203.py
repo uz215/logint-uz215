@@ -215,7 +215,8 @@ def test_logvis_unified_plots():
         src = open(os.path.join(root, name), encoding='utf-8').read()
         check('%s 不再直接调用 matplotlib' % name,
               'plt.' not in src and 'matplotlib.pyplot' not in src)
-    for fn in ('visualize_nmr_spectrum', 'visualize_nmr_1d_chart',
+    for fn in ('visualize_nmr_t2_spectrum_log', 'visualize_nmr_spectrum',
+               'visualize_nmr_1d_chart',
                'visualize_nmr_2d_chart', 'visualize_nmr_results',
                'visualize_fmi_results', 'visualize_electrical_image',
                'visualize_acoustic_image', 'visualize_nmr_project'):
@@ -237,6 +238,8 @@ def test_logvis_unified_plots():
             pore_throat=np.full(40, 1.0), t2_cutoff=33, dpi=80)
         names = [os.path.basename(p) for p in (made or [])]
         check('logvis 核磁谱图输出', 'TEST_t2_spectra_depth.png' in names, names)
+        check('logvis T2谱测井道图输出',
+              'TEST_t2_spectrum_log.png' in names, names)
         check('logvis 一维解释图版输出', 'TEST_nmr_1d_chart.png' in names, names)
         check('logvis 二维解释图版输出', 'TEST_nmr_2d_chart.png' in names, names)
         check('logvis 核磁图集合并 PDF', 'TEST_nmr_charts.pdf' in names, names)
@@ -489,8 +492,8 @@ def test_pipeline_nmr_end_to_end():
                    'report': delivery.get('report')})
             # R182: 按用户新口径，独立 T2 谱图排第一张（此前是 techlog），
             # 避免只看到 techlog 就误以为"没有谱图"。
-            check('核磁 T2 谱图排在第一张',
-                  bool(charts) and 't2_spectra_depth' in os.path.basename(charts[0]).lower(),
+            check('核磁 T2 谱测井道图排在第一张',
+                  bool(charts) and 't2_spectrum_log' in os.path.basename(charts[0]).lower(),
                   charts[:1])
             check('核磁 techlog 图仍在成果清单内',
                   any('techlog' in os.path.basename(c).lower() for c in charts),
@@ -993,6 +996,12 @@ def test_depth_ticks_10m():
           'step=10' in src)
     spec = inspect.getsource(logvis.visualize_nmr_spectrum)
     check('R184 核磁谱图 10 m 主刻度', 'major=10.0' in spec, 'major=10' in spec)
+    log_src = inspect.getsource(logvis.visualize_nmr_t2_spectrum_log)
+    check('R185 T2谱道逐深度绿色填充谱带',
+          'fill_between(' in log_src and "set_xscale('log')" in log_src,
+          'fill_between' in log_src)
+    check('R185 T2谱道 10 m 主刻度',
+          'np.ceil(lo / 10.0)' in log_src, '10m' in log_src)
 
 
 def main():

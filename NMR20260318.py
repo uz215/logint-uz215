@@ -1471,7 +1471,9 @@ class NMRProcessor:
                 permeability_coates=permeability_coates,
                 pore_throat=pore_throat_um, t2_cutoff=cutoff_ms,
                 reference_curves=refs,
-                auxiliary_curves={k[4:]: v for k, v in refs.items() if k.startswith('aux_')})
+                auxiliary_curves={k[4:]: v for k, v in refs.items() if k.startswith('aux_')},
+                t2_spectrum_log=bool(self.config.get('t2_spectrum_log', True)),
+                t2_spectrum_depth_scale=float(self.config.get('t2_spectrum_depth_scale', 200.0)))
             
             # 保存处理结果到CSV文件
             import pandas as pd

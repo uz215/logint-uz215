@@ -113,6 +113,8 @@ _DEFAULT_PARAMS = {
         'surface_relaxivity_um_per_ms': 0.01,
         'pore_shape_factor': 2.0,
         'clay_cutoff_ms': 1.0,
+        't2_spectrum_log': True,          # R185: Techlog 式 T2 谱测井道图
+        't2_spectrum_depth_scale': 200.0, # R185: 1:200 物理比例
     },
     'acoustic': {
         'borehole_diameter': 0.216,     # m，井径刻度基准（应按钻头尺寸给定）
@@ -847,8 +849,9 @@ def run_nmr(path, out_root, params):
     # R182: 全井 T2 谱图排首位——核磁成果第一张就是独立、来源清楚的 T2 谱；
     # 其后依次 techlog 长图、其它解释图版。避免只看到一张 techlog 而误以为"没有谱图"。
     _chart_rank = lambda p: (
-        0 if 't2_spectra_depth' in p.lower() else
-        1 if 'techlog' in p.lower() else 2, p)
+        0 if 't2_spectrum_log' in p.lower() else
+        1 if 't2_spectra_depth' in p.lower() else
+        2 if 'techlog' in p.lower() else 3, p)
     charts = sorted((str(p) for p in inst_dir.glob('*.png')), key=_chart_rank)
     summary = {
         'well': res['well_name'], 'rows': int(len(res['depth'])),
