@@ -30,90 +30,31 @@ import re
 from dataclasses import dataclass, field, asdict
 from typing import Any
 
+from logsys import variable_catalog as vc
+
 # --------------------------------------------------------------------------
-# 曲线族定义：Techlog 的 "family" 在本系统对应标准曲线族/解释族。
-# family 决定显示方式（对数/线性/岩性填充）与插值策略。
+# 【R87】曲线族 / 分支变量 / 图例 / 绘图方式的唯一事实来源 =
+#        ``logsys/variable_catalog.json``（主界面「变量库」可增删改）。
+#
+# 本模块不再内置第二套族表：classify_variable() 直接委托变量库。
+#   · ``family``     = 分支变量显示名（历史字段，保证属性面板、条件选择、
+#                      默认道挑选 TRACK_FAMILY_HINTS 的既有语义不变）
+#   · ``group``      = 族名（深度族 / 电阻率族 / 岩性族 / 解释结论族…）
+#   · ``draw_mode``  = 绘图方式（linear / log / qualitative / spectrum / image）
+#   · ``legend_id``  = 应调用的图例（岩性族、解释结论族各有专属图例）
+#
+# 下方 ALL_FAMILIES / INTERNAL_COLUMNS / UNIT_HINTS 仅为**加载时兼容快照**，
+# 供调试与旧脚本读取；修改族名、单位、图例请走主界面「变量库」，
+# 直接改这里不会生效。
 # --------------------------------------------------------------------------
 
-#: 岩石物理标准曲线族：family -> (显示名, 单位, 线性/对数)
-ROCK_PHYSICS_FAMILIES: dict[str, tuple[str, str, str]] = {
-    'MD':   ('测量深度', 'm', 'linear'),
-    'GR':   ('自然伽马', 'API', 'linear'),
-    'DEN':  ('密度', 'g/cm3', 'linear'),
-    'CNL':  ('中子', 'v/v', 'linear'),
-    'DT':   ('声波时差', 'us/ft', 'linear'),
-    'RT':   ('电阻率', 'ohm.m', 'log'),
-    'CAL':  ('井径', 'in', 'linear'),
-    'PE':   ('光电效应', 'b/e', 'linear'),
-    'SP':   ('自然电位', 'mV', 'linear'),
-    'LLD':  ('深电阻率', 'ohm.m', 'log'),
-    'LLS':  ('浅电阻率', 'ohm.m', 'log'),
-    'MSFL': ('微电阻率', 'ohm.m', 'log'),
-    'PERM': ('渗透率', 'mD', 'log'),
-    'TVD':  ('真垂深', 'm', 'linear'),
-    'AZIM': ('方位角', 'deg', 'linear'),
-    'DEVI': ('井斜', 'deg', 'linear'),
-}
-
-#: 派生/解释族：由计算与解释产生，非原始测量曲线
-DERIVED_FAMILIES: dict[str, tuple[str, str, str]] = {
-    'POR':     ('孔隙度', 'v/v', 'linear'),
-    'SW':      ('含水饱和度', 'v/v', 'linear'),
-    'So':      ('含油饱和度', 'v/v', 'linear'),
-    'Sg':      ('含气饱和度', 'v/v', 'linear'),
-    'PHI':     ('有效孔隙度', 'v/v', 'linear'),
-    'VSH':     ('泥质含量', 'v/v', 'linear'),
-    'VClay':   ('粘土含量', 'v/v', 'linear'),
-    'VQuartz': ('石英含量', 'v/v', 'linear'),
-    'VCalcite': ('方解石含量', 'v/v', 'linear'),
-    'VDolomite': ('白云石含量', 'v/v', 'linear'),
-    'RTI':     ('侵入带电阻率', 'ohm.m', 'log'),
-    'NDI':     ('侵入带电导率', 'mS/m', 'linear'),
-    'GSI':     ('岩性指数', '', 'linear'),
-    'CGI':     ('几何因子', '', 'linear'),
-}
-
-#: 解释族：定性/结论类变量，对应 Techlog 的 "qualitative log" / "flag curve"
-INTERPRETATION_FAMILIES: dict[str, tuple[str, str, str]] = {
-    'LITHOLOGY':      ('岩性', '', 'qualitative'),
-    'LITH_MC_CONF':   ('岩性置信度', '', 'qualitative'),
-    'INTERPRETATION': ('解释结论', '', 'qualitative'),
-    'FACIES':         ('沉积相', '', 'qualitative'),
-    'LAYER_ID':       ('层号', '', 'flag'),
-    'LAYER_LABEL':    ('层名', '', 'flag'),
-    'IS_CASING':      ('套管井段', '', 'flag'),
-    'VALID_CURVES_COUNT': ('有效曲线数', '', 'flag'),
-}
-
-#: 井段/工具族
-TOOL_FAMILIES: dict[str, tuple[str, str, str]] = {
-    'BS':      ('钻头尺寸', 'in', 'linear'),
-    'CALS':    ('井径（计算）', 'in', 'linear'),
-    'DRHO':    ('密度校正', 'g/cm3', 'linear'),
-    'TENS':    ('张力', 'lbf', 'linear'),
-    'SPED':    ('井底温度', 'degC', 'linear'),
-    'MTEM':    ('测量温度', 'degC', 'linear'),
-}
-
-#: 内部质量标记列（不作为用户变量展示）
-INTERNAL_COLUMNS = {
-    '_POROSITY_VALID', 'SPRING_QC', 'VSH_PREV', 'VSH_GR_CAL',
-    'INTERPRETATION_SCORE', 'DISTANCE', 'HIT_RATE', 'DIRECTION_SCORE',
-    'BETTER_COUNT', 'PHI_DISP', 'SW_DISP', 'RHOB_corrected', 'MSFL_corrected',
-}
-
-#: 全部族表（查找优先级：岩石物理 > 派生 > 解释 > 工具）
 ALL_FAMILIES: dict[str, tuple[str, str, str]] = {
-    **ROCK_PHYSICS_FAMILIES, **DERIVED_FAMILIES,
-    **INTERPRETATION_FAMILIES, **TOOL_FAMILIES,
+    v['key']: (v['name'], v['unit'], v['scale']) for v in vc.variables()
 }
-
-#: 常见单位别名（用于从 LAS 头或 processed.csv 推断单位）
-UNIT_HINTS: dict[str, str] = {
-    'GR': 'API', 'DEN': 'g/cm3', 'CNL': 'v/v', 'DT': 'us/ft',
-    'RT': 'ohm.m', 'CAL': 'in', 'PE': 'b/e', 'SP': 'mV',
-    'POR': 'v/v', 'SW': 'v/v', 'VSH': 'v/v',
+INTERNAL_COLUMNS: set[str] = {
+    str(x).upper() for x in vc.get_catalog().get('internal_columns', [])
 }
+UNIT_HINTS: dict[str, str] = dict(vc.get_catalog().get('unit_hints', {}))
 
 #: 数据集类型 → Techlog 数据集图标语义
 DATASET_TYPES = {
@@ -122,7 +63,14 @@ DATASET_TYPES = {
     'point':    ('点数据集', 'point'),
     'log':      ('解释成果 LAS', 'log'),
     'table':    ('层段表', 'table'),
-    'source':   ('原始测井 LAS', 'source'),
+    'source':   ('原始测井 LAS / DLIS', 'source'),
+    'gas':      ('气测原始数据（GasAv / GasConv / 气测表）', 'gas'),
+    'nmr':      ('核磁数据', 'nmr'),
+    'fmi':      ('电成像数据', 'fmi'),
+    'config':   ('出图配置', 'config'),
+    'doc':      ('基础资料', 'doc'),
+    'masterlog': ('录井图', 'masterlog'),
+    'test':     ('测试 / 试油数据', 'test'),
     'meta':     ('井元信息', 'meta'),
     'image':    ('图件', 'image'),
     'report':   ('报告', 'report'),
@@ -155,52 +103,75 @@ def _norm(name: str) -> str:
 
 
 def classify_variable(col: str) -> dict[str, Any]:
-    """判定单个变量（曲线列）的族、单位与 Techlog 三色状态。
+    """判定单个变量的**族、分支、单位、刻度、绘图方式**与三色状态。
 
-    Techlog 规则（官方帮助 Project browser / Common actions）：
-      黑色 = 既有 family 又有 unit
-      灰色 = 缺 family 或缺 unit 之一
-      红色 = 两者皆缺
+    【R87】唯一事实来源是 ``variable_catalog.json``（主界面「变量库」可编辑）。
+    返回字段分两组：
+
+    * 历史字段：``family`` / ``family_name`` = 分支变量显示名（如 GR →
+      "自然伽马"），``unit`` / ``scale`` / ``kind`` / ``color`` / ``complete``；
+      保持属性面板、条件选择、logvis 默认道挑选的既有语义不变。
+    * 新增字段：``group`` / ``group_id`` = 族名与族 id（深度族、电阻率族、
+      岩性族、解释结论族…），``draw_mode`` = 绘图方式，
+      ``legend_id`` = 岩性/解释结论族应调用的图例。
+
+    Techlog 三色规则：黑 = 族+单位齐备；灰 = 缺其一；红 = 两者皆缺。
     """
-    key = _norm(col)
-    if key in INTERNAL_COLUMNS:
-        return {'name': col, 'key': key, 'family': None, 'family_name': None,
-                'unit': None, 'scale': None, 'kind': 'internal', 'color': 'muted',
-                'complete': False}
+    info = vc.classify(col)
+    # 统一用原始列名回填 name（变量库内部用的是归一化 key）
+    info['name'] = str(col)
+    return info
 
-    fam = ALL_FAMILIES.get(key)
-    if fam:
-        display, unit, scale = fam
-        color = 'ok' if unit else 'warn'
-        return {'name': col, 'key': key, 'family': display, 'family_name': display,
-                'unit': unit, 'scale': scale, 'kind': 'curve',
-                'color': color, 'complete': bool(unit)}
 
-    # 未登记的列：按命名规则推断单位，仍无族 → 红色
-    unit = UNIT_HINTS.get(key)
-    if unit:
-        return {'name': col, 'key': key, 'family': None, 'family_name': None,
-                'unit': unit, 'scale': 'linear', 'kind': 'unknown',
-                'color': 'warn', 'complete': False}
-    return {'name': col, 'key': key, 'family': None, 'family_name': None,
-            'unit': None, 'scale': None, 'kind': 'unknown',
-            'color': 'error', 'complete': False}
+def group_variables(variables: list[Variable]) -> list[tuple[str, list[Variable]]]:
+    """【R87】按族分组：Techlog「族 → 分支变量」两级视图。
+
+    返回 ``[(族名, [变量, ...]), ...]``。族顺序取自变量库 ``order``，
+    「未分类」恒排最后；组内按变量名排序。供项目树与属性面板使用。
+    """
+    order = {g['id']: g.get('order', 99) for g in vc.groups()}
+    buckets: dict[str, list[Variable]] = {}
+    gids: dict[str, str] = {}
+    for v in variables:
+        gname = v.group or v.family or '未分类'
+        buckets.setdefault(gname, []).append(v)
+        gids.setdefault(gname, v.group_id or 'unclassified')
+
+    def _sort_key(name: str):
+        return (name == '未分类', order.get(gids.get(name, ''), 99), name)
+
+    return [(name, sorted(buckets[name], key=lambda x: (x.name or '').lower()))
+            for name in sorted(buckets, key=_sort_key)]
 
 
 @dataclass
 class Variable:
-    """变量（曲线列）。"""
+    """变量（曲线列）。【R87】新增族语义与归属信息。"""
     name: str
-    family: str | None = None
+    family: str | None = None        # 分支变量显示名（历史字段）
     unit: str | None = None
     scale: str | None = None
     kind: str = 'curve'
     color: str = 'error'
     description: str = ''
     source: str = ''
+    # ---- R87：族语义 ----
+    group: str = ''                  # 族名（深度族 / 电阻率族 / 岩性族…）
+    group_id: str = ''
+    draw_mode: str = ''              # linear / log / qualitative / spectrum / image
+    legend_id: str = ''              # 岩性族、解释结论族 → 对应图例
+    origin: str = 'measured'         # measured（输入曲线） / interpretation（解释产物）
+    source_file: str = ''            # 【R87】变量归属的输入 LAS / DLIS 绝对路径
+
+    @property
+    def complete(self) -> bool:
+        """族与单位齐备（Techlog 语义）。"""
+        return bool(self.family) and bool(self.unit) and self.kind != 'internal'
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        d['complete'] = self.complete
+        return d
 
 
 @dataclass
@@ -250,6 +221,7 @@ class Well:
     layer_count: int = 0
     fluid_dist: dict = field(default_factory=dict)
     last_run: str = ''
+    registered_files: list = field(default_factory=list)   # 【R94】井级资料登记（唯一数据源）
 
     @property
     def complete(self) -> bool:
@@ -308,7 +280,8 @@ _DATASET_RULES = [
 #: 【2026-11-11】源数据集让"项目里的井"不只有产物、还能看到输入资料，
 #: 与 Techlog 的 Well → Dataset 语义对齐（井下挂原始与成果两类数据集）。
 _SOURCE_RULES = [
-    ('*.las',                  '原始测井 LAS', 'source'),
+    # 【R87】LAS / DLIS 由 _scan_source_datasets 用 listdir 大小写不敏感枚举，
+    # 每个文件单独成一个数据集（解释产物变量归并到"输入的那个 las/dlis"下）。
     ('*_qlpt.json',            '甲方出图格式', 'meta'),
     ('quicklook_config.json',  '甲方出图格式', 'meta'),
     ('*masterlog*.pdf',        '录井图',       'report'),
@@ -329,31 +302,214 @@ def _latest(paths: list[str]) -> str:
     return max(paths, key=lambda p: os.path.getmtime(p))
 
 
+#: 【R93】气测资料识别关键词：文件名（小写）命中即视为气测数据，
+#: 覆盖巴西项目常见写法 GasAv / GasConv / Crom / AnaliseAvGas 与中文"气测"。
+_GAS_KEYS = ('gas', 'gasav', 'gasconv', 'crom', 'analise', '气测', 'chrom')
+
+
+#: LAS 变量/深度解析缓存：key=normcase(路径) → (size, mtime, 变量, 起深, 止深)
+_LAS_INFO_CACHE: dict[str, tuple] = {}
+
+
+def _las_vars_cached(path: str) -> tuple[list['Variable'], float | None, float | None]:
+    """【R93】按 (路径, 大小, mtime) 缓存 LAS 解析结果。
+
+    refresh() 每次过滤/选中都会重扫源目录；一口井挂 9 支 LAS（个别 7MB）
+    全量重解析会让界面明显卡顿，缓存后只在文件真正改动时才重算。
+    """
+    key = os.path.normcase(path)
+    try:
+        st = os.stat(path)
+    except Exception:
+        return _scan_variables_from_las(path, 'measured', path), None, None
+    sig = (st.st_size, st.st_mtime)
+    hit = _LAS_INFO_CACHE.get(key)
+    if hit and hit[0] == sig:
+        return hit[1], hit[2], hit[3]
+    vs = _scan_variables_from_las(path, 'measured', path)
+    lo, hi = _depth_range_from_las(path)
+    _LAS_INFO_CACHE[key] = (sig, vs, lo, hi)
+    return vs, lo, hi
+
+
+#: 资料类别 → 井下面板节点名（与 project_config.FILE_ROLE_LABELS 对应）
+ROLE_LABELS = {
+    'las': '测井数据',
+    'gas': '气测数据',
+    'masterlog': '录井图',
+    'test': '测试数据',
+    'nmr': '核磁数据',
+    'fmi': '电成像数据',
+    'config': '出图配置',
+    'doc': '基础资料',
+}
+
+
+def _datasets_from_registry(entries: list[dict]) -> list[Dataset]:
+    """【R94/R110】按井级资料登记造源数据集 —— "选哪个文件就挂哪个"。
+
+    与目录扫描的区别：目录扫描会把一个文件夹里所有 LAS/表都列出来（那是
+    快速解释取基础资料用的），而登记清单是用户显式选定的数据源。R110 起
+    同一类别允许**多条**（不同数据集名），节点名=数据集名，重名自动加序号，
+    保证树里每一份输入数据都能单独选中、单独跑作业。
+    """
+    out: list[Dataset] = []
+    seen: dict[str, int] = {}
+    for it in entries or []:
+        p = str(it.get('path') or '')
+        if not p or not os.path.isfile(p):
+            continue
+        role = str(it.get('role') or pcfg_role(p))
+        dtype = 'source' if role == 'las' else role
+        if dtype not in DATASET_TYPES:
+            dtype = 'doc'
+        # 节点名用**数据集名**（默认文件主干，可在登记时指定）：一口井下
+        # 允许同类多份数据，但数据集名必须不同，节点名就是"选哪个跑作业"的标识。
+        label = str(it.get('dataset') or '').strip() \
+            or os.path.splitext(os.path.basename(p))[0] \
+            or ROLE_LABELS.get(role) or DATASET_TYPES.get(dtype, ('数据', 'curve'))[0]
+        seen[label] = seen.get(label, 0) + 1
+        if seen[label] > 1:
+            label = '%s (%d)' % (label, seen[label])
+        try:
+            st = os.stat(p)
+        except Exception:
+            continue
+        ds = Dataset(name=label, path=p, dtype=dtype,
+                     icon=DATASET_TYPES.get(dtype, ('数据', 'curve'))[1],
+                     size=st.st_size, mtime=st.st_mtime)
+        ds.note = '%s ｜ %s' % (ROLE_LABELS.get(role, role), os.path.basename(p))
+        ext = os.path.splitext(p)[1].lower()
+        if ext in ('.las', '.las2'):
+            ds.variables, lo, hi = _las_vars_cached(p)
+            ds.n_cols = len(ds.variables)
+            ds.depth_min, ds.depth_max = lo, hi
+        elif ext == '.dlis':
+            ds.note = 'DLIS 二进制（通道由 logvis 读取）'
+        else:
+            ds.note = '已加载的资料文件（%s）' % os.path.basename(p)
+        out.append(ds)
+    return out
+
+
+def pcfg_role(path: str) -> str:
+    """判定资料类别（与 project_config.file_role 同规则，避免循环导入）。"""
+    low = os.path.basename(str(path or '')).lower()
+    ext = os.path.splitext(low)[1]
+    if 'masterlog' in low or '录井图' in low:
+        return 'masterlog'
+    if any(k in low for k in ('dst', 'wft', 'mdt', '试油', '测试', 'samplechart',
+                              'paramperf', 'testemunh')):
+        return 'test'
+    if any(k in low for k in ('gas', 'gasav', 'gasconv', 'crom', 'analise', '气测', 'chrom')):
+        return 'gas'
+    if any(k in low for k in ('nmr', 'cmr', '核磁')):
+        return 'nmr'
+    if any(k in low for k in ('fmi', 'emi', 'image', '成像')):
+        return 'fmi'
+    if ext in ('.las', '.las2', '.dlis'):
+        return 'las'
+    if any(k in low for k in ('config', 'qlpt', '出图格式')):
+        return 'config'
+    if ext in ('.xlsx', '.xls', '.csv', '.txt', '.dat', '.prn'):
+        return 'test'
+    return 'doc'
+
+
 def _scan_source_datasets(source_dir: str) -> list[Dataset]:
-    """扫描原始资料目录，产出源数据集列表。"""
+    """扫描原始资料目录，产出源数据集列表。
+
+    【R87】LAS / DLIS 每个文件单独成一个 dataset（大小写不敏感枚举），
+    这样解释产物变量可以明确归属到「输入的那个 las 或 dlis」节点下。
+    DLIS 是二进制，通道由 logvis 自行读取；这里只建容器，不解析文本。
+    """
     out: list[Dataset] = []
     if not source_dir or not os.path.isdir(source_dir):
         return out
+    try:
+        entries = sorted(os.listdir(source_dir))
+    except Exception:
+        entries = []
+    seen: set[str] = set()
+    for fn in entries:
+        ext = os.path.splitext(fn)[1].lower()
+        if ext not in ('.las', '.dlis'):
+            continue
+        p = os.path.join(source_dir, fn)
+        if not os.path.isfile(p) or os.path.normcase(p) in seen:
+            continue
+        seen.add(os.path.normcase(p))
+        try:
+            st = os.stat(p)
+        except Exception:
+            continue
+        is_las = ext == '.las'
+        low = fn.lower()
+        # 【R93】气测 LAS / DLIS 单独成一类（不再和测井 LAS 混在"原始测井 LAS"里），
+        # 这样井下节点一眼能分出「测井」与「气测」，也不影响 dtype=='source' 的老逻辑。
+        is_gas = any(k in low for k in _GAS_KEYS)
+        if is_gas:
+            ds_name = '气测 LAS' if is_las else '气测 DLIS'
+            dtype = 'gas'
+        else:
+            ds_name = '原始测井 LAS' if is_las else '原始测井 DLIS'
+            dtype = 'source'
+        ds = Dataset(name=ds_name,
+                     path=p, dtype=dtype,
+                     icon=DATASET_TYPES.get(dtype, ('数据', 'curve'))[1],
+                     size=st.st_size, mtime=st.st_mtime)
+        if is_las:
+            ds.variables, lo, hi = _las_vars_cached(p)
+            ds.n_cols = len(ds.variables)
+            ds.depth_min, ds.depth_max = lo, hi
+        else:
+            ds.note = 'DLIS 二进制（通道由 logvis 读取）；解释产物变量归并到本数据集下'
+        out.append(ds)
+    # 其余源文件类型（甲方格式 / 录井图 / 试油表）沿用规则表
     for pattern, ds_name, dtype in _SOURCE_RULES:
         try:
             hits = sorted(glob.glob(os.path.join(source_dir, pattern)))
         except Exception:
             continue
+        # 【R93】气测表归"气测"类（上面已建节点），这里不再当作试油/测试表重复建；
+        # 同时按路径去重 —— 同一文件被多条规则命中（如 Masterlog.pdf 两种大小写）只留一个。
+        hits = [h for h in hits
+                if not any(k in os.path.basename(h).lower() for k in _GAS_KEYS)]
         if not hits:
             continue
         p = _latest(hits)
+        if os.path.normcase(p) in seen:
+            continue
+        seen.add(os.path.normcase(p))
         try:
             st = os.stat(p)
         except Exception:
             continue
-        ds = Dataset(name=ds_name, path=p, dtype=dtype,
-                     icon=DATASET_TYPES.get(dtype, ('数据', 'curve'))[1],
+        out.append(Dataset(name=ds_name, path=p, dtype=dtype,
+                           icon=DATASET_TYPES.get(dtype, ('数据', 'curve'))[1],
+                           size=st.st_size, mtime=st.st_mtime))
+    # 【R93】气测原始表（xlsx/xls/csv/txt/dat）：气测解释、图版法、相对异常的
+    # 直接输入。测井 LAS 之外的这些文件原先根本没进树，用户在井下看不到气测
+    # 资料；这里按"文件名含气测关键词"识别，有多少列多少个文件就挂多少个节点。
+    gas_exts = ('.xlsx', '.xls', '.csv', '.txt', '.dat', '.prn')
+    for fn in entries:
+        ext = os.path.splitext(fn)[1].lower()
+        if ext not in gas_exts:
+            continue
+        if not any(k in fn.lower() for k in _GAS_KEYS):
+            continue
+        p = os.path.join(source_dir, fn)
+        if not os.path.isfile(p) or os.path.normcase(p) in seen:
+            continue
+        seen.add(os.path.normcase(p))
+        try:
+            st = os.stat(p)
+        except Exception:
+            continue
+        ds = Dataset(name='气测数据', path=p, dtype='gas',
+                     icon=DATASET_TYPES.get('gas', ('数据', 'gas'))[1],
                      size=st.st_size, mtime=st.st_mtime)
-        if dtype == 'source':
-            ds.variables = _scan_variables_from_las(p)
-            ds.n_cols = len(ds.variables)
-            lo, hi = _depth_range_from_las(p)
-            ds.depth_min, ds.depth_max = lo, hi
+        ds.note = '气测原始表：气测解释 / 图版法的输入（%s）' % os.path.basename(p)
         out.append(ds)
     return out
 
@@ -504,22 +660,36 @@ def _read_csv_header(path: str, max_rows: int = 200) -> tuple[list[str], int]:
         return [], 0
 
 
-def _scan_variables_from_csv(path: str) -> list[Variable]:
-    """从 processed.csv 表头生成变量列表，并标出解释/质量列。"""
+def variable_from_info(info: dict, source: str = '', origin: str = 'measured',
+                       source_file: str = '') -> Variable:
+    """【R87】把 classify_variable 的结果转成 Variable（含族语义与归属）。"""
+    return Variable(
+        name=info.get('name') or info.get('key') or '',
+        family=info.get('family'), unit=info.get('unit'), scale=info.get('scale'),
+        kind=info.get('kind', 'curve'), color=info.get('color', 'error'),
+        description=info.get('description', ''), source=source,
+        group=info.get('group') or '未分类', group_id=info.get('group_id') or '',
+        draw_mode=info.get('draw_mode') or 'linear',
+        legend_id=info.get('legend_id') or '',
+        origin=origin, source_file=source_file)
+
+
+def _scan_variables_from_csv(path: str, origin: str = 'interpretation',
+                             source_file: str = '') -> list[Variable]:
+    """从 processed.csv 表头生成变量列表（解释产物 = 曲线变量）。"""
     header, nrows = _read_csv_header(path)
     out: list[Variable] = []
     for col in header:
         if not col:
             continue
         info = classify_variable(col)
-        out.append(Variable(name=info['name'], family=info['family'],
-                            unit=info['unit'], scale=info['scale'],
-                            kind=info['kind'], color=info['color'],
-                            source=os.path.basename(path)))
+        out.append(variable_from_info(info, source=os.path.basename(path),
+                                     origin=origin, source_file=source_file))
     return out
 
 
-def _scan_variables_from_las(path: str) -> list[Variable]:
+def _scan_variables_from_las(path: str, origin: str = 'measured',
+                             source_file: str = '') -> list[Variable]:
     """从成果 LAS 读取曲线与单位（不引入 lasio 依赖，失败则跳过）。"""
     out: list[Variable] = []
     try:
@@ -550,13 +720,13 @@ def _scan_variables_from_las(path: str) -> list[Variable]:
                 if not nm or nm.startswith('~'):
                     continue
                 info = classify_variable(nm)
+                # LAS 头里带的单位优先补充（变量库未登记单位时）
                 if not info['unit'] and unit and unit not in ('?', ''):
                     info['unit'] = unit
                     info['color'] = 'ok' if info['family'] else 'warn'
                     info['complete'] = bool(info['family'])
-                out.append(Variable(name=nm, family=info['family'], unit=info['unit'],
-                                    scale=info['scale'], kind=info['kind'],
-                                    color=info['color'], source=os.path.basename(path)))
+                out.append(variable_from_info(info, source=os.path.basename(path),
+                                             origin=origin, source_file=source_file))
     except Exception:
         pass
     return out
@@ -637,13 +807,22 @@ def _depth_range_from_csv(path: str) -> tuple[float | None, float | None]:
     return lo, hi
 
 
-def scan_well(well_dir: str, source_dir: str = '') -> Well:
+def scan_well(well_dir: str, source_dir: str = '',
+              files: list[dict] | None = None) -> Well:
     """扫描单口井，产出 Well 对象（数据集 + 变量 + 状态）。
 
+    ``files`` = 井级资料登记清单（project.json 的 wells[井].files）。
+      · 有登记 → 源数据集**只按登记造**（一井一源，唯一）；
+      · 无登记 → 退回目录扫描（老项目/快速解释取基础资料的兼容路径）。
     只读；任何单步失败都降级为空集而不抛错（与 logsys 约定一致）。
     """
     name = os.path.basename(os.path.normpath(well_dir))
+    # 【R98】加载即关联：只登记了文件、没填源目录的井，按登记文件所在目录
+    # 自动补上原始资料目录 —— QuickLook / 快速解释直接能扫，不必再手填。
+    if not source_dir and files:
+        source_dir = _source_dir_from_files(files)
     w = Well(name=name, path=well_dir, source_dir=source_dir)
+    w.registered_files = list(files or [])
 
     for pattern, ds_name, dtype in _DATASET_RULES:
         hits = sorted(glob.glob(os.path.join(well_dir, pattern)))
@@ -692,24 +871,101 @@ def scan_well(well_dir: str, source_dir: str = '') -> Well:
                         w.fluid_dist = lay['rules'].get('dist', {})
         w.datasets.append(ds)
 
-    # 源数据集（原始 LAS / 甲方格式 / 录井图 …）
-    w.source_datasets = _scan_source_datasets(source_dir)
+    # 【R110】多数据集产物：``output/<井>/<数据集名>/`` 下各自一套解释产物。
+    # 顶层扫到的是"默认数据集"的产物；每个子目录再各造一个带数据集前缀的节点，
+    # 这样一口井跑过多份数据后，各数据集的成果在树里并存、互不覆盖。
+    try:
+        for _sub in sorted(os.listdir(well_dir)):
+            _sd = os.path.join(well_dir, _sub)
+            if not os.path.isdir(_sd):
+                continue
+            for pattern, ds_name, dtype in _DATASET_RULES:
+                hits = sorted(glob.glob(os.path.join(_sd, pattern)))
+                if not hits:
+                    continue
+                p = _latest(hits)
+                try:
+                    st = os.stat(p)
+                except Exception:
+                    continue
+                ds = Dataset(name='%s · %s' % (_sub, ds_name), path=p, dtype=dtype,
+                             icon=DATASET_TYPES.get(dtype, ('数据', 'curve'))[1],
+                             size=st.st_size, mtime=st.st_mtime)
+                if dtype == 'curve':
+                    ds.variables = _scan_variables_from_csv(p)
+                    ds.n_cols = len(ds.variables)
+                    ds.depth_min, ds.depth_max = _depth_range_from_csv(p)
+                elif dtype == 'log':
+                    ds.variables = _scan_variables_from_las(p)
+                    ds.n_cols = len(ds.variables)
+                elif dtype == 'table':
+                    ds.n_rows, _d = _read_layers(p)
+                w.datasets.append(ds)
+    except OSError:
+        pass
+
+    # 源数据集（原始 LAS / DLIS / 甲方格式 / 录井图 …）
+    # 【R94】优先按井级登记造：登记=用户显式选定的唯一数据源，不扫目录；
+    # 没有登记的老井退回目录扫描（快速解释取基础资料的兼容路径）。
+    if w.registered_files:
+        w.source_datasets = _datasets_from_registry(w.registered_files)
+    else:
+        w.source_datasets = _scan_source_datasets(source_dir)
     if w.source_datasets:
         for ds in w.source_datasets:
             if ds.dtype == 'source' and ds.depth_min is not None:
                 w.depth_min = ds.depth_min if w.depth_min is None else min(w.depth_min, ds.depth_min)
                 w.depth_max = ds.depth_max if w.depth_max is None else max(w.depth_max, ds.depth_max)
 
+    # 【R87】变量归属：解释产物曲线变量挂到「输入的那个 LAS / DLIS」下。
+    # 用户定案：「变量存在输入的那个 las 或 dlis 下面」。因此不在产物侧
+    # 另立一套"解释曲线集变量"重复出现；产物文件只保留路径与说明。
+    # 无源资料时兜底：变量仍留在解释曲线集里，不丢数据。
+    input_ds = next((d for d in w.source_datasets
+                     if d.dtype == 'source' and d.path.lower().endswith('.las')), None)
+    if input_ds is None:
+        input_ds = next((d for d in w.source_datasets if d.dtype == 'source'), None)
+    if input_ds is not None:
+        curve_ds = next((d for d in w.datasets if d.dtype == 'curve'), None)
+        if curve_ds is not None and curve_ds.variables:
+            existing = {_norm(v.name) for v in input_ds.variables}
+            moved = 0
+            for v in curve_ds.variables:
+                k = _norm(v.name)
+                if k in existing:      # 输入曲线里已有同名变量 → 保留输入那条
+                    continue
+                v.origin = 'interpretation'
+                v.source_file = input_ds.path
+                input_ds.variables.append(v)
+                existing.add(k)
+                moved += 1
+            input_ds.n_cols = len(input_ds.variables)
+            curve_ds.variables = []
+            curve_ds.note = ('%d 个解释产物曲线变量已归并到输入数据集「%s」下'
+                             % (moved, input_ds.name))
+
     # 状态判定
     # 【2026-11-11 修正】拆成两个正交维度：
     #   status     —— 产物的解释完成度
     #   has_source —— 是否已关联原始资料（决定能否在项目里做 QuickLook）
     # 原实现把两者混成一个状态（判据与标签相反：有源无产物被标成"缺原始资料"）。
+    _apply_status(w)
+    return w
+
+
+def _entry_src(v) -> str:
+    """配置里一条井记录的源目录（兼容 {井: 源目录} 与 {井: 条目dict} 两种入参）。"""
+    if isinstance(v, dict):
+        return str(v.get('source_dir') or '')
+    return str(v or '')
+
+
+def _apply_status(w: 'Well') -> 'Well':
+    """按产物 + 源目录重算井状态（scan_well 与源目录回填后共用）。"""
     has_curve = any(d.dtype == 'curve' for d in w.datasets)
     has_log = any(d.dtype == 'log' for d in w.datasets)
     has_layer = any(d.dtype == 'table' for d in w.datasets)
-    has_product = bool(w.datasets)
-    has_src = bool(source_dir) and os.path.isdir(source_dir)
+    has_src = bool(w.source_dir) and os.path.isdir(w.source_dir)
     if has_curve and (has_log or has_layer):
         key = 'complete'
     elif has_curve or has_log:
@@ -726,9 +982,91 @@ def scan_well(well_dir: str, source_dir: str = '') -> Well:
     return w
 
 
+def _source_dir_from_files(files: list[dict] | None) -> str:
+    """登记文件 → 源资料目录。
+
+    优先用登记里的 ``origin``（用户当初选文件时所在的原始目录），
+    其次测井/录井图所在目录；都没有才退回文件本身所在目录
+    （项目内 sources 副本目录只作兜底）。
+    """
+    origins, dirs, pref = [], [], ''
+    for it in (files or []):
+        o = str(it.get('origin') or '')
+        if o:
+            od = os.path.dirname(os.path.abspath(o))
+            if os.path.isdir(od):
+                origins.append(od)
+                if not pref and str(it.get('role') or '') in ('las', 'masterlog'):
+                    pref = od
+        p = str(it.get('path') or '')
+        if not p:
+            continue
+        d = os.path.dirname(os.path.abspath(p))
+        if os.path.isdir(d):
+            dirs.append(d)
+    if not pref:
+        pref = origins[0] if origins else ''
+    if not pref and dirs:
+        try:
+            pref = os.path.commonpath(dirs)
+        except Exception:
+            pref = dirs[0]
+    return pref
+
+
+#: 源目录 LAS 井名缓存（目录 → {归一化井名: 文件}），供井名不匹配时回填源目录
+_SRC_HEADER_CACHE: dict[str, dict[str, str]] = {}
+
+
+def _dir_las_headers(source_dir: str, max_files: int = 24) -> dict[str, str]:
+    """源目录（含一层子目录）里 LAS 的 ~W 井名 → {归一化井名: 源目录}。"""
+    key = os.path.normcase(os.path.abspath(source_dir))
+    hit = _SRC_HEADER_CACHE.get(key)
+    if hit is not None:
+        return hit
+    out: dict[str, str] = {}
+    cands = []
+    try:
+        for fn in sorted(os.listdir(source_dir)):
+            p = os.path.join(source_dir, fn)
+            if os.path.isfile(p) and fn.lower().endswith(('.las', '.las2')):
+                cands.append(p)
+            elif os.path.isdir(p):
+                for sub in sorted(os.listdir(p)):
+                    sp = os.path.join(p, sub)
+                    if os.path.isfile(sp) and sub.lower().endswith(('.las', '.las2')):
+                        cands.append(sp)
+    except Exception:
+        cands = []
+    for p in cands[:max_files]:
+        try:
+            hn = las_well_name(p)
+        except Exception:
+            hn = ''
+        if hn:
+            out.setdefault(_norm(hn), source_dir)
+            out.setdefault(_norm(os.path.basename(p)), source_dir)
+    _SRC_HEADER_CACHE[key] = out
+    return out
+
+
+def _source_dir_by_header(well_name: str, candidates: list[str]) -> str:
+    """井名（含 LAS 头井名）匹配 → 候选源目录（结果缓存，开销可接受）。"""
+    n = _norm(well_name)
+    if not n:
+        return ''
+    for d in candidates:
+        if not d or not os.path.isdir(d):
+            continue
+        if n in _dir_las_headers(d):
+            return d
+    return ''
+
+
 def scan_project(root: str, source_root: str = '',
                  source_map: dict | None = None,
-                 registered: dict | None = None) -> Project:
+                 registered: dict | None = None,
+                 file_map: dict | None = None) -> Project:
     """扫描项目根目录，产出 Project（井集合）。
 
     root        —— 产物根（每子目录 = 一口井）
@@ -754,6 +1092,9 @@ def scan_project(root: str, source_root: str = '',
                 continue
             if entry.startswith('.') or entry.startswith('_'):
                 continue
+            if entry.lower() in ('sources', 'output', 'templates', 'logs',
+                                 'cache', 'temp', 'tmp', 'docs', 'backup', 'bak'):
+                continue
             names.append(entry)
     except Exception:
         names = []
@@ -765,14 +1106,33 @@ def scan_project(root: str, source_root: str = '',
         d = os.path.join(root, entry)
         src = ''
         if source_map:
-            src = str(source_map.get(entry) or '')
-        if not src and (registered or {}).get(entry):
-            src = str((registered or {}).get(entry) or '')
+            src = _entry_src(source_map.get(entry))
+        if not src:
+            src = _entry_src((registered or {}).get(entry))
         if not src and source_root:
             cand = os.path.join(source_root, entry)
             if os.path.isdir(cand):
                 src = cand
-        p.wells.append(scan_well(d, src))
+        p.wells.append(scan_well(d, src, files=(file_map or {}).get(entry)))
+
+    # 【R98】产物目录名常取 LAS 头井名（如 TITAS-31），而项目登记用的是另一井名
+    # （如 RASHIDPUR_13）—— 这类井按"源目录里的 LAS 井名"回填源目录，
+    # QuickLook 就有目录可扫。回填不到也只是标"缺源"，不当错误。
+    cands: list[str] = []
+    for m in (registered or {}, source_map or {}):
+        for v in m.values():
+            s = _entry_src(v)
+            if s and s not in cands:
+                cands.append(s)
+    if source_root and source_root not in cands:
+        cands.append(source_root)
+    for w in p.wells:
+        if w.has_source or w.registered_files:
+            continue
+        d2 = _source_dir_by_header(w.name, cands)
+        if d2:
+            w.source_dir = d2
+            _apply_status(w)
     return p
 
 
@@ -840,17 +1200,23 @@ def group_wells(wells: list[Well], key: str = 'status') -> dict[str, list[Well]]
 
 
 def conditional_select(project: Project, family: str = '', unit: str = '',
-                       kind: str = '') -> dict:
-    """条件选择（Techlog Conditional selection）：按族/单位/类型挑变量。
+                       kind: str = '', group: str = '') -> dict:
+    """条件选择（Techlog Conditional selection）：按族/分支/单位/类型挑变量。
+
+    【R87】``group`` 按族名筛选（深度族/电阻率族/岩性族/解释结论族…）；
+    ``family`` 仍按分支变量显示名筛选（历史语义）。
 
     返回 {'<井名>': {'<数据集名>': [变量名, ...]}}
     """
     res: dict[str, dict[str, list[str]]] = {}
     for w in project.wells:
-        for d in w.datasets:
+        # 【R87】解释产物变量已归并到输入 LAS/DLIS 数据集下，故源数据集也参与
+        for d in list(w.datasets) + list(w.source_datasets):
             picked = []
             for v in d.variables:
                 if kind and v.kind != kind:
+                    continue
+                if group and (v.group or '') != group:
                     continue
                 if family and (v.family or '') != family:
                     continue

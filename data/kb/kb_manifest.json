@@ -1,12 +1,12 @@
 {
-  "generated_at": "2026-12-01 08:54:08",
+  "generated_at": "2026-12-01 14:10:20",
   "db": "data/kb/kb.db",
-  "size_bytes": 4845654016,
-  "sha256": "e542dc59ddad94bd09fb798fce9ad44cbd6d5c2a3e09f0aa1ac8241c5e6aa03e",
+  "size_bytes": 6203781120,
+  "sha256": "ca6617abeee070dce5da8aa8019dc574b6bba947dd9600641910d21ee55c9703",
   "stats": {
-    "doc": 322601,
-    "chunk": 2217107,
-    "entity": 3576,
+    "doc": 342089,
+    "chunk": 3133606,
+    "entity": 3577,
     "fact": 553,
     "case_layer": 494,
     "clause": 21,
@@ -15,5 +15,5 @@
   "versioning": "git lfs",
   "rebuild": "python -m logsys.knowledge.build",
   "note": "知识库权威快照；重建后更新本清单并提交 LFS",
-  "doc_count": 322601
+  "doc_count": 342089
 }

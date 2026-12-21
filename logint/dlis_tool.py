@@ -483,21 +483,66 @@ class DlisTool:
         # 构造 Channel（所有 df.columns，不含 FRAMENO）
         channels = []
         index_type = "BOREHOLE-DEPTH" if dep_col else None
+        _used_names = set()
+
+        def _uniq_name(col_name):
+            """DLIS mnemonic ≤8 字符；截断撞名时追加 3 位序号，避免通道重复。"""
+            base = str(col_name).strip().replace(' ', '_')[:8] or 'CURVE'
+            if base not in _used_names:
+                _used_names.add(base)
+                return base
+            for i in range(1, 1000):
+                cand = (base[:5] + '%03d' % i)[:8]
+                if cand not in _used_names:
+                    _used_names.add(cand)
+                    return cand
+            return base
+
+        _dep_name = _uniq_name(dep_col) if dep_col else None
         for col in self.df.columns:
             if col.upper() == "FRAMENO":
                 continue
-            arr = self.df[col].to_numpy(dtype=float)
-            arr = np.where(np.isfinite(arr), arr, np.nan)
-            try:
-                ch = lf.add_channel(str(col)[:8], data=arr)
-                channels.append(ch)
-            except Exception:
-                # 可能 mnemonic 太长 → 截断
+            # 【R144】二维/数组曲线（NMR T2、阵列电阻率等）保留维度；
+            # 不再一律 to_numpy(dtype=float) 把 object 数组压扁/报错。
+            raw = self.df[col].to_numpy()
+            arr = None
+            if raw.ndim == 1 and raw.dtype == object:
+                _elems = []
+                _is_array_col = True
+                for x in raw:
+                    if x is None or (isinstance(x, float) and np.isnan(x)):
+                        continue
+                    if not isinstance(x, (list, tuple, np.ndarray)):
+                        _is_array_col = False
+                        break
+                    _e = np.asarray(x, dtype=float)
+                    if _e.ndim != 1:
+                        _is_array_col = False
+                        break
+                    _elems.append(_e)
+                if _is_array_col and _elems:
+                    _lens = {len(e) for e in _elems}
+                    if len(_lens) == 1:
+                        _m = _lens.pop()
+                        arr = np.full((len(raw), _m), np.nan, dtype=float)
+                        _valid = [i for i, x in enumerate(raw)
+                                  if x is not None and not (
+                                      isinstance(x, float) and np.isnan(x))]
+                        for _j, _i in enumerate(_valid):
+                            arr[_i] = np.asarray(raw[_i], dtype=float)
+            if arr is None:
                 try:
-                    ch = lf.add_channel(str(col)[:7], data=arr)
-                    channels.append(ch)
+                    arr = raw.astype(float)
                 except Exception:
                     continue
+            arr = np.where(np.isfinite(arr), arr, np.nan)
+            _nm = _dep_name if (dep_col and col == dep_col) else _uniq_name(col)
+            try:
+                ch = lf.add_channel(_nm, data=arr)
+                channels.append(ch)
+            except Exception:
+                # 极个别 mnemonic / dtype 不兼容：跳过，不拖垮整份 DLIS
+                continue
 
         if not channels:
             raise RuntimeError("没有可用的曲线写入 DLIS")

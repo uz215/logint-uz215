@@ -104,17 +104,24 @@ def load_constant_detector():
 
 
 def main():
-    print('== 1. 菜单层级（交互绘图 与 文件 同级）==')
+    print('== 1. 菜单层级（交互绘图 与 文件 同级；设置收进文件）==')
     src = BROWSER.read_text(encoding='utf-8')
     menus = [ln.strip() for ln in src.splitlines() if 'mb.addMenu(' in ln]
-    check('顶级菜单恰为 文件/数据/解释处理/交互绘图/设置/项目 六个', len(menus) == 6,
+    check('顶级菜单恰为 文件/数据/解释处理/交互绘图/项目 五个', len(menus) == 5,
           str(menus))
-    check('设置菜单含 PDF 输出模式', any('设置(&S)' in m for m in menus))
+    check('不再有顶级“设置”菜单', not any('设置(&S)' in m for m in menus))
+    check('文件菜单含“设置…”入口', '设置…' in src and 'def _menu_settings(' in src)
+    check('设置入口承接解释前置/知识库/绘图/高级参数',
+          all(k in src for k in ('解释前置', '知识库（logknow）', '绘图（logvis）', '高级参数')))
     check('交互绘图是独立顶级菜单', any('交互绘图(&V)' in m for m in menus))
     _block = src.split("mproc = mb.addMenu('解释处理(&I)')")[1].split('mvis = mb.addMenu')[0]
     check('解释处理菜单内不再挂交互绘图入口', '_show_func_logview))' not in _block)
     for fn in ('_menu_logview_file', '_menu_logview_list'):
         check('入口存在 %s' % fn, ('def %s(' % fn) in src)
+    check('曲线节点角色常量已定义（启动不再 NameError）',
+          'TREE_COLUMN_ROLE = Qt.UserRole + 200' in src)
+    check('数据集节点角色常量已定义',
+          'TREE_DATASET_ROLE = Qt.UserRole + 201' in src)
 
     print('== 2. 类别唯一源（测井/气测/录井图/测试）==')
     sys.path.insert(0, str(SRC / 'logsys'))

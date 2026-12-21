@@ -7,12 +7,12 @@
     "note": "本文件为综合测井图（非 quick look）的图版定义。作图时 logvis 直接读取本图版；未配置的键用代码内置默认值。修改本文件可改变综合图整体版式，无需改代码。"
   },
   "figure": {
-    "figwidth_inch": 24,
+    "figwidth_inch": 24.0,
     "dpi": 150,
     "curve_scale": "1:200",
     "curve_scale_den": 240,
     "las_height_cm": null,
-    "title_height_cm": 2,
+    "title_height_cm": 2.0,
     "header_per_curve_cm": 2.0,
     "min_total_height_inch": 14,
     "gas_track_width_min": 0.4,

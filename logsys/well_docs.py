@@ -28,8 +28,78 @@ from pathlib import Path
 DESIGN_MD_KEYS = ('钻探程序', '地质设计', 'drillingprogram', 'drilling program', 'dwop')
 DESIGN_PDF_KEYS = ('drilling program', 'dwop', '地质设计', 'gto',
                    'geological technical order', 'well prognosis', '地质设计')
+def _date_is_valid(value):
+    """日历有效性校验（拒收 XX/XX/YYYY、13/45/2023）。"""
+    tok = extract_date_token(value)
+    if not tok:
+        return ''
+    import datetime as _dt
+    _mon = {'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
+            'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12}
+    m = re.match(r'^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$', tok)
+    if m:
+        try:
+            _dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            return tok
+        except Exception:
+            return ''
+    m = re.match(r'^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$', tok)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        y = int(m.group(3)); y = y + 2000 if y < 100 else y
+        for mo, d in ((a, b), (b, a)):
+            try:
+                _dt.date(y, mo, d)
+                return tok
+            except Exception:
+                pass
+        return ''
+    m = re.match(r'^(\d{1,2})[- ]([A-Za-z]{3,9})[- .](\d{2,4})$', tok)
+    if m:
+        d, mo = int(m.group(1)), _mon.get(m.group(2)[:3].lower())
+        y = int(m.group(3)); y = y + 2000 if y < 100 else y
+        try:
+            _dt.date(y, mo, d)
+            return tok
+        except Exception:
+            return ''
+    m = re.match(r'^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})$', tok)
+    if m:
+        mo, d, y = _mon.get(m.group(1)[:3].lower()), int(m.group(2)), int(m.group(3))
+        try:
+            _dt.date(y, mo, d)
+            return tok
+        except Exception:
+            return ''
+    return ''
+
 MASTERLOG_KEYS = ('masterlog', 'master log', 'master_log', 'mud log', 'mudlog',
                   'mud_log', '录井', '地质录井')
+
+# 【R159 2026-12-01】日期字段只允许"日期 token"，禁止把相邻列的
+# "SEDIMENTARY BASIN: SANTOS ..." 当成 Spud Date（3-SPS-109 实测）。
+_DATE_TOKEN_RE = re.compile(
+    r'(?<!\d)(?:'
+    r'\d{4}[-/.]\d{1,2}[-/.]\d{1,2}'                 # 2023-03-18
+    r'|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}'                # 03/18/2023
+    r'|\d{1,2}[- ][A-Za-z]{3,9}[- .]\d{2,4}'           # 18-Mar-2023 / 12-Sep.-2026
+    r'|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}'              # March 18, 2023
+    r')(?!\d)')
+
+
+def extract_date_token(value):
+    """从字段文本中只取日期 token；无有效日期返回 ''。
+
+    录井图图头是多栏并排，纯文本按行拼接后 "SPUD DATE:" 右边经常紧邻
+    "SEDIMENTARY BASIN: SANTOS"；任何拿整段 tail 当日期的做法都会把盆地名
+    写进 Date Spudded。此函数只认真正的日期形态，XX/XX/2023 等占位也拒收。
+    """
+    if value is None:
+        return ''
+    m = _DATE_TOKEN_RE.search(str(value))
+    return m.group(0).strip() if m else ''
+
+
 
 
 def _find_files(well_dir, keys, suffixes, max_n=8):
@@ -356,6 +426,9 @@ def read_masterlog_header(well_dir, out_dir=None, well_name=None, pdf_path=None)
     txt, _ = _read_text(pdf, max_pages=2, max_chars=200000)
     if not txt:
         return {'ok': False, 'error': 'masterlog 无可读文本'}
+    # 【R160】DEPHT 是 DEPTH 的换位错拼，不当正确标签；先做词形归一，
+    # 再按 "FINAL DEPTH + DRILLED + 6543.0m" 的上下文识别完钻井深。
+    txt = re.sub(r'\bDEPHT\b', 'DEPTH', txt, flags=re.I)
     head = {'ok': True, 'source_pdf': str(pdf), 'fields': {}, 'mud': [],
             'sizes': [], 'lithology_legend': [], 'show_legend': [], 'language': _detect_language(txt)}
     f = head['fields']
@@ -363,15 +436,26 @@ def read_masterlog_header(well_dir, out_dir=None, well_name=None, pdf_path=None)
         m = re.search(pat, txt, re.I)
         if m and key not in f:
             f[key] = m.group(1).strip()
+
+    def grab_date(pat, key):
+        """日期专用：只收 token，拒收相邻栏的盆地/油田文字与 XX/XX 占位。"""
+        m = re.search(pat, txt, re.I)
+        if m and key not in f:
+            _d = _date_is_valid(m.group(1))
+            if _d:
+                f[key] = _d
+
     grab(r'(?:Company\s*Name|Operator|作业者|公司)\s*[:：]\s*([^\n]{2,60})', 'company')
     grab(r'(?:WELL\s*NAME|Well\s*Name|井名)\s*[:：]?\s*([^\n]{2,60})', 'well')
     grab(r'(?:Country|国家)\s*[:：]\s*([^\n]{2,40})', 'country')
     grab(r'(?:WELL\s*TYPE|Well\s*Type|井型)\s*[:：]\s*([^\n]{2,40})', 'well_type')
-    grab(r'(?:Spud(?:-in)?\s*Date|SPUD\s*DATE|开钻日期)\s*[:：]?\s*([^\n]{6,30})', 'spud_date')
-    grab(r'(?:Drilling\s*End\s*Date|END\s*OF\s*WELL|完钻日期)\s*[:：]?\s*([^\n]{6,30})', 'end_date')
+    grab_date(r'(?:Spud(?:-in)?\s*Date|SPUD\s*DATE|开钻日期)\s*[:：]?\s*([^\n]{6,40})', 'spud_date')
+    grab_date(r'(?:Drilling\s*End\s*Date|END\s*OF\s*WELL|完钻日期)\s*[:：]?\s*([^\n]{6,40})', 'end_date')
     grab(r'(?:Drilling\s*Contractor|RIG\s*OPERATOR|钻井承包商|钻机)\s*[:：]?\s*([^\n]{2,60})', 'contractor')
     grab(r'(?:RIG\s*NAME|Rig\s*Name)\s*[:：]\s*([^\n]{2,40})', 'rig')
-    grab(r'(?:FINAL\s*DEPTH|Final\s*Depth|完钻井深)\s*[:：]?\s*([0-9.,]+\s*(?:m|ft))', 'final_depth')
+    grab(r'(?:FINAL\s*DEPTH|Final\s*Depth|完钻井深)'
+         r'(?:\s*DRILLED)?\s*[:：]?\s*(?:DRILLED\s*[:：]?\s*)?'
+         r'([0-9.,]+\s*(?:m|ft))', 'final_depth')
     grab(r'(?:MD\s*Depth|Depth)\s*[:：]\s*([0-9.,]+\s*m)', 'md_depth')
     grab(r'(?:TVD\s*Depth)\s*[:：]\s*([0-9.,]+\s*m)', 'tvd_depth')
     grab(r'(?:FIELD|Field|气田|油田)\s*[:：]\s*([^\n]{2,50})', 'field')

@@ -62,7 +62,7 @@ from PyQt5.QtWidgets import (
     QTextEdit, QShortcut, QTabWidget, QSizePolicy, QToolButton,
     QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView,
     QDialog, QMessageBox, QColorDialog, QFormLayout, QSpinBox,
-    QDoubleSpinBox, QScrollArea,
+    QDoubleSpinBox, QScrollArea, QSplitter,
 )
 
 from logsys import qtgui as _qg
@@ -1464,8 +1464,16 @@ class ProjectBrowser:
 
     def _build_body(self):
         body = QWidget()
-        bl = QHBoxLayout(body)
+        bl = QVBoxLayout(body)
         bl.setContentsMargins(10, 4, 10, 4)
+        bl.setSpacing(0)
+        # 【R185】左树 / 右侧绘图之间用可拖动分隔条：两个面板都能拉大拉小
+        self._body_splitter = QSplitter(Qt.Horizontal)
+        self._body_splitter.setHandleWidth(6)
+        self._body_splitter.setChildrenCollapsible(False)
+        self._body_splitter.setStyleSheet(
+            'QSplitter::handle { background: #d9dde3; }'
+            'QSplitter::handle:hover { background: %s; }' % C_ACCENT)
 
         # ---- 左：项目浏览器 ----
         left = QFrame()
@@ -1482,7 +1490,8 @@ class ProjectBrowser:
         self.tree.browser = self
         self.tree.setAlternatingRowColors(False)
         ll.addWidget(self.tree, 1)
-        bl.addWidget(left, 3)
+        left.setMinimumWidth(220)
+        self._body_splitter.addWidget(left)
 
         # 右键菜单（作业入口挂在井节点上）
         self.menu = QMenu(self.win)
@@ -1616,9 +1625,68 @@ class ProjectBrowser:
         self.func_actions.setContentsMargins(0, 2, 0, 0)
         fl2.addLayout(self.func_actions)
         self.right_nb.addTab(func_page, '功能')
-
-        bl.addWidget(right, 2)
+        # 【R178】右侧改为「属性/功能」与「嵌入 logvis」两页：
+        #   选井 → 交互绘图即在右侧原地打开，左树仍可见（系统只有一个主窗口）
+        self.right_host = QStackedWidget()
+        self.right_host.addWidget(right)                 # index 0：属性 / 功能
+        self.logview_page = QWidget()
+        lvp = QVBoxLayout(self.logview_page)
+        lvp.setContentsMargins(2, 2, 2, 2)
+        lvp.setSpacing(2)
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(2, 0, 2, 0)
+        self.logview_title = self._mk_label('交互绘图（logvis）', bold=True)
+        self.logview_title.setStyleSheet('color: %s; font-weight: bold;' % C_ACCENT)
+        btn_back = QPushButton('返回属性')
+        btn_back.setToolTip('收起交互绘图，回到属性 / 功能页（图与布局已自动保存）')
+        btn_back.clicked.connect(self._leave_logview)
+        hdr.addWidget(self.logview_title)
+        hdr.addStretch(1)
+        hdr.addWidget(btn_back)
+        lvp.addLayout(hdr)
+        self.logview_host = QWidget()
+        self.logview_layout = QVBoxLayout(self.logview_host)
+        self.logview_layout.setContentsMargins(0, 0, 0, 0)
+        self.logview_layout.setSpacing(0)
+        lvp.addWidget(self.logview_host, 1)
+        self.right_host.addWidget(self.logview_page)     # index 1：logvis
+        self._lv_pane = None                             # 当前嵌入的 logvis 控件
+        self._lv_menus: list = []                        # 已挂到系统菜单的 logvis 菜单
+        self._lv_menu_root = None
+        self.right_host.setMinimumWidth(360)
+        self._body_splitter.addWidget(self.right_host)
+        self._body_splitter.setStretchFactor(0, 3)
+        self._body_splitter.setStretchFactor(1, 2)
+        self._body_splitter.setSizes([400, 1100])
+        # 用户手动拖过分隔条后，打开/收起绘图不再自动改比例
+        self._body_split_dragged = False
+        self._body_splitter.splitterMoved.connect(
+            lambda *_a: setattr(self, '_body_split_dragged', True))
+        bl.addWidget(self._body_splitter, 1)
+        self._body_layout = bl
         self._root_layout.addWidget(body, 1)
+        # 上次拖动的比例（重启后保持）
+        try:
+            from PyQt5.QtCore import QSettings
+            s = QSettings('logInt', 'project_browser')
+            val = s.value('body_split')
+            if val:
+                sizes = [int(x) for x in str(val).split(',') if str(x).strip()]
+                if len(sizes) == 2 and sizes[0] > 60 and sizes[1] > 120:
+                    self._body_splitter.setSizes(sizes)
+        except Exception:
+            pass
+
+    def _set_body_ratio(self, a: int, b: int):
+        """按比例设左右宽度（用户拖动过的以当前拖动结果为准，仅在切换时给建议值）。"""
+        sp = getattr(self, '_body_splitter', None)
+        if sp is None:
+            return
+        tot = sp.width() or 1600
+        if tot <= 200:
+            tot = 1600
+        sp.setSizes([max(120, int(tot * a / float(a + b))),
+                     max(240, int(tot * b / float(a + b)))])
 
     def _build_output(self):
         out = QFrame()
@@ -1954,7 +2022,18 @@ class ProjectBrowser:
     # ---------------- 功能面板（R86：数据功能 / 解释处理各归一处） ----------------
 
     def _well_out_dir(self, w) -> str:
-        return os.path.join(self.root_dir, w.name) if w else ''
+        """【R183】处理结果目录：已有的结果目录优先（可能挂着原始井名），
+        没有就落在 `<处理结果根>/<井名>`。源只认井目录，结果只认 output。"""
+        if not w:
+            return ''
+        try:
+            from logvis import find_output_dir
+            d = find_output_dir(self.root_dir, w.name)
+            if d:
+                return d
+        except Exception:
+            pass
+        return pcfg.well_output_dir(self.root_dir, w.name)
 
     def _processed_csv(self, w) -> str:
         if not w:
@@ -3969,10 +4048,9 @@ class ProjectBrowser:
             return
         name = os.path.splitext(os.path.basename(path))[0]
         try:
-            win = open_logview(self.win, name, out_dir='',
-                               source_dir=os.path.dirname(path), las_file=path)
-            self._open_logview_windows.append(win)
-            self._log(f'已打开交互绘图：{os.path.basename(path)}（数据源：原始 LAS）')
+            win = self._embed_logview(name, source_dir=os.path.dirname(path),
+                                      las_file=path)
+            self._log(f'交互绘图已在右侧打开：{os.path.basename(path)}（数据源：原始 LAS）')
         except Exception as e:
             import traceback
             self._log(f'交互绘图打开失败：{e}\n{traceback.format_exc(limit=6)}')
@@ -4004,21 +4082,114 @@ class ProjectBrowser:
         self._open_logview_windows = alive
         return alive
 
-    def _ensure_logview_window(self, w: pm.Well):
-        """【R91】取该井的交互绘图窗口：已开则前置，没开则打开。
+    # ---------------- 【R178】嵌入 logvis（系统主界面内单窗口） ----------------
 
-        返回 LogViewWindow 或 None（打开失败/无资料时已写输出区说明）。
-        """
-        for win in self._prune_logview_windows():
+    def _attach_lv_menus(self, pane):
+        """把 logvis 的 5 个菜单挂到系统菜单栏的「绘图」下（只挂一次/一井）。"""
+        try:
+            if self._lv_menu_root is None:
+                self._lv_menu_root = self.win.menuBar().addMenu('绘图(&L)')
+                self._lv_menu_root.setStatusTip('交互绘图（logvis）：文件 / 编辑 / 视图 / 道 / 图头')
+            self._detach_lv_menus()
+            for m in pane.menus():
+                self._lv_menu_root.addMenu(m)
+                self._lv_menus.append(m)
+            self._lv_menu_root.setEnabled(True)
+        except Exception as e:
+            self._log(f'挂接绘图菜单失败：%s' % e)
+
+    def _detach_lv_menus(self):
+        """摘掉挂在系统菜单栏上的 logvis 菜单（不销毁菜单本身）。"""
+        for m in list(self._lv_menus):
             try:
-                if win.isVisible() and win.well_name == w.name:
-                    win.raise_()
-                    win.activateWindow()
-                    return win
+                self._lv_menu_root.removeAction(m.menuAction())
             except Exception:
                 pass
+        self._lv_menus = []
         try:
-            from logvis import open_logview, find_output_dir
+            if self._lv_menu_root is not None:
+                self._lv_menu_root.setEnabled(False)
+        except Exception:
+            pass
+
+    def _leave_logview(self):
+        """收起交互绘图，回到属性页，并把左右宽度比例还原。"""
+        try:
+            self.right_host.setCurrentIndex(0)
+        except Exception:
+            pass
+        if not getattr(self, '_body_split_dragged', False):
+            self._set_body_ratio(3, 2)
+
+    def _embed_logview(self, well_name: str, out_dir: str = '', source_dir: str = '',
+                       las_file: str = '', kind: str = 'qlpt'):
+        """在右侧栏原地打开／切换交互绘图（不新开窗口）。"""
+        from logvis import open_logview
+        # 先摘菜单、再销毁旧控件，避免菜单指向已删除对象
+        self._detach_lv_menus()
+        old = self._lv_pane
+        if old is not None:
+            try:
+                old.setParent(None)
+                old.deleteLater()
+            except Exception:
+                pass
+            self._lv_pane = None
+        pane = open_logview(self.logview_host, well_name, out_dir=out_dir,
+                            source_dir=source_dir, las_file=las_file, kind=kind,
+                            embedded=True)
+        self.logview_layout.addWidget(pane, 1)
+        self._lv_pane = pane
+        self._open_logview_windows = [pane]
+        self.logview_title.setText('交互绘图（logvis） —— %s' % well_name)
+        self.right_host.setCurrentIndex(1)
+        # 打开绘图时把左侧项目树的比例调小，给图让出宽度（用户拖过就不再干预）
+        if not getattr(self, '_body_split_dragged', False):
+            self._set_body_ratio(1, 4)
+        self._attach_lv_menus(pane)
+        try:
+            pane.show()
+        except Exception:
+            pass
+        return pane
+
+    def _lv_data_source(self, name: str, source_dir: str = '') -> str:
+        """【R183】绘图用的**源**目录：只认项目里这口井自己的目录。
+
+        `源 = <项目>/<井>/`（`数据加载`的副本在 `<项目>/sources/<井>/`），
+        `<程序>/output/...` 是处理结果，不当源用。
+        """
+        from pathlib import Path
+        base = os.path.join(self.root_dir, name)
+        copy = os.path.join(self.root_dir, 'sources', name)
+        cands = [base, copy]
+        for c in cands:
+            if os.path.isdir(c):
+                try:
+                    for pat in ('*_processed.csv', '*info.json', '*_interpretation_layers.csv'):
+                        if any(Path(c).glob(pat)):
+                            return c
+                except Exception:
+                    pass
+        for c in cands:
+            if os.path.isdir(c):
+                return c
+        return base
+
+    def _ensure_logview_window(self, w: pm.Well):
+        """【R91/R178】取该井的交互绘图：已在右侧栏打开且同井 → 前置；否则新建。
+
+        返回嵌入的 LogViewWindow 或 None（打开失败/无资料时已写输出区说明）。
+        """
+        try:
+            cur = self._lv_pane
+            if cur is not None and getattr(cur, 'well_name', '') == w.name:
+                self.right_host.setCurrentIndex(1)
+                return cur
+        except Exception:
+            pass
+        try:
+            from logvis import find_output_dir
         except Exception as e:
             self._log(f'交互绘图模块不可用：{e}')
             return None
@@ -4026,15 +4197,24 @@ class ProjectBrowser:
         source_dir = w.source_dir or pcfg.resolve_source_dir(self.root_dir, w.name)
         out_dir = find_output_dir(self.root_dir, w.name)
         las_file = opts.get('las', '')
+        # 【R182】数据加载进井的资料目录（sources/<井>）里有曲线集时，
+        # 让 logvis 直接读它——加载完就在井下出图，不需要另存/另拷。
+        source_dir = self._lv_data_source(w.name, source_dir)
         if not out_dir and not las_file and not source_dir:
             self._log('该井既无产物也无原始资料：请先「数据导入」面板输入源目录')
             return None
+        if not out_dir:
+            # 【R181】井目录就是井数据的家：没有产物也占位，之后所有输出都落这里
+            try:
+                from logvis import ensure_well_out_dir
+                out_dir = ensure_well_out_dir(self.root_dir, w.name)
+            except Exception:
+                out_dir = ''
         try:
-            win = open_logview(self.win, w.name, out_dir=out_dir, source_dir=source_dir,
-                               las_file=las_file)
-            self._open_logview_windows.append(win)
+            win = self._embed_logview(w.name, out_dir=out_dir, source_dir=source_dir,
+                                      las_file=las_file)
             src = '解释产物' if out_dir else ('原始 LAS' if las_file else '源资料(二维)')
-            self._log(f'已打开交互绘图：{w.name}（数据源：{src}）')
+            self._log(f'交互绘图已在右侧打开：{w.name}（数据源：{src}）')
             return win
         except Exception as e:
             import traceback
@@ -4312,15 +4492,19 @@ class ProjectBrowser:
     def _menu_rename_well(self):
         """重命名项目内的井。
 
-        井名 = 项目内标识 = 产物落盘目录名，因此改名时**产物目录一并改名**，
-        保证"作业在项目里做 → 产物回到项目树"的闭环不被改名打断。
+        【R184】井名 = 项目内标识。改名时连三处一起动，保证「源在井目录、
+        结果在 output」两边都对得上：
+          1. 源目录  `<项目>/<旧井>/`  → `<项目>/<新井>/`
+          2. 结果目录 `<程序>/output/<旧>/` → `<程序>/output/<新>/`
+             （旧目录可能挂着原始井名，如 `output/3-SPS-109`）
+          3. 目录里的元数据（info.json / logvis.json）井名与默认图名
         """
         w = self._selected_well()
         if not w:
             self._log('请先选择一口井')
             return
-        new = self._ask_text('重命名井', '新的井名：\n（= 项目内标识，也是产物目录名；'
-                                         '建议与 LAS 记录井名一致）', w.name)
+        new = self._ask_text('重命名井', '新的井名：\n（= 项目内标识，也是源目录与结果目录名）',
+                             w.name)
         if not new or new == w.name:
             return
         reg = pcfg.registered_wells(self.root_dir)
@@ -4331,28 +4515,123 @@ class ProjectBrowser:
         new_dir = os.path.join(self.root_dir, new)
         if os.path.exists(new_dir):
             _qg.warn('重命名井',
-                                   '目标产物目录已存在：\n%s\n\n请先清理或改名。' % new_dir,
+                                   '目标井目录已存在：\n%s\n\n请先清理或改名。' % new_dir,
                                    self.win)
             return
-        # 1) 迁移产物目录
+        # 0) 先定位现有结果目录（可能挂着原始井名），改名后再搬
+        res_old = ''
+        try:
+            from logvis import find_output_dir
+            res_old = find_output_dir(self.root_dir, w.name)
+        except Exception:
+            res_old = ''
+        res_old = res_old or pcfg.well_output_dir(self.root_dir, w.name)
+        res_old_base = os.path.basename(res_old) if res_old else ''
+        res_new = pcfg.well_output_dir(self.root_dir, new)
+        # 1) 迁移源目录
         moved = False
         if os.path.isdir(old_dir):
             try:
                 os.replace(old_dir, new_dir)
                 moved = True
             except Exception as e:
-                self._log('产物目录改名失败：%s' % e)
-        # 2) 迁移项目登记（保留源目录与资料指定）
+                self._log('井目录改名失败：%s' % e)
+        # 1b) 迁移结果目录
+        res_moved = False
+        if res_old and os.path.isdir(res_old) and \
+                os.path.abspath(res_old) != os.path.abspath(res_new):
+            if os.path.exists(res_new):
+                self._log('结果目录已存在，未搬移：%s' % res_new)
+            else:
+                try:
+                    os.makedirs(os.path.dirname(res_new), exist_ok=True)
+                    os.replace(res_old, res_new)
+                    res_moved = True
+                except Exception as e:
+                    self._log('结果目录改名失败：%s' % e)
+        # 2) 迁移项目登记（保留资料指定；没登记过的顺手登记，源=井目录）
         entry = dict(reg.get(w.name) or {})
         src = str(entry.get('source_dir') or w.source_dir or '')
+        if not src and moved:
+            src = new_dir
         if w.name in reg:
             pcfg.remove_well_from_project(self.root_dir, w.name)
         if src:
             extra = {k: v for k, v in entry.items() if k in pcfg.WELL_OPTIONS}
             pcfg.add_well_to_project(self.root_dir, new, src, extra=extra)
-        self._log('井已重命名：%s → %s%s' % (w.name, new, '（产物目录已改名）' if moved else ''))
+        self._log('井已重命名：%s → %s%s%s' % (
+            w.name, new,
+            '（井目录已改名）' if moved else '',
+            '（结果目录已改名）' if res_moved else ''))
+        # 3) 元数据同步：井目录与结果目录各来一遍
+        self._sync_renamed_outputs(new_dir if moved else old_dir, w.name, new)
+        if res_moved and res_old_base:
+            self._sync_renamed_outputs(res_new, res_old_base, new, extra_old=w.name)
         self.refresh()
         self._select_well(new)
+
+    def _sync_renamed_outputs(self, out_dir: str, old: str, new: str,
+                              extra_old: str = ''):
+        """【R180】井改名后同步产物：文件改名 + 文件内井名/默认图名替换。
+
+        只动 `<旧井名>info.json`、`<旧井名>logvis.json` 这类以井名开头的
+        成果文件；曲线数据（*_processed.csv 等）按通配读取，不改名。
+        """
+        if not out_dir or not os.path.isdir(out_dir):
+            return
+        import json as _json
+        try:
+            names = os.listdir(out_dir)
+        except Exception:
+            return
+        for fn in names:
+            low = fn.lower()
+            if not low.startswith(old.lower()):
+                continue
+            if not (low.endswith('info.json') or low.endswith('logvis.json')):
+                continue
+            src = os.path.join(out_dir, fn)
+            dst = os.path.join(out_dir, new + fn[len(old):])
+            try:
+                if os.path.abspath(src) != os.path.abspath(dst) and not os.path.exists(dst):
+                    os.replace(src, dst)
+            except Exception as e:
+                self._log('成果文件改名失败（%s）：%s' % (fn, e))
+                dst = src
+            # 文件内容：井名字段 + 含旧井名的默认图名
+            try:
+                with open(dst, 'r', encoding='utf-8') as f:
+                    obj = _json.load(f)
+            except Exception:
+                continue
+
+            def _fix(o):
+                if isinstance(o, dict):
+                    for k, v in list(o.items()):
+                        kl = str(k).lower()
+                        if kl in ('well_name', 'well', '井名') and isinstance(v, str) \
+                                and (not v.strip() or old.lower() in v.lower()
+                                     or (extra_old and extra_old.lower() in v.lower())):
+                            o[k] = new
+                        elif kl in ('ql_title', 'cmpt_title', 'title') and isinstance(v, str):
+                            t = v
+                            if old.lower() in t.lower():
+                                t = t.replace(old, new)
+                            if extra_old and extra_old.lower() in t.lower():
+                                t = t.replace(extra_old, new)
+                            o[k] = t
+                        else:
+                            _fix(v)
+                elif isinstance(o, list):
+                    for it in o:
+                        _fix(it)
+
+            _fix(obj)
+            try:
+                with open(dst, 'w', encoding='utf-8') as f:
+                    _json.dump(obj, f, ensure_ascii=False, indent=2)
+            except Exception as e:
+                self._log('成果文件内容同步失败（%s）：%s' % (os.path.basename(dst), e))
 
     def _ask_yes_no_cancel(self, title: str, message: str) -> str:
         """三态确认框。返回 'yes' / 'no' / 'cancel'。"""
@@ -4516,6 +4795,15 @@ class ProjectBrowser:
         if self._shutting_down:
             return
         self._shutting_down = True
+        # 【R185】记住左右分栏宽度，下次启动照旧
+        try:
+            from PyQt5.QtCore import QSettings
+            sp = getattr(self, '_body_splitter', None)
+            if sp is not None:
+                QSettings('logInt', 'project_browser').setValue(
+                    'body_split', '%d,%d' % tuple(sp.sizes()))
+        except Exception:
+            pass
         runner = getattr(self, '_job_runner', None)
         if runner is not None:
             try:
@@ -4608,7 +4896,7 @@ def _lv_templates_safe() -> list[str]:
 
 
 def find_lv_out_dir(project_root: str, well_name: str) -> str:
-    """井产物目录（logvis 不可用时回退 <项目根>/<井名>）。"""
+    """井的处理结果目录（logvis 不可用时回退 `<程序>/output/<井名>`）。"""
     try:
         from logvis import find_output_dir
         d = find_output_dir(project_root, well_name)
@@ -4616,7 +4904,7 @@ def find_lv_out_dir(project_root: str, well_name: str) -> str:
             return d
     except Exception:
         pass
-    return os.path.join(project_root, well_name)
+    return pcfg.well_output_dir(project_root, well_name)
 
 
 def launch(root: str = '', source_root: str = '', on_open_well=None,

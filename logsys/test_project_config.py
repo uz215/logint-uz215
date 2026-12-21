@@ -181,6 +181,26 @@ def test_job_command():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_special_job_commands():
+    """R86：气测 / 核磁 / 电成像都走无界面 CLI，输入与井名显式传入。"""
+    print('\n== 专用处理作业命令行构造 ==')
+    for job, flag in (('gas', 'gas'), ('nmr', 'nmr'), ('fmi', 'fmi')):
+        cmd = pjob.build_command(
+            job, r'D:\proj\BET-1', gas_file=r'D:\g.csv', nmr_file=r'D:\n.csv',
+            fmi_file=r'D:\f.png', well_name='BET-1', project_root=r'D:\out')
+        check('%s 走 process_cli.py' % job,
+              any(p.endswith(os.path.join('logsys', 'process_cli.py')) for p in cmd), cmd)
+        check('%s 带井名与项目根' % job,
+              'BET-1' in cmd and r'D:\out' in cmd, cmd)
+        check('%s 带显式输入' % job, '--input' in cmd, cmd)
+        check('%s 不弹 logInt GUI 分支' % job, '--quicklook' not in cmd, cmd)
+    try:
+        pjob.build_command('gas', r'D:\proj\BET-1')
+        check('专用作业缺井名应报错', False)
+    except ValueError:
+        check('专用作业缺井名应报错', True)
+
+
 def test_job_discovery():
     print('\n== 主 LAS / 甲方格式发现 ==')
     tmp = tempfile.mkdtemp(prefix='projjob_')
@@ -232,16 +252,23 @@ def test_well_options():
 
         las = os.path.join(src, 'BET-1_MAIN.las')
         gas = os.path.join(src, 'gas.xlsx')
+        nmr = os.path.join(src, 'nmr.csv')
+        fmi = os.path.join(src, 'fmi.png')
         fmt = os.path.join(src, 'BET-1_qlpt.json')
-        for p in (las, gas, fmt):
+        ml = os.path.join(src, 'BET-1_masterlog.pdf')
+        for p in (las, gas, fmt, nmr, fmi, ml):
             _write(p, 'x' * 20)
 
         check('指定主 LAS 成功', pcfg.set_well_option(root, 'BET-1', 'las', las))
         check('指定气测成功', pcfg.set_well_option(root, 'BET-1', 'gas', gas))
         check('指定出图格式成功', pcfg.set_well_option(root, 'BET-1', 'config', fmt))
+        check('指定核磁成功', pcfg.set_well_option(root, 'BET-1', 'nmr', nmr))
+        check('指定电成像成功', pcfg.set_well_option(root, 'BET-1', 'fmi', fmi))
+        # 【R102/R110】录井图也是井级覆盖项之一，六项齐全才算持久化完整
+        check('指定录井图成功', pcfg.set_well_option(root, 'BET-1', 'masterlog', ml))
 
         opts = pcfg.well_options(root, 'BET-1')
-        check('三项都已持久化', set(opts) == {'las', 'gas', 'config'}, opts)
+        check('六项都已持久化', set(opts) == set(pcfg.WELL_OPTIONS), opts)
         check('路径已绝对化', os.path.isabs(opts.get('las', '')), opts)
         check('值正确', opts.get('gas', '').endswith('gas.xlsx'), opts)
 
@@ -544,6 +571,78 @@ def test_align_products():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_multi_dataset():
+    """【R110】同井多数据集：不同名并存、同名替换、quicklook 可指定 LAS。"""
+    print('\n== R110 同井多数据集 ==')
+    tmp = tempfile.mkdtemp(prefix='projds_')
+    try:
+        root = os.path.join(tmp, 'proj')
+        src = os.path.join(tmp, 'src', 'BET-1')
+        os.makedirs(src)
+        os.makedirs(root)
+        las85 = os.path.join(src, 'BET-1_8.5IN.las')
+        las1225 = os.path.join(src, 'BET-1_12.25IN.las')
+        _write(las85, 'x' * 20)
+        _write(las1225, 'x' * 20)
+
+        r1 = pcfg.add_well_file(root, 'BET-1', las85, 'las', origin=las85)
+        r2 = pcfg.add_well_file(root, 'BET-1', las1225, 'las', origin=las1225)
+        check('两次登记都成功', r1.get('ok') and r2.get('ok'), (r1, r2))
+        check('不同名不互相替换', not r2.get('replaced'), r2)
+        files = pcfg.well_files(root, 'BET-1')
+        las_ds = sorted(f['dataset'] for f in files if f['role'] == 'las')
+        check('同类两条并存', len(las_ds) == 2, las_ds)
+        check('数据集名取文件主干',
+              las_ds == ['BET-1_12.25IN', 'BET-1_8.5IN'], las_ds)
+        # 默认 LAS 指向最近登记的那条（选中井节点时的输入）
+        check('默认 LAS = 最近登记', pcfg.well_options(root, 'BET-1').get('las') ==
+              os.path.abspath(las1225), pcfg.well_options(root, 'BET-1'))
+
+        # 同名同类别（不同文件内容路径）→ 替换那一条
+        las85b = os.path.join(tmp, 'BET-1_8.5IN.las')
+        _write(las85b, 'y' * 30)
+        r3 = pcfg.add_well_file(root, 'BET-1', las85b, 'las', dataset='BET-1_8.5IN')
+        check('同数据集名 → 替换旧条目', r3.get('replaced') == os.path.abspath(las85), r3)
+        las_ds2 = sorted(f['dataset'] for f in pcfg.well_files(root, 'BET-1')
+                         if f['role'] == 'las')
+        check('替换后仍是两条', len(las_ds2) == 2, las_ds2)
+
+        # 显式数据集名（如 "8.5IN"）生效
+        las_c = os.path.join(src, 'BET-1_C.las')
+        _write(las_c, 'z' * 10)
+        r4 = pcfg.add_well_file(root, 'BET-1', las_c, 'las', dataset='12.25IN 加深')
+        check('显式数据集名写入', r4.get('dataset') == '12.25IN 加深', r4)
+
+        # quicklook 命令行把选中数据集的 LAS 显式传入
+        cmd = pjob.build_command('quicklook', src, las_file=las1225)
+        check('quicklook 命令带 --las', '--las' in cmd and las1225 in cmd, cmd)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_dataset_products():
+    """【R110】数据集级产物：CWD 切到 <井>/<数据集>/，成果从 output 层提出。"""
+    print('\n== R110 数据集级产物目录 ==')
+    tmp = tempfile.mkdtemp(prefix='projdp_')
+    try:
+        base = os.path.join(tmp, 'proj', 'BET-1', '12.25IN')
+        las_out = os.path.join(base, 'output', 'BET-1_12.25IN')
+        os.makedirs(os.path.join(las_out, 'crossplots'))
+        _write(os.path.join(las_out, 'BET-1_12.25IN_processed.csv'), 'a,b\n1,2\n')
+        _write(os.path.join(las_out, 'BET-1_12.25IN_quicklook.pdf'), 'pdf')
+        n = pjob.flatten_dataset_output(base)
+        check('整理了一层 output/<LAS井名>', n == 1, n)
+        check('成果提到数据集目录根',
+              os.path.isfile(os.path.join(base, 'BET-1_12.25IN_processed.csv')))
+        check('PDF 一并提上来',
+              os.path.isfile(os.path.join(base, 'BET-1_12.25IN_quicklook.pdf')))
+        check('子目录（交会图）保留',
+              os.path.isdir(os.path.join(base, 'crossplots')))
+        check('空 output 壳被删掉', not os.path.isdir(os.path.join(base, 'output')))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     print('=' * 66)
     print('  项目配置与作业执行器自检')
@@ -552,12 +651,15 @@ def main():
     test_detect()
     test_resolve_priority()
     test_job_command()
+    test_special_job_commands()
     test_job_discovery()
     test_well_options()
     test_path_hygiene()
     test_project_members()
     test_las_well_name()
     test_align_products()
+    test_multi_dataset()
+    test_dataset_products()
     print('\n结果: %d 通过, %d 失败' % (len(PASS), len(FAIL)))
     if FAIL:
         print('失败项:')

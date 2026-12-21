@@ -944,7 +944,11 @@ class SYT5945ReportGenerator:
                         'OIL': '油层',
                         'GAS': '气层', 
                         'OIL_POSSIBLE': '可能含油',
-                        'GAS_POSSIBLE': '可能含气'
+                        'GAS_POSSIBLE': '可能含气',
+                        # 【R166】跨结论合并层
+                        'OIL_WATER': '油水同层',
+                        'OIL_GAS': '油气同层',
+                        'GAS_WATER': '气水同层',
                     }.get(interp_type, interp_type)
                     
                     lines.append(f"    {layer_num:>4d} | {type_cn:<15s} | {start_depth:>8.1f} | {end_depth:>8.1f} | {thickness:>8.1f}")

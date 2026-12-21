@@ -100,6 +100,9 @@ def annotate_calc_curves(data):
     """按标准给酸解 CO2 曲线加语义派生列（保留原始 CALC1/3/5）。"""
     if data is None or len(data) == 0:
         return data
+    # R138: 上游逐列派生会让 DataFrame 高度碎片化；先合并成连续块，
+    # 避免下面继续逐列赋值时触发 pandas PerformanceWarning（数据不变）。
+    data = data.copy()
     if 'CALC1' in data.columns and 'CALC_LIME_CO2' not in data.columns:
         data['CALC_LIME_CO2'] = pd.to_numeric(data['CALC1'], errors='coerce')
     _dol_src = [c for c in ('CALC3', 'CALC5') if c in data.columns]

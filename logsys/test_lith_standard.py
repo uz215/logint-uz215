@@ -1,7 +1,7 @@
 ﻿# -*- coding: utf-8 -*-
 """LITH-2026-11-02-v2 标准规则自检。"""
-import sys, numpy as np, pandas as pd
-sys.path.insert(0, r'D:\360\src')
+import sys, warnings, numpy as np, pandas as pd
+sys.path.insert(0, r'F:\360\src')
 from logsys import lith_standard as ls
 ok=0; fail=0
 def chk(n,c,d=''):
@@ -28,5 +28,17 @@ out=ls.annotate_calc_curves(df.copy())
 chk('派生CALC_LIME_CO2', abs(float(out['CALC_LIME_CO2'].iloc[0])-0.4)<1e-9)
 chk('派生CALC_DOL_CO2(3/5均值)', abs(float(out['CALC_DOL_CO2'].iloc[0])-0.25)<1e-9)
 chk('派生DOL_RATIO', abs(float(out['CALC_DOL_RATIO'].iloc[0])-0.25/0.65)<1e-9)
+frag=pd.DataFrame({'MD':range(64),'CALC1':np.linspace(0.4,0.8,64),
+                   'CALC3':np.linspace(0.3,0.2,64),'CALC5':np.linspace(0.2,0.1,64)})
+for i in range(180):
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        frag['F%d'%i]=np.arange(64)
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    out_frag=ls.annotate_calc_curves(frag)
+_perf=[w for w in caught if issubclass(w.category, pd.errors.PerformanceWarning)]
+chk('碎片化DataFrame不再触发PerformanceWarning', not _perf,
+    '; '.join(str(w.message) for w in _perf[:2]))
 print('\n结果: %d 通过, %d 失败'%(ok,fail))
 sys.exit(0 if fail==0 else 1)

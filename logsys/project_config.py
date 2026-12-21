@@ -37,9 +37,10 @@
 - ``wells``：**已登记的项目成员**（井名 → 源目录 + 资料指定），
   是「把井添加到项目里」这个动作的结果，也是**项目成员名单**本身；
   优先级高于自动探测；
-- ``las`` / ``gas`` / ``config``：**井级资料指定**（手工挑好的主 LAS、气测文件、
-  甲方出图格式），优先级高于自动探测；原启动界面的"手动校正资料"能力
-  随项目界面下沉到井级，保存在这里；
+- ``las`` / ``gas`` / ``config`` / ``nmr`` / ``fmi``：**井级资料指定**（手工挑好的
+  主 LAS、气测、甲方出图格式、核磁、电成像），优先级高于自动探测；原启动界面的
+  "手动校正资料"能力随项目界面下沉到井级，R86 起统一在工作台「功能」页的
+  输入行里写入，不再弹文件对话框；
 - 写入采用**原子替换**（临时文件 + os.replace），避免半截文件；
 - 任何失败都降级为"空配置"，不抛错（与 logsys 约定一致）。
 
@@ -72,18 +73,63 @@ def config_path(root: str) -> str:
 
 
 #: 井级资料覆盖项（手工指定，优先于自动探测）
-WELL_OPTIONS = ('las', 'gas', 'config')
+WELL_OPTIONS = ('las', 'gas', 'config', 'nmr', 'fmi', 'masterlog')
+
+#: 【R182】项目根下这些子目录是程序自用，不参与"井"的判定
+_RESERVED_DIRS = ('sources', 'output', 'templates', 'logs', 'cache', 'temp', 'tmp',
+                  'docs', 'backup', 'bak')
 
 #: 覆盖项的中文标签（GUI 用）
 WELL_OPTION_LABELS = {
     'las': '主 LAS 文件',
     'gas': '气测文件',
     'config': '甲方出图格式',
+    # R86：专用处理模块的井级输入指定
+    'nmr': '核磁数据文件',
+    'fmi': '电成像数据文件',
+    # R102：录井图唯一源（表1/表2 表头、REG CGI 都用这一份）
+    'masterlog': '录井图文件',
 }
 
 
 def _empty_config() -> dict:
     return {'version': CONFIG_VERSION, 'source_roots': [], 'wells': {}}
+
+
+def program_output_root() -> str:
+    """程序的处理结果根目录（`<程序目录>/output`）。
+
+    用户口径：**源只认项目里的井目录**（`<项目>/<井>`），``output`` 放的是
+    处理结果（曲线集/层表/图/报告），二者不混。
+    """
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        'output')
+
+
+def output_root(root: str = '') -> str:
+    """处理结果根：项目配置 ``output_root`` 优先，其次程序 ``output``。
+
+    项目根本身若就是程序 ``output``（默认项目），直接用它，避免出现
+    ``output/output``。
+    """
+    try:
+        cfg = load_config(root) if root else {}
+    except Exception:
+        cfg = {}
+    v = str((cfg or {}).get('output_root') or '').strip()
+    if v:
+        return os.path.abspath(v)
+    prog = program_output_root()
+    if root and os.path.abspath(root) == os.path.abspath(prog):
+        return prog
+    return prog
+
+
+def well_output_dir(root: str, well_name: str) -> str:
+    """某井的处理结果目录 ``<处理结果根>/<井名>``（不保证存在）。"""
+    if not well_name:
+        return ''
+    return os.path.join(output_root(root), well_name)
 
 
 def load_config(root: str) -> dict:
@@ -113,6 +159,10 @@ def load_config(root: str) -> dict:
         for name, val in wells.items():
             if isinstance(val, dict):
                 cfg['wells'][str(name)] = dict(val)
+    # 【R184】处理结果根（可选，缺省用程序 output）
+    ov = str(raw.get('output_root') or '').strip()
+    if ov:
+        cfg['output_root'] = ov
     return cfg
 
 
@@ -128,6 +178,9 @@ def save_config(root: str, cfg: dict) -> bool:
         'wells': {str(k): dict(v) for k, v in (cfg.get('wells') or {}).items()
                   if isinstance(v, dict) and v},
     }
+    # 【R184】处理结果根可随项目配置（<程序>/output 之外的盘位）
+    if str(cfg.get('output_root') or '').strip():
+        data['output_root'] = os.path.abspath(str(cfg['output_root']).strip())
     try:
         os.makedirs(os.path.dirname(p), exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), suffix='.tmp')
@@ -162,6 +215,9 @@ def bind_well(root: str, well_name: str, source_dir: str,
     for k in WELL_OPTIONS:
         if old.get(k):
             entry[k] = old[k]
+    # 【R94】文件登记清单必须跟着走：换源目录不代表丢掉已加载的资料文件
+    if old.get('files'):
+        entry['files'] = list(old['files'])
     if extra:
         for k, v in extra.items():
             if v:
@@ -177,6 +233,203 @@ def unbind_well(root: str, well_name: str) -> bool:
         del cfg['wells'][str(well_name)]
         return save_config(root, cfg)
     return True
+
+
+#: 【R110】井级资料角色：**同类别可多条，但数据集名必须唯一**。
+#:   旧规则（R94）是"一个类别只留一条、新文件替换旧文件"，一口井只能有一份
+#:   LAS；实际资料常有多趟测井（8.5IN / 12.25IN、不同测井公司），必须并列。
+#:   现在按 ``(role, dataset)`` 去重：
+#:     · 不同名 → 多条并存（同一口井下多个数据集）；
+#:     · 同名同类别 → 替换那一条（重名即"更新这份数据"）。
+#:   数据集名默认取文件名主干，可用 ``dataset_name`` 显式指定（如 "8.5IN"）。
+FILE_ROLES = ('las', 'gas', 'masterlog', 'test', 'nmr', 'fmi', 'config', 'doc')
+
+FILE_ROLE_LABELS = {
+    'las': '测井数据',
+    'gas': '气测数据',
+    'masterlog': '录井图',
+    'test': '测试数据',
+    'nmr': '核磁数据',
+    'fmi': '电成像数据',
+    'config': '出图配置',
+    'doc': '基础资料',
+}
+
+#: 可加载的文件类型（选文件对话框的过滤器）
+LOAD_EXTS = ('.las', '.las2', '.dlis', '.xlsx', '.xls', '.csv', '.txt', '.dat', '.prn',
+             '.doc', '.docx', '.pdf', '.json', '.md')
+
+
+def file_role(path: str) -> str:
+    """按文件名/扩展名判定资料类别（决定占哪个唯一槽位）。
+
+    判定顺序即优先级：录井图 → 测试/试油 → 气测 → 核磁 → 成像 → 测井 LAS。
+    同类文件无论多少份，只会占用同一个槽位，后加载的替换先加载的。
+    """
+    low = os.path.basename(str(path or '')).lower()
+    ext = os.path.splitext(low)[1]
+    if 'masterlog' in low or '录井图' in low:
+        return 'masterlog'
+    if any(k in low for k in ('dst', 'wft', 'mdt', '试油', '测试', 'samplechart',
+                              'paramperf', 'testemunh', 'samplechart')):
+        return 'test'
+    if any(k in low for k in ('gas', 'gasav', 'gasconv', 'crom', 'analise', '气测', 'chrom')):
+        return 'gas'
+    if any(k in low for k in ('nmr', 'cmr', '核磁')):
+        return 'nmr'
+    if any(k in low for k in ('fmi', 'emi', 'image', '成像')):
+        return 'fmi'
+    if ext in ('.las', '.las2'):
+        return 'las'
+    if ext == '.dlis':
+        return 'las'
+    if any(k in low for k in ('config', 'qlpt', '出图格式')):
+        return 'config'
+    if ext in ('.xlsx', '.xls', '.csv', '.txt', '.dat', '.prn'):
+        return 'test'
+    return 'doc'
+
+
+def default_dataset_name(path: str, role: str = '') -> str:
+    """【R110】数据集默认名：取文件名主干（去掉扩展名），与类别标签区分开。
+
+    数据集名是**井内唯一**的显示名，也是"选哪个数据集跑作业"的依据，
+    因此必须能区分同一类的多份文件（例如两趟测井的 LAS）。
+    """
+    base = os.path.basename(str(path or ''))
+    stem = os.path.splitext(base)[0].strip() or base
+    return stem
+
+
+def well_files(root: str, well_name: str) -> list[dict]:
+    """读取该井已登记的资料文件清单（空=尚未按文件加载过）。"""
+    cfg = load_config(root)
+    entry = (cfg.get('wells') or {}).get(str(well_name)) or {}
+    out = []
+    for it in (entry.get('files') or []):
+        if not isinstance(it, dict):
+            continue
+        p = str(it.get('path') or '')
+        role = str(it.get('role') or 'doc')
+        if not p:
+            continue
+        out.append({'role': role, 'path': p,
+                    'name': str(it.get('name') or os.path.basename(p)),
+                    'dataset': str(it.get('dataset') or default_dataset_name(p, role)),
+                    'origin': str(it.get('origin') or '')})
+    return out
+
+
+def add_well_file(root: str, well_name: str, path: str, role: str = '',
+                  origin: str = '', dataset: str = '') -> dict:
+    """登记一个资料文件到某口井（**同类别可多条，数据集名唯一**）。
+
+    【R110】去重键 = ``(role, dataset)``：
+      · 同名同类别的旧条目被替换（``replaced`` 返回旧路径）；
+      · 不同名则**并存** —— 一口井下可以有多个数据集，但名字必须不同。
+    返回 ``{'ok', 'role', 'dataset', 'replaced', 'renamed'}``。
+    只改配置登记，不复制、不删除任何文件。
+    """
+    p = os.path.abspath(str(path or ''))
+    role = str(role or '') or file_role(p)
+    if role not in FILE_ROLES:
+        role = 'doc'
+    if not os.path.isfile(p):
+        return {'ok': False, 'role': role, 'dataset': '', 'replaced': '',
+                'error': '文件不存在'}
+    cfg = load_config(root)
+    name = str(well_name)
+    entry = dict((cfg.get('wells') or {}).get(name) or {})
+    files = [it for it in (entry.get('files') or []) if isinstance(it, dict)]
+    _want = str(dataset or '').strip() or default_dataset_name(p, role)
+    # 显式给了数据集名 → 同名视作"更新这份数据"，直接替换那一条；
+    # 只在**默认名**（文件主干）撞车时才为新文件自动加序号，避免悄悄覆盖。
+    _explicit = bool(str(dataset or '').strip())
+    _same_path = os.path.normcase(p)
+    _taken = {str(it.get('dataset') or default_dataset_name(str(it.get('path') or ''), role))
+              for it in files
+              if str(it.get('role') or 'doc') == role
+              and os.path.normcase(str(it.get('path') or '')) != _same_path}
+    ds = _want
+    if not _explicit:
+        _k = 2
+        while ds in _taken:
+            ds = '%s (%d)' % (_want, _k)
+            _k += 1
+    replaced = ''
+    keep = []
+    for it in files:
+        same_path = os.path.normcase(str(it.get('path') or '')) == os.path.normcase(p)
+        it_role = str(it.get('role') or 'doc')
+        it_ds = str(it.get('dataset') or default_dataset_name(str(it.get('path') or ''), it_role))
+        # 同一路径 → 更新这一条；同类别同名（且不是这份文件）→ 被这次替换
+        if same_path or (it_role == role and it_ds == ds):
+            replaced = str(it.get('path') or '') or replaced
+            continue
+        keep.append(it)
+    keep.append({'role': role, 'path': p, 'name': os.path.basename(p),
+                 'dataset': ds, 'origin': str(origin or '')})
+    entry['files'] = keep
+    # 【R98】加载即关联：把**用户选文件时所在的原始目录**自动作为该井的
+    # 原始资料目录（不是项目内的 sources 副本目录），QuickLook / 快速解释
+    # 直接有目录可扫，不必再手工填「数据导入」的源目录。
+    if not entry.get('source_dir'):
+        cand = ''
+        o = str(origin or '')
+        if o:
+            od = os.path.dirname(os.path.abspath(o))
+            if os.path.isdir(od):
+                cand = od
+        if not cand:
+            d = os.path.dirname(p)
+            cand = d if os.path.isdir(d) else ''
+        if cand:
+            entry['source_dir'] = cand
+    # 【R98】加载文件即自动关联源目录：QuickLook 扫的就是这个目录，
+    #   否则井提示「未关联原始资料目录」。已在用的源目录优先保留，不来回改。
+    if not entry.get('source_dir'):
+        d = os.path.dirname(p)
+        if d and os.path.isdir(d):
+            entry['source_dir'] = d
+    # 与旧接口保持一致：las/gas 等选项同步指向**最近登记**的那一条（默认数据集），
+    #  作业若没指定数据集就走它，行为与 R109 之前一致。
+    if role in WELL_OPTIONS:
+        entry[role] = p
+        _defs = dict(entry.get('dataset_defaults') or {})
+        _defs[role] = ds
+        entry['dataset_defaults'] = _defs
+    cfg['wells'][name] = entry
+    ok = save_config(root, cfg)
+    return {'ok': bool(ok), 'role': role, 'dataset': ds, 'replaced': replaced,
+            'renamed': bool(_want != ds)}
+
+
+def remove_well_file(root: str, well_name: str, path: str) -> bool:
+    """从登记清单里移除一个资料文件（不动磁盘文件）。"""
+    cfg = load_config(root)
+    name = str(well_name)
+    entry = dict((cfg.get('wells') or {}).get(name) or {})
+    p = os.path.normcase(os.path.abspath(str(path or '')))
+    keep = [it for it in (entry.get('files') or [])
+            if isinstance(it, dict) and os.path.normcase(str(it.get('path') or '')) != p]
+    entry['files'] = keep
+    for k in WELL_OPTIONS:
+        if os.path.normcase(str(entry.get(k) or '')) == p:
+            entry.pop(k, None)
+    cfg['wells'][name] = entry
+    return save_config(root, cfg)
+
+
+def wells_with_files(root: str) -> dict[str, list[dict]]:
+    """全部已登记文件清单（井名 → 文件列表），供扫描时按登记造数据集。"""
+    cfg = load_config(root)
+    return {str(k): [it for it in (v.get('files') or []) if isinstance(it, dict)]
+            for k, v in (cfg.get('wells') or {}).items()
+            if isinstance(v, dict) and v.get('files')}
+
+
+def raise_config_version(cfg: dict) -> dict:
+    return cfg
 
 
 def add_source_root(root: str, source_root: str) -> bool:
@@ -376,11 +629,14 @@ def project_member_names(root: str) -> list[str]:
 
     项目不是"目录里有什么"，而是"**登记了哪些井**"。两者的并集才是
     完整成员名单 —— 新加进来的井还没有产物目录，只存在于登记里。
+    程序自用目录（sources/output/templates…）不是井，一律排除。
     """
     names = set(registered_wells(root).keys())
     try:
         for e in os.listdir(os.path.abspath(root)):
             if e.startswith('.') or e.startswith('_'):
+                continue
+            if e.lower() in _RESERVED_DIRS:
                 continue
             if os.path.isdir(os.path.join(os.path.abspath(root), e)):
                 names.add(e)

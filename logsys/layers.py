@@ -66,6 +66,14 @@ def build_layers(data: pd.DataFrame, min_thick: float = 0.4,
     itp = df['INTERPRETATION'].map(_norm_label)
     lith = _col(df, 'LITHOLOGY', 'LITHOLOGY_MC')
     phi = _col(df, 'PHI', 'POR', 'PHI_DISP')
+    # 【R105 单位统一】层表 PHI_MEAN 与解释所用 PHI 同单位（小数）。
+    # 若回退到 POR/PHI_DISP 且为百分数（中位 >1.5），先归一为小数，
+    # 避免同一张层表出现 10.52 与 0.0104 并存。
+    try:
+        if len(phi) and float(pd.to_numeric(phi, errors='coerce').median()) > 1.5:
+            phi = pd.to_numeric(phi, errors='coerce') / 100.0
+    except (TypeError, ValueError):
+        pass
     sw = _col(df, 'Sw', 'SW', 'SW_DISP')
     rt = _col(df, 'RT', 'RD', 'LLD')
     conf = _col(df, 'PLATE_CONF', 'LITH_MC_CONF', 'INTERPRETATION_SCORE')

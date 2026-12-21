@@ -8,7 +8,7 @@
     "note": "鏈枃浠朵负 quick look 蹇€熻В閲婂浘鐨勫浘鐗堝畾涔夛紝鍗曢〉杈撳嚭锛氶〉棣栦负鏍锋湰寮忕珫鎺掕浆缃俊鎭〃锛堣〃1 浜曚綅 15 瀛楁 + 琛? 娴嬮噺 12 瀛楁锛宭abel 绔栨帓+value 绔栨帓锛夛紝鍙充晶绔栨帓鏍囬鍧楋紙姣斾緥灏?涓绘爣棰?浜曞悕/鍏徃锛屼粠鍙冲埌宸︼級锛岄殢鍚庡厤璐ｅ０鏄庡師鏂囥€丅OREHOLE/CASING 骞舵帓 3 鍒楄〃銆丩EGEND 涓ゅ垪鍥句緥锛岄殢鍚庝负绠€鍖栨鍥俱€備綔鍥炬椂 logvis 鐩存帴璇诲彇鏈浘鐗堝苟鎶婅В鏋愯繃绋嬪弬鏁板寲锛歨eader.fields_v 瀹氫箟涓ょ粍绔栨帓琛ㄥ瓧娈碉紙label/src/key/fmt/suffix锛夛紝header.title_block 瀹氫箟鍙充晶绔栨帓鏍囬鍧楋紝header.layout 瀹氫箟甯冨眬姣斾緥涓庡瓧鍙凤紝legend 瀹氫箟鍥句緥椤?鍒楁暟/鍏嶈矗澹版槑锛涙湭閰嶇疆鐨勯敭鐢ㄤ唬鐮佸唴缃粯璁ゅ€硷紱鐢叉柟鏍煎紡鍙樺寲鏃舵敼鏈枃浠跺嵆鍙紝鏃犻渶鏀逛唬鐮併€傚浘澶村乏涓?鍙充笂鍥炬爣闅忎簳鐨勪笟涓诲姩鎬佹洿鎹紙src 鏍圭洰褰?company.png / contractor.png 鏂囦欢鍚嶄紭鍏堬紝鍏舵 symbol 鐩綍锛夈€?"
   },
   "figure": {
-    "figwidth_inch": 24,
+    "figwidth_inch": 24.0,
     "dpi": 150,
     "curve_scale": {
       "m": "1:200",
@@ -27,7 +27,7 @@
       "ft": 480
     },
     "las_height_cm": 40,
-    "title_height_cm": 2,
+    "title_height_cm": 2.0,
     "logo_width_frac": 0.045,
     "icon_row_frac": 0.055,
     "logo_inner_frac": 0.008,
@@ -526,16 +526,10 @@
         "enabled": true
       },
       {
-        "id": "POR2",
-        "name": "孔隙度道(2)",
-        "width": 0.6,
-        "enabled": true
-      },
-      {
         "id": "CALIB",
         "name": "标定道",
         "width": 0.9,
-        "enabled": true
+        "enabled": "auto"
       },
       {
         "id": "GAS",
@@ -574,9 +568,6 @@
       },
       "SW": {
         "name": "含水饱和度道"
-      },
-      "POR2": {
-        "name": "孔隙度道(2)"
       },
       "CALIB": {
         "name": "标定道"

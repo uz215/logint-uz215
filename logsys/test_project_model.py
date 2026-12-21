@@ -60,6 +60,26 @@ def test_variable_colors():
     # 电阻率对数刻度
     check('RT 为对数刻度', pm.classify_variable('RT')['scale'] == 'log')
 
+    # 【R85】解释产物 = 曲线变量：矿物含量(逐点数值) / 岩性定名(定性代码)
+    for col, fam, scale in (
+            ('VOL_CALCITE', '方解石含量', 'linear'),
+            ('VOL_DOLOM', '白云石含量', 'linear'),
+            ('VOL_ANHY', '硬石膏含量', 'linear'),
+            ('VOL_QUARTZ', '石英含量', 'linear'),
+            ('VOL_CLAY', '粘土含量', 'linear'),
+            ('LITHOLOGY_MC', '岩性定名(蒙特卡洛)', 'qualitative'),
+            ('CORE_LITH', '岩心录井岩性', 'qualitative'),
+            ('NPOR', '中子孔隙度(解释)', 'linear')):
+        v = pm.classify_variable(col)
+        check('%s → 族「%s」/%s' % (col, fam, scale),
+              v['family'] == fam and v['scale'] == scale, v)
+    # 前缀兜底：未精确登记的矿物/岩性列也归入解释族
+    v = pm.classify_variable('VOL_SOMETHING')
+    check('VOL_* 前缀 → 矿物含量族', v['family'] == '矿物含量' and v['unit'] == 'v/v', v)
+    v = pm.classify_variable('LITHOLOGY_EXTRA')
+    check('LITHOLOGY* 前缀 → 岩性解释族', v['family'] == '岩性解释'
+          and v['scale'] == 'qualitative', v)
+
 
 # ---------------------------------------------------------------- 扫描
 
@@ -201,6 +221,73 @@ def test_source_datasets():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ---------------------------------------------------------------- R87 变量归属
+
+def test_variable_attribution():
+    """【R87】解释产物曲线变量归并到「输入的那个 LAS / DLIS」数据集节点下。"""
+    print('\n== R87 变量归属（输入 LAS / DLIS） ==')
+    tmp = tempfile.mkdtemp(prefix='projm_attr_')
+    try:
+        root = os.path.join(tmp, 'output')
+        os.makedirs(os.path.join(root, 'W1'))
+        src = os.path.join(tmp, 'src', 'W1')
+        os.makedirs(src)
+        with open(os.path.join(src, 'W1.las'), 'w', encoding='utf-8') as f:
+            f.write('~Version Information\nVERS. 2.0 : x\n'
+                    '~Well Information\nSTRT.M : 1000.0\nSTOP.M : 1010.0\n'
+                    'WELL. W1 : Well\n~Curve Information\n'
+                    'DEPT.M : Depth\nGR.API : Gamma Ray\n~ASCII\n1000.0 50.0\n')
+        with open(os.path.join(root, 'W1', 'W1_processed.csv'), 'w', encoding='utf-8') as f:
+            f.write('MD,GR,RT,LITHOLOGY,INTERPRETATION,VOL_CALCITE\n'
+                    '1000.0,50.0,20.0,sandstone,OIL,0.3\n')
+        w = pm.scan_well(os.path.join(root, 'W1'), src)
+        src_ds = [d for d in w.source_datasets if d.dtype == 'source']
+        check('识别到输入 LAS 数据集', len(src_ds) == 1, [d.name for d in src_ds])
+        if src_ds:
+            ds = src_ds[0]
+            names = [v.name for v in ds.variables]
+            check('解释产物变量挂在输入 LAS 下',
+                  all(x in names for x in ('LITHOLOGY', 'INTERPRETATION',
+                                           'VOL_CALCITE', 'RT')), names)
+            check('输入曲线仍在该数据集下', 'GR' in names, names)
+            curve = next((d for d in w.datasets if d.dtype == 'curve'), None)
+            check('产物曲线集不再重复列变量',
+                  curve is not None and not curve.variables,
+                  len(curve.variables) if curve else None)
+            check('产物曲线集写明归并去向',
+                  curve is not None and '归并' in (curve.note or ''), curve.note if curve else '')
+            lith = next((v for v in ds.variables if v.name == 'LITHOLOGY'), None)
+            check('岩性变量是解释产物且带族/图例',
+                  lith is not None and lith.origin == 'interpretation'
+                  and lith.group == '岩性族' and lith.legend_id == 'LITHOLOGY'
+                  and lith.draw_mode == 'qualitative', lith)
+            check('解释变量 source_file 指向输入 LAS',
+                  lith is not None and lith.source_file == ds.path)
+            gr = next((v for v in ds.variables if v.name == 'GR'), None)
+            check('输入变量 origin=measured', gr is not None and gr.origin == 'measured')
+            sel = pm.conditional_select(pm.Project('p', root, [w]), group='岩性族')
+            check('按族条件选择命中', bool(sel.get('W1')), sel)
+
+        # DLIS 场景：二进制输入也作为变量归属容器
+        os.makedirs(os.path.join(root, 'W2'))
+        src2 = os.path.join(tmp, 'src', 'W2')
+        os.makedirs(src2)
+        with open(os.path.join(src2, 'W2.dlis'), 'wb') as f:
+            f.write(b'\x00\x01DLIS-BINARY\x00\xff')
+        with open(os.path.join(root, 'W2', 'W2_processed.csv'), 'w', encoding='utf-8') as f:
+            f.write('MD,GR,INTERPRETATION\n1000.0,50.0,GAS\n')
+        w2 = pm.scan_well(os.path.join(root, 'W2'), src2)
+        dlis = [d for d in w2.source_datasets if d.dtype == 'source']
+        check('识别到输入 DLIS 数据集', len(dlis) == 1, [d.name for d in dlis])
+        if dlis:
+            check('DLIS 数据集名为原始测井 DLIS', dlis[0].name == '原始测井 DLIS')
+            check('解释产物变量挂在 DLIS 下',
+                  'INTERPRETATION' in [v.name for v in dlis[0].variables],
+                  [v.name for v in dlis[0].variables])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ---------------------------------------------------------------- 过滤/分组/选择
 
 def test_filter_group_select():
@@ -328,6 +415,53 @@ def test_registered_wells():
         shutil.rmtree(src, ignore_errors=True)
 
 
+def test_multi_datasets():
+    """【R110】同井多数据集：不同名并列成节点；数据集产物子目录各成一节点。"""
+    print('\n== R110 同井多数据集 ==')
+    tmp = tempfile.mkdtemp(prefix='projmd_')
+    src = tempfile.mkdtemp(prefix='srcmd_')
+    try:
+        sdir = os.path.join(src, 'MULTI')
+        os.makedirs(sdir)
+        for tag in ('8.5IN', '12.25IN'):
+            with open(os.path.join(sdir, 'MULTI_%s.las' % tag), 'w') as f:
+                f.write('~Version Information\nVERS. 2.0\n'
+                        '~Well Information\nSTRT.MS : 1000.0\nSTOP.MS : 1200.0\n'
+                        'WELL. MULTI\n~Curve Information\nDEPT.M : Depth\nGR.API : GR\n'
+                        '~ASCII\n1000.0 50.0\n1000.5 52.0\n')
+        wdir = os.path.join(tmp, 'MULTI')
+        os.makedirs(wdir)
+        # 默认数据集产物（顶层）
+        with open(os.path.join(wdir, 'MULTI_processed.csv'), 'w') as f:
+            f.write('DEPT,GR\n1,50\n')
+        # 非默认数据集的产物子目录
+        ddir = os.path.join(wdir, '12.25IN')
+        os.makedirs(ddir)
+        with open(os.path.join(ddir, 'MULTI_processed.csv'), 'w') as f:
+            f.write('DEPT,GR\n1,60\n')
+        reg = {'MULTI': [
+            {'role': 'las', 'path': os.path.join(sdir, 'MULTI_8.5IN.las'),
+             'dataset': 'MULTI_8.5IN'},
+            {'role': 'las', 'path': os.path.join(sdir, 'MULTI_12.25IN.las'),
+             'dataset': 'MULTI_12.25IN'}]}
+        p = pm.scan_project(tmp, source_map={'MULTI': sdir}, registered=reg,
+                            file_map={'MULTI': reg['MULTI']})
+        w = [x for x in p.wells if x.name == 'MULTI'][0]
+        src_ds = [d for d in w.source_datasets if d.dtype == 'source']
+        check('两个 LAS 数据集并列', len(src_ds) == 2,
+              [d.name for d in src_ds])
+        check('节点名=数据集名且不重名',
+              sorted(d.name for d in src_ds) == ['MULTI_12.25IN', 'MULTI_8.5IN'],
+              [d.name for d in src_ds])
+        sub = [d for d in w.datasets if d.name.startswith('12.25IN ·')]
+        check('数据集产物子目录独立成节点', len(sub) == 1, [d.name for d in w.datasets])
+        check('子目录产物路径指向该数据集目录',
+              sub and sub[0].path.startswith(ddir), sub[0].path if sub else '')
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(src, ignore_errors=True)
+
+
 def main():
     print('=' * 66)
     print('  项目-井模型自检')
@@ -336,10 +470,12 @@ def main():
     test_scan()
     test_status_with_source()
     test_source_datasets()
+    test_variable_attribution()
     test_filter_group_select()
     test_summary()
     test_robustness()
     test_registered_wells()
+    test_multi_datasets()
     print('\n结果: %d 通过, %d 失败' % (len(PASS), len(FAIL)))
     if FAIL:
         print('失败项:')

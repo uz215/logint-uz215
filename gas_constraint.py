@@ -37,6 +37,42 @@ import pandas as pd
 
 logger = logging.getLogger("gas_constraint")
 
+_LAS_TEXT_ERROR_TOKENS = ('#DIV/0!', '#VALUE!', '#N/A', '#NAME?',
+                          '#REF!', '#NUM!', '#NULL!')
+
+
+def _read_las_sanitized(path):
+    """读取 LAS 前替换数据段里的 Excel 错误记号（#DIV/0! 等）为 -999.25。
+
+    【R153】独立气测流程（logsys/process_cli.py → gas_constraint）也会直接
+    lasio.read 气测 LAS；3-SPS-109D 的 BH/CH/C1C2…SECGAS 8 列含 #DIV/0!，
+    lasio 会把整列保留为字符串，并在日志刷 8 条 "Could not convert curve"。
+    与 logInt.read_las_sanitized 同口径，替换后再交 lasio 转 float/NaN。
+    """
+    import lasio
+    from io import StringIO
+    from pathlib import Path
+    text = Path(path).read_text(encoding='utf-8', errors='replace')
+    lines = text.splitlines()
+    start = 0
+    for i, line in enumerate(lines):
+        if line.strip().upper().startswith('~A'):
+            start = i + 1
+            break
+    n_fix = 0
+    for i in range(start, len(lines)):
+        line = lines[i]
+        for tok in _LAS_TEXT_ERROR_TOKENS:
+            if tok in line:
+                n_fix += line.count(tok)
+                line = line.replace(tok, '-999.25')
+        lines[i] = line
+    if n_fix:
+        logger.info("气测 LAS 数据段 Excel 错误记号替换: %d 个 → NaN (%s)",
+                    n_fix, os.path.basename(str(path)))
+    return lasio.read(StringIO('\n'.join(lines)))
+
+
 # ----------------------------------------------------------------------------
 # 气测组分列归一化映射（原始列名(去空格/换行/小写/去单位) -> 标准名）
 # ----------------------------------------------------------------------------
@@ -609,8 +645,7 @@ def load_gas_file(path: str) -> pd.DataFrame:
         df = read_gas_text_table(path)
     elif ext == ".las":
         try:
-            import lasio
-            las = lasio.read(path)
+            las = _read_las_sanitized(path)
             df = las.df().reset_index()
         except Exception as e:
             raise RuntimeError(f"读取 LAS 气测文件失败: {e}")
