@@ -1000,11 +1000,15 @@ def test_depth_ticks_10m():
     check('R185 T2谱道逐深度绿色填充谱带',
           'fill_between(' in log_src and "set_xscale('log')" in log_src,
           'fill_between' in log_src)
-    check('R186 T2谱道采用Techlog组合道序',
-          all(k in log_src for k in ('T2 Distribution, RT',
-                                     'T2 Cutoff', '[T2CUTOFF]',
-                                     'T2 Logarithmic Mean', '[T2LM] RT')),
+    check('R187 T2谱道采用Techlog CMRT-B组合道序',
+          all(k in log_src for k in ('Cable Tension (TENS)',
+                                     '(GR_EDTC)', 'CMRP_3MS / TCMR / CMFF',
+                                     'SDR Permeability (KSDR)',
+                                     'T2 Distribution (Diffusion Included)')),
           'track titles' in log_src)
+    check('R187 T2谱逐深度灰线基线与向上填充',
+          "ax.axhline(float(y)" in log_src and 'd[i] - amp' in log_src,
+          'baseline fill' in log_src)
     check('R185 T2谱道 10 m 主刻度',
           'np.ceil(lo / 10.0)' in log_src, '10m' in log_src)
 

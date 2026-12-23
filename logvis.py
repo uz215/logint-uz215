@@ -19801,11 +19801,13 @@ def visualize_nmr_t2_spectrum_log(depth, t2_centers, t2_spectra, well_name='NMR'
                                   output_dir='output', t2_distribution=None,
                                   t2_values=None, t2_cutoff=None,
                                   clay_cutoff_ms=3.0, depth_scale=200.0,
-                                  dpi=160, auxiliary_curves=None):
-    """R186: Techlog 同款核磁组合道图。
+                                  dpi=160, auxiliary_curves=None,
+                                  reference_curves=None):
+    """R187: 按 Techlog CMRT-B 1:200 原图重绘核磁组合道与 T2 Distribution。
 
-    道序：深度 / T2 Distribution, RT / T2 Cutoff / T2 Logarithmic Mean /
-    T2 谱（绿色填充谱带 + 红色 cutoff）。单张长图，不分页。
+    道序：深度 / TENS / GR_EDTC / 孔隙度(CMRP_3MS,TCMR,CMFF) / KSDR /
+    T2 Distribution（绿色向上填充谱带 + 黄色 T2LM + 红色 T2CUTOFF）。
+    谱道横轴 0.3-3000 ms 对数；逐深度灰线为基线；单张长图不分页。
     """
     d = np.asarray(depth, dtype=float)
     c = np.asarray(t2_centers, dtype=float)
@@ -19814,14 +19816,15 @@ def visualize_nmr_t2_spectrum_log(depth, t2_centers, t2_spectra, well_name='NMR'
         logger.warning('T2 谱测井道输入不匹配，跳过：%s', well_name)
         return None
     _proc_setup()
+    aux = auxiliary_curves or {}
+    refs = reference_curves or {}
     blue = '#0060a8'
+    green = '#00a000'
+    yellow = '#ffd700'
     x = np.asarray(c, dtype=float)
     mx = np.isfinite(x) & (x > 0)
     x = x[mx]
-    spec = np.nan_to_num(s, nan=0.0, posinf=0.0, neginf=0.0)[:, mx]
-    spec = np.clip(spec, 0, None)
-    pos = spec[spec > 0]
-    vmax = max(float(np.percentile(pos, 99.5)) if pos.size else 1.0, 1e-12)
+    spec = np.clip(np.nan_to_num(s, nan=0.0, posinf=0.0, neginf=0.0)[:, mx], 0, None)
     cut = None
     cut_arr = None
     if t2_cutoff is not None:
@@ -19832,7 +19835,7 @@ def visualize_nmr_t2_spectrum_log(depth, t2_centers, t2_spectra, well_name='NMR'
             cut_arr = cv[:d.size]
             good = cv[np.isfinite(cv) & (cv > 0)]
             cut = float(np.nanmedian(good)) if good.size else None
-    widths = [0.85, 1.35, 1.15, 1.50, 3.25]
+    widths = [0.85, 0.95, 1.00, 1.35, 1.10, 3.60]
     fig, axes, fig_h = _techlog_depth_canvas(d, widths, depth_scale, dpi)
     try:
         lo, hi = float(np.floor(d.min())), float(np.ceil(d.max()))
@@ -19842,7 +19845,7 @@ def visualize_nmr_t2_spectrum_log(depth, t2_centers, t2_spectra, well_name='NMR'
             ax.set_yticks(major_ticks)
             ax.set_yticks(minor_ticks, minor=True)
             ax.tick_params(axis='y', labelsize=6)
-        ax_dep, ax_dist, ax_cut, ax_tlm, ax = axes
+        ax_dep, ax_tens, ax_gr, ax_por, ax_perm, ax = axes
         for ax2 in axes[1:]:
             ax2.tick_params(axis='y', labelleft=False)
         ax_dep.set_ylabel('深度 (m)', fontsize=7)
@@ -19851,71 +19854,105 @@ def visualize_nmr_t2_spectrum_log(depth, t2_centers, t2_spectra, well_name='NMR'
         ax_dep.set_xticks([])
         ax_dep.set_title('DEPTH', fontsize=7, loc='left', pad=2)
 
-        dist = np.asarray(t2_distribution, dtype=float) if t2_distribution is not None \
-            else spec.sum(axis=1)
-        if dist.size != d.size:
-            dist = np.full(d.size, np.nan)
-        dist = np.nan_to_num(dist, nan=0.0, posinf=0.0, neginf=0.0)
-        dist = np.clip(dist, 0, None)
-        dmax = max(float(np.percentile(dist[dist > 0], 99.5)) if np.any(dist > 0) else 1.0, 1e-6)
-        ax_dist.set_xlim(0, dmax * 1.12)
-        ax_dist.fill_betweenx(d, 0, dist, color='green', alpha=0.7, lw=0)
-        ax_dist.plot(dist, d, color='green', lw=0.6)
-        ax_dist.set_xticks([0, dmax * 0.5, dmax])
-        ax_dist.set_xticklabels(['0', '%.2f' % (dmax * 0.5), '%.2f' % dmax], fontsize=6)
-        ax_dist.set_title('T2 Distribution, RT', fontsize=7, loc='left', pad=2, color=blue)
+        def _curve(source, key):
+            v = source.get(key)
+            if v is None:
+                return None
+            v = np.asarray(v, dtype=float)
+            if v.size == d.size:
+                return v
+            return None
 
-        ax_cut.set_xscale('log')
-        ax_cut.set_xlim(1, 5000)
-        ax_cut.set_xticks([1, 10, 100, 1000])
-        ax_cut.set_xticklabels(['1', '10', '100', '1000'], fontsize=6)
-        if cut_arr is not None:
-            ax_cut.plot(np.clip(cut_arr, 1, 5000), d, color='red', lw=0.7)
-        elif cut is not None and np.isfinite(cut) and cut > 0:
-            ax_cut.axvline(cut, color='red', lw=0.9)
-        ax_cut.set_title('T2 Cutoff\n[T2CUTOFF]', fontsize=6.5, loc='left', pad=2, color=blue)
+        tens = _curve(aux, 'tens')
+        ax_tens.set_xlim(3000, 13000)
+        ax_tens.set_xticks([3000, 8000, 13000])
+        ax_tens.set_xticklabels(['3000', '8000', '13000'], fontsize=6)
+        if tens is not None:
+            ax_tens.plot(tens, d, color='black', lw=0.55)
+        ax_tens.set_title('Cable Tension (TENS)\n3000-13000 lbf',
+                          fontsize=6.5, loc='left', pad=2, color=blue)
 
+        gr = _curve(aux, 'gr_edtc')
+        if gr is None:
+            gr = _curve(aux, 'ecgr_edtc')
+        ax_gr.set_xlim(0, 150)
+        ax_gr.set_xticks([0, 75, 150])
+        ax_gr.set_xticklabels(['0', '75', '150'], fontsize=6)
+        if gr is not None:
+            ax_gr.plot(gr, d, color=green, lw=0.55)
+        ax_gr.set_title('Calibrated Gamma Ray\n(GR_EDTC) 0-150 gAPI',
+                        fontsize=6.5, loc='left', pad=2, color=blue)
+
+        tcmr = _curve(refs, 'tcmr')
+        if tcmr is None:
+            tcmr = np.asarray(t2_distribution, dtype=float) if t2_distribution is not None else None
+        cmrp = _curve(refs, 'cmrp_3ms')
+        cmff = _curve(refs, 'cmff')
+        if cmff is None:
+            cmff = _curve(refs, 'ffi')
+        ax_por.set_xlim(0, 40)
+        ax_por.set_xticks([0, 20, 40])
+        ax_por.set_xticklabels(['0', '20', '40'], fontsize=6)
+        if cmrp is not None:
+            ax_por.fill_betweenx(d, 0, np.clip(np.nan_to_num(cmrp) * 100, 0, 40),
+                                 color='#4a90d9', alpha=0.55, lw=0)
+        if cmff is not None:
+            ax_por.plot(np.clip(np.nan_to_num(cmff) * 100, 0, 40), d,
+                        color='red', lw=0.5, ls='--')
+        if tcmr is not None:
+            ax_por.plot(np.clip(np.nan_to_num(tcmr) * 100, 0, 40), d,
+                        color='black', lw=0.6)
+        ax_por.set_title('CMRP_3MS / TCMR / CMFF\n0-40 pu',
+                         fontsize=6.5, loc='left', pad=2, color=blue)
+
+        ksdr = _curve(refs, 'ksdr')
+        ax_perm.set_xscale('log')
+        ax_perm.set_xlim(0.1, 1000)
+        ax_perm.set_xticks([0.1, 1, 10, 100, 1000])
+        ax_perm.set_xticklabels(['0.1', '1', '10', '100', '1000'], fontsize=6)
+        if ksdr is not None:
+            kv = np.clip(np.nan_to_num(ksdr, nan=0.1), 0.1, 1000)
+            ax_perm.fill_betweenx(d, 0.1, kv, color='#4a90d9', alpha=0.55, lw=0)
+            ax_perm.plot(kv, d, color='black', lw=0.45)
+        ax_perm.set_title('SDR Permeability (KSDR)\n0.1-1000 mD',
+                          fontsize=6.5, loc='left', pad=2, color=blue)
+
+        step = float(np.median(np.diff(np.sort(d)))) if d.size > 1 else 1.0
+        amp_ref = max(0.02, float(np.percentile(spec[spec > 0], 99.5)) if np.any(spec > 0) else 0.02)
+        for i in np.flatnonzero(spec.max(axis=1) > 0):
+            amp = np.clip(spec[i] / amp_ref, 0, 1.2) * step * 2.6
+            ax.fill_between(x, d[i], d[i] - amp,
+                            color=green, lw=0, alpha=0.9, rasterized=True, zorder=1)
+        stride = 1 if d.size <= 3000 else 2
+        for y in d[::stride]:
+            ax.axhline(float(y), color='0.55', lw=0.18, zorder=2)
         tlm = np.asarray(t2_values, dtype=float) if t2_values is not None else None
+        if tlm is None or tlm.size != d.size:
+            tlm = _curve(refs, 't2lm')
         if tlm is None or tlm.size != d.size:
             with np.errstate(divide='ignore', invalid='ignore'):
                 w = np.sum(spec, axis=1)
                 tlm = np.exp(np.sum(spec * np.log(x)[None, :], axis=1) / np.where(w > 0, w, np.nan))
-        tlm = np.nan_to_num(tlm, nan=np.nan, posinf=np.nan, neginf=np.nan)
-        ax_tlm.plot(tlm, d, color='green', lw=0.6)
-        ax_tlm.set_xscale('log')
-        ax_tlm.set_xlim(1, 3000)
-        ax_tlm.set_xticks([1, 10, 100, 1000])
-        ax_tlm.set_xticklabels(['1', '10', '100', '1000'], fontsize=6)
-        ax_tlm.set_title('T2 Logarithmic Mean\n[T2LM] RT', fontsize=6.5,
-                         loc='left', pad=2, color=blue)
-
-        stride = max(1, int(np.ceil(d.size / 700.0)))
-        for y in d[::stride]:
-            ax.axhline(float(y), color='0.82', lw=0.12, zorder=0)
-        step = float(np.median(np.diff(np.sort(d)))) if d.size > 1 else 1.0
-        half = max(step * 1.10, 1e-6)
-        for i in np.flatnonzero(spec.max(axis=1) > 0):
-            amp = np.clip(spec[i] / vmax, 0, 1.0) * half
-            ax.fill_between(x, d[i] - amp, d[i] + amp,
-                            color='green', alpha=0.7, lw=0, rasterized=True, zorder=1)
+        ax.plot(tlm, d, color=yellow, lw=0.75, zorder=4)
         ax.set_xscale('log')
-        ax.set_xlim(0.2, 5000.0)
-        ax.set_xticks([0.2, 1.0, 10.0, 100.0, 1000.0, 5000.0])
-        ax.set_xticklabels(['0.2', '1', '10', '100', '1000', '5000'], fontsize=6)
+        ax.set_xlim(0.3, 3000.0)
+        ax.set_xticks([0.3, 1, 10, 100, 1000, 3000])
+        ax.set_xticklabels(['0.3', '1', '10', '100', '1000', '3000'], fontsize=6)
         ax.set_xlabel('T2 (ms)', fontsize=7, labelpad=1)
-        ax.set_title('T2 SPECTRUM', fontsize=7, loc='left', pad=2, color=blue)
-        ax.text(0.02, 0.96, 'T2 Distribution 0.2-5000 ms',
-                transform=ax.transAxes, va='top', ha='left', fontsize=7,
-                color=blue, bbox=dict(fc='white', ec='none', alpha=0.75))
-        if cut is not None and np.isfinite(cut) and cut > 0:
-            ax.axvline(cut, color='red', lw=0.9, zorder=3)
-            ax.text(0.98, 0.02, 'T2 CUTOFF %.1f ms' % cut,
+        ax.set_title('T2 Distribution (Diffusion Included)\n'
+                     '-0.02  0  0.02 ft3/ft3  |  63 bins  |  T2LM / T2CUTOFF 0.3-3000 ms',
+                     fontsize=6.5, loc='left', pad=2, color=blue)
+        if cut_arr is not None:
+            ax.plot(np.clip(cut_arr, 0.3, 3000), d, color='red', lw=0.9, zorder=5)
+        elif cut is not None and np.isfinite(cut) and cut > 0:
+            ax.axvline(cut, color='red', lw=0.9, zorder=5)
+            ax.text(0.98, 0.02, 'T2CUTOFF %.1f ms' % cut,
                     transform=ax.transAxes, ha='right', va='bottom', fontsize=7,
                     color='red', bbox=dict(fc='white', ec='none', alpha=0.75))
         clay = float(clay_cutoff_ms)
         if clay > 0:
-            ax.axvline(clay, color='red', lw=0.6, ls='--', zorder=3)
-        fig.suptitle('%s  |  CMR NMR T2 SPECTRUM  |  1:%d' % (
+            ax.axvline(clay, color='red', lw=0.5, ls='--', zorder=5)
+        fig.suptitle('%s  |  CMRT-B Depth Log Main Format  |  1:%d' % (
                          well_name, int(depth_scale)),
                      fontsize=9, y=1.0 - 0.18 / fig_h)
         out = os.path.join(_proc_dir(output_dir), '%s_t2_spectrum_log.png' % well_name)
@@ -20172,6 +20209,7 @@ def visualize_nmr_results(depth, t2_centers, t2_spectra, well_name='NMR',
     if t2_spectrum_log:
         _add(visualize_nmr_t2_spectrum_log, d, t2_centers, t2_spectra, well_name, out_dir,
              t2_distribution=porosity, t2_values=t2_values, t2_cutoff=t2_cutoff,
+             auxiliary_curves=auxiliary_curves, reference_curves=reference_curves,
              depth_scale=t2_spectrum_depth_scale, dpi=160)
     _add(visualize_nmr_techlog, d, t2_centers, t2_spectra, well_name, out_dir,
          porosity=porosity, t2_values=t2_values,
