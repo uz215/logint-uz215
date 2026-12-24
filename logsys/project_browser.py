@@ -2948,6 +2948,9 @@ class ProjectBrowser:
                 ('数据清洗', '单位归一 + 缺测/非法值 + 深度整理', self._show_func_clean),
                 ('数据质检', '深度/曲线/值域检查并出报告', self._show_func_qc),
                 ('数据导出', '曲线集导出 CSV / XLSX / LAS / DLIS', self._show_func_export),
+                ('DLIS 读取与编辑…',
+                 '独立打开任意 DLIS 文件：二维通道 / 曲线编辑 / 真实回写 / 导出 LAS',
+                 self._menu_dlis_tool),
                 ('变量库', '族 → 分支变量 → 图例：增删改与绘图方式',
                  self._show_func_catalog)):
             if label is None:
@@ -3655,6 +3658,55 @@ class ProjectBrowser:
             ('导出 DLIS', lambda: self._func_export_run('dlis')),
         ])
 
+    def _menu_dlis_tool(self):
+        """【R190】数据菜单独立功能：读取/修改任意 DLIS 文件。
+
+        有选中井时预填该井的源 DLIS 或产物 `<井名>.dlis`；无井/无 DLIS 时
+        打开空窗口，仍可浏览磁盘上任意 DLIS 文件。
+        """
+        try:
+            from dlis_tool_gui import DlisToolWindow
+        except Exception as e:
+            self._log(f'DLIS 工具不可用：{e}')
+            return
+        init = ''
+        w = self._selected_well()
+        if w is not None:
+            try:
+                from logvis import find_output_dir
+                out_dir = find_output_dir(self.root_dir, w.name)
+                src_dir = w.source_dir or pcfg.resolve_source_dir(self.root_dir, w.name)
+                for d in (out_dir, src_dir):
+                    if not d or not os.path.isdir(d):
+                        continue
+                    for cand in (os.path.join(d, f'{w.name}.dlis'),
+                                 os.path.join(d, f'{w.name}_interpreted.dlis')):
+                        if os.path.isfile(cand):
+                            init = cand
+                            break
+                    if not init:
+                        for base, dirs, files in os.walk(d):
+                            dirs[:] = [x for x in dirs if not x.startswith('.')]
+                            for fn in sorted(files):
+                                if fn.lower().endswith('.dlis'):
+                                    init = os.path.join(base, fn)
+                                    break
+                            if init:
+                                break
+                    if init:
+                        break
+            except Exception:
+                pass
+        try:
+            win = DlisToolWindow(self.win, init_file=init)
+            win.show()
+            # 非模态工具窗必须保留引用，避免被 GC 回收
+            self._dlis_tool_win = win
+            self._log('DLIS 读取与编辑已打开%s'
+                      % (f'（预填：{os.path.basename(init)}）' if init else '（可打开任意 DLIS 文件）'))
+        except Exception as e:
+            self._log(f'DLIS 工具打开失败：{e}')
+
     def _show_func_job(self, job_type: str):
         """作业功能页：只做说明与二次执行，**不再是必经步骤**（R110）。
 
@@ -4197,6 +4249,13 @@ class ProjectBrowser:
         source_dir = w.source_dir or pcfg.resolve_source_dir(self.root_dir, w.name)
         out_dir = find_output_dir(self.root_dir, w.name)
         las_file = opts.get('las', '')
+        # 【R190】没显式登记原始 LAS 时，优先把井名成果 LAS 交给 logvis 出图
+        if not las_file:
+            try:
+                from logvis import find_well_las
+                las_file = find_well_las(out_dir, w.name)
+            except Exception:
+                pass
         # 【R182】数据加载进井的资料目录（sources/<井>）里有曲线集时，
         # 让 logvis 直接读它——加载完就在井下出图，不需要另存/另拷。
         source_dir = self._lv_data_source(w.name, source_dir)

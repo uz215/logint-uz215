@@ -10300,6 +10300,7 @@ class WellData:
     out_dir: str = ''                # 产物目录
     source_dir: str = ''             # 原始资料目录
     origin: str = ''                 # 'processed' | 'las' | ''
+    las_path: str = ''               # 【R190】实际读取的 LAS 路径
     note: str = ''
     arrays: dict[str, ArrayData] = field(default_factory=dict)   # 【R82】二维数据
 
@@ -10445,6 +10446,16 @@ def find_processed_csv(out_dir: str, well_name: str) -> str:
     return _first_existing(out_dir, [f'{well_name}_processed.csv', '*_processed.csv'])
 
 
+def find_well_las(out_dir: str, well_name: str) -> str:
+    """【R190】按井名定位成果 LAS：<井名>.las 优先，兼容 _interpreted.LAS。"""
+    if not out_dir or not well_name:
+        return ''
+    return _first_existing(out_dir, [
+        f'{well_name}.las', f'{well_name}.LAS',
+        f'{well_name}_interpreted.LAS', f'{well_name}_interpreted.las',
+    ])
+
+
 def find_layers_csv(out_dir: str, well_name: str) -> str:
     return _first_existing(out_dir, [
         f'{well_name}_interpretation_layers.csv',
@@ -10494,10 +10505,12 @@ def _depth_unit_of(info: dict, df) -> str:
 
 
 def load_well_data(well_name: str, out_dir: str = '', source_dir: str = '',
-                   las_file: str = '') -> WellData:
+                   las_file: str = '', prefer_las: bool = True) -> WellData:
     """装配一口井的绘图数据。
 
-    优先用解释曲线集（processed.csv）；没有则回退读原始 LAS。
+    【R190】默认优先从井名 LAS（`<井名>.las`）读数据出图；无成果 LAS 时
+    回退解释曲线集 processed.csv，再回退 las_file / 原始 LAS。
+    显式传 ``prefer_las=False`` 可恢复旧的 CSV 优先口径。
     """
     import pandas as pd
 
@@ -10519,14 +10532,33 @@ def load_well_data(well_name: str, out_dir: str = '', source_dir: str = '',
     wd.info = _read_json(p_info)
     wd.layers = _read_csv(p_layers)
 
-    df = _read_csv(p_csv) if p_csv else None
-    if df is not None and df.empty:
-        df = None
+    p_las = las_file if (las_file and os.path.isfile(las_file)) else (
+        find_well_las(out_dir, well_name) if prefer_las else '')
+    df = None
+    las_index_name = ''
+    if p_las:
+        try:
+            las = read_las_sanitized(p_las)
+            ldf = las.df()
+            las_index_name = str(ldf.index.name or '')
+            df = ldf.reset_index()
+            wd.las_path = p_las
+            wd.note = ('曲线来自井名 LAS 产物' if os.path.basename(p_las).lower()
+                       == f'{well_name}.las'.lower() else '曲线来自 LAS')
+        except Exception as e:
+            wd.note = f'LAS 读取失败：{e}'
 
-    if df is None and las_file and os.path.exists(las_file):
+    if df is None or df.empty:
+        df = _read_csv(p_csv) if p_csv else None
+        if df is not None and df.empty:
+            df = None
+    if df is None and las_file and os.path.exists(las_file) and las_file != p_las:
         try:
             las = read_las_sanitized(las_file)
-            df = las.df().reset_index()
+            ldf = las.df()
+            las_index_name = str(ldf.index.name or '')
+            df = ldf.reset_index()
+            wd.las_path = las_file
             wd.note = '曲线来自原始 LAS（无解释曲线集）'
         except Exception as e:
             wd.note = f'LAS 读取失败：{e}'
@@ -10541,10 +10573,11 @@ def load_well_data(well_name: str, out_dir: str = '', source_dir: str = '',
             wd.note = (wd.note + '；' if wd.note else '') + f'二维数据装配失败：{e}'
         return wd
 
-    # 深度列：优先 MD，其次常见深度列名
+    # 深度列：优先 MD，其次常见深度列名与 LAS 索引名
     depth_col = None
-    for cand in (DEPTH_COLUMN, 'DEPT', 'DEPTH', 'MD_'):
-        if cand in df.columns:
+    for cand in (DEPTH_COLUMN, 'DEPT', 'DEPTH', 'MD_', 'DEPTH_M', 'DEPTH_FT',
+                 las_index_name):
+        if cand and cand in df.columns:
             depth_col = cand
             break
     if depth_col is None:
@@ -10555,7 +10588,7 @@ def load_well_data(well_name: str, out_dir: str = '', source_dir: str = '',
     wd.df = df
     wd.depth = df[depth_col].to_numpy(dtype=float)
     wd.depth_unit = _depth_unit_of(wd.info, df)
-    wd.origin = 'processed' if p_csv else 'las'
+    wd.origin = 'las' if wd.las_path else ('processed' if p_csv else 'las')
     # 【R82】二维装配：宽表折叠 / nmr_results / 源 DLIS 的 2D 通道
     try:
         wd.arrays = collect_well_arrays(out_dir=out_dir, source_dir=source_dir,
@@ -11960,16 +11993,25 @@ def save_layer_edits(out_dir, well_name, layers, df=None, depth_col='MD',
         res['error'] = (res['error'] + '；' if res['error'] else '') + f'留档写盘失败：{e}'
 
     # ③ 成果 LAS（本模块的最终交付：层号/层顶底/结论都在里面）
-    las_path = _first_existing(out_dir, [f'{base}_interpreted.LAS',
+    # 【R190】主产物按井名命名 <井名>.las，供 logvis 直接读取出图；
+    # 同步 _interpreted.LAS 兼容副本，不破坏既有索引/清单引用。
+    las_path = _first_existing(out_dir, [f'{base}.las', f'{base}.LAS',
+                                         f'{base}_interpreted.LAS',
                                          f'{base}_interpreted.las'])
     if not las_path:
-        las_path = os.path.join(out_dir, f'{base}_interpreted.LAS')
+        las_path = os.path.join(out_dir, f'{base}.las')
     try:
         out_df = apply_layers_to_df(df, order, depth_col=depth_col) if df is not None else None
         if out_df is not None:
             _backup_once(las_path)
             write_las_from_df(out_df, las_path, well=well_name, info=info,
                               depth_col=depth_col)
+            compat = os.path.join(out_dir, f'{base}_interpreted.LAS')
+            if os.path.abspath(las_path) != os.path.abspath(compat):
+                try:
+                    shutil.copy2(las_path, compat)
+                except OSError:
+                    pass
             res['las'] = las_path
             res['las_written'] = True
     except Exception as e:
@@ -20768,13 +20810,20 @@ def visualize_nmr_project(well_name, out_dir='', source_dir='',
     target = str(output_dir or base or 'output')
     p_csv = str(processed_csv or os.path.join(base, '%s_processed.csv' % well_name))
     n_csv = str(nmr_csv or os.path.join(base, '%s_nmr_results_latest.csv' % well_name))
+    # 【R190】无 processed.csv 时回退按井名读成果 LAS 的核磁标量
     if not os.path.exists(p_csv) and not os.path.exists(n_csv):
-        logger.warning('核磁项目出图：找不到 %s / %s', p_csv, n_csv)
-        return []
+        p_las = find_well_las(base, well_name)
+        if not p_las:
+            logger.warning('核磁项目出图：找不到 %s / %s / <井名>.las', p_csv, n_csv)
+            return []
+        p_csv = p_las
     scalars = {}
     if os.path.exists(p_csv):
         try:
-            pdf = pd.read_csv(p_csv, encoding='utf-8-sig')
+            if p_csv.lower().endswith(('.las', '.las2')):
+                pdf = read_las_sanitized(p_csv).df().reset_index()
+            else:
+                pdf = pd.read_csv(p_csv, encoding='utf-8-sig')
             dep_col = next((c for c in ('MD', 'DEPTH', 'Depth') if c in pdf.columns), None)
             if dep_col:
                 scalars['depth'] = pd.to_numeric(pdf[dep_col], errors='coerce').values

@@ -314,7 +314,7 @@ def export_curves(csv_path: str, out_dir: str, well: str, fmt: str = 'csv',
                     continue
                 las_cols.append(c)
             data = data[las_cols]
-            path = os.path.join(out_dir, '%s_export.las' % well)
+            path = os.path.join(out_dir, '%s.las' % well)
             with open(path, 'w', encoding='utf-8') as f:
                 f.write('\n'.join(_las_header(data, well, las_cols)) + '\n')
                 for row in data.itertuples(index=False, name=None):
@@ -324,7 +324,7 @@ def export_curves(csv_path: str, out_dir: str, well: str, fmt: str = 'csv',
         elif ext == 'dlis':
             # DLIS 走 dliswriter：标量 1D、数组列 2D（dimension 自动）
             from logint.dlis_tool import DlisTool
-            path = os.path.join(out_dir, '%s_export.dlis' % well)
+            path = os.path.join(out_dir, '%s.dlis' % well)
             tool = DlisTool()
             tool.df = data
             tool.info = {'well': well}

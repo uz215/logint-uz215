@@ -21715,10 +21715,14 @@ class WellLogProcessor:
             # 导致后续处理只能靠曲线反演猜套管段。
             # 完善的 LAS 应该在 ~PARAMETER 段写入 CSIZ/CDF/CADT，
             # 这样套管信息随文件流转，换井/换软件都可靠。
+            # 【R190】主产物按井名命名：<井名>.las / <井名>.dlis，
+            # 供 logvis 直接从 LAS 读数据出图；同时保留 _interpreted 兼容副本。
+            import shutil as _shutil
             try:
+                _las_main = well_output_dir / f"{well_name}.las"
                 _las_ok = export_las_with_casing(
                     self.results['processed_data'],
-                    well_output_dir / f"{well_name}_interpreted.LAS",
+                    _las_main,
                     casing_info=self.results.get('casing_info', {}),
                     well_name=well_name,
                     depth_unit=self.config.get('depth_unit', 'ft')
@@ -21727,20 +21731,30 @@ class WellLogProcessor:
                     source_dir=str((self.config or {}).get('source_dir') or '')
                     if isinstance(getattr(self, 'config', None), dict) else '')
                 if _las_ok:
+                    self.results['interpreted_las'] = _las_ok
+                    try:
+                        _shutil.copy2(_las_main, well_output_dir / f"{well_name}_interpreted.LAS")
+                    except OSError:
+                        pass
                     logger.info('带套管头的 LAS 已导出: %s', _las_ok)
             except Exception as _le:
                 logger.warning('导出带套管头的 LAS 失败（不影响 CSV）: %s', _le)
 
-            # 【R144】DLIS 作为 LAS 的二维补充：NMR T2/阵列电阻率等
+            # 【R144/R190】DLIS 作为 LAS 的二维补充：NMR T2/阵列电阻率等
             # 多维曲线在 LAS 里只能压扁，DLIS 可保留 (深度, 元素) 维度。
             try:
+                _dlis_main = well_output_dir / f"{well_name}.dlis"
                 _dlis_ok = export_dlis_with_interpretation(
                     self.results['processed_data'],
-                    well_output_dir / f"{well_name}_interpreted.dlis",
+                    _dlis_main,
                     well_name=well_name,
                     well_info=_wi_for_las)
                 if _dlis_ok:
                     self.results['interpreted_dlis'] = _dlis_ok
+                    try:
+                        _shutil.copy2(_dlis_main, well_output_dir / f"{well_name}_interpreted.dlis")
+                    except OSError:
+                        pass
                     logger.info('解释成果 DLIS 已导出: %s', _dlis_ok)
             except Exception as _de:
                 logger.warning('导出解释成果 DLIS 失败（不影响 CSV/LAS）: %s', _de)
