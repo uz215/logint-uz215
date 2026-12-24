@@ -590,6 +590,9 @@ class DlisTool:
         if new in self._require_df().columns:
             raise ValueError(f'曲线已存在: {new}')
         self._require_df().rename(columns={old: new}, inplace=True)
+        # 原始值快照同步跟随，否则重命名后「恢复原值」会静默失效
+        if self._original_df is not None and old in self._original_df.columns:
+            self._original_df.rename(columns={old: new}, inplace=True)
         # 曲线单位/描述同步跟随，避免导出 LAS 后单位丢失
         ch_info = ((self.info.get('parameter') or {}).get('channel_info') or {})
         if old in ch_info:
@@ -601,6 +604,8 @@ class DlisTool:
         if curve_name == 'DEPTH':
             raise ValueError('深度列不可删除')
         self._require_df().drop(columns=[curve_name], inplace=True)
+        if self._original_df is not None and curve_name in self._original_df.columns:
+            self._original_df.drop(columns=[curve_name], inplace=True)
 
     def set_curve(self, curve_name: str, values) -> None:
         """整列替换曲线：支持标量、等长序列或逐行数组。"""
@@ -624,8 +629,9 @@ class DlisTool:
     def restore_curve(self, curve_name: str) -> None:
         """把单条曲线恢复为刚读入时的原始值。"""
         self._check_curve(curve_name)
-        if self._original_df is not None and curve_name in self._original_df.columns:
-            self._require_df()[curve_name] = self._original_df[curve_name].values
+        if self._original_df is None or curve_name not in self._original_df.columns:
+            raise ValueError(f'曲线 {curve_name} 无原始值快照可恢复')
+        self._require_df()[curve_name] = self._original_df[curve_name].values
 
     def curve_summary(self, curve_name: str) -> Dict[str, Any]:
         """曲线统计：数点、有效/空值、极值/均值、维度与单位。"""

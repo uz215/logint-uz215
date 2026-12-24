@@ -314,6 +314,20 @@ _V: list[tuple] = [
     ('LAYER_LABEL', '层名', 'layer', '', 'flag', 'FLAG', [], '解释产物'),
     ('IS_CASING', '套管井段', 'layer', '', 'flag', 'FLAG', [], ''),
     ('VALID_CURVES_COUNT', '有效曲线数', 'layer', '', 'flag', 'FLAG', [], ''),
+    # 专项解释产物（R188 声/电成像 + 核磁联合解释，special_interpretation.py）
+    ('NMR_MFI', '可动流体指数', 'nmr', 'v/v', 'linear', '', [], 'R188 FFI/TCMR'),
+    ('NMR_BVI_FRAC', '束缚流体比例', 'nmr', 'v/v', 'linear', '', [], 'R188 (BVI+CBW)/TCMR'),
+    ('NMR_K_mD', '核磁解释渗透率', 'nmr', 'mD', 'log', '', [], 'R188 SDR 优先/Coates 补缺，未岩心标定'),
+    ('NMR_LONG_FRAC', '长T2组分比例', 'nmr', 'v/v', 'linear', '', [], 'R188 >100ms 组分/TCMR'),
+    ('NMR_PORE_THROAT_UM', '孔喉半径(联合解释)', 'nmr', 'um', 'log', '', [], 'R188 需岩心标定'),
+    ('NMR_RES_CLASS', '核磁储层有效性', 'results', '', 'qualitative', 'NMR_RES_CLASS', [], 'R188 专项解释产物'),
+    ('IMG_FRAC_SCORE', '成像裂缝联合评分', 'image', '', 'linear', '', [], 'R188 双证1.0/单证0.6'),
+    ('IMG_FRAC_CONF', '成像裂缝置信度', 'results', '', 'qualitative', 'IMG_FRAC_CONF', [], 'R188 专项解释产物'),
+    ('IMG_SHMAX_AZ', '最大水平主应力方位', 'image', 'deg', 'linear', '', [], 'R188 崩落方位±90°(轴向0~180°)'),
+    ('IMG_BREAKOUT_FLAG', '综合井壁崩落标志', 'image', '', 'linear', '', [], 'R188 电/声合并'),
+    ('IMG_OVERGAUGE', '井壁扩径标志', 'image', '', 'linear', '', [], 'R188 声成像井径判定'),
+    ('SPECIAL_INTERPRETATION', '专项综合解释结论', 'results', '', 'qualitative', 'SPECIAL_INTERPRETATION', [], 'R188 专项解释产物'),
+    ('CROSS_CHECK', '专项交叉复核提示', 'results', '', 'qualitative', 'CROSS_CHECK', [], 'R188 文本提示，只提示不改判'),
 ]
 
 
@@ -367,6 +381,41 @@ _DEFAULT_LEGENDS: list[dict] = [
          ['LAYER|层|层界', '层界', '#8d6e63'],
          ['GOOD|有效|合格', '有效', '#2e7d32'],
          ['BAD|无效|不合格', '无效', '#c62828'],
+     ]},
+    {'id': 'NMR_RES_CLASS', 'name': '核磁储层有效性图例', 'note': 'R188 NMR_RES_CLASS 定性道使用',
+     'codes': [
+         ['有效储层（好）|EFFECTIVE_GOOD|GOOD', '有效储层（好）', '#1a9850'],
+         ['有效储层（中等）|EFFECTIVE_FAIR|FAIR', '有效储层（中等）', '#a6d96a'],
+         ['可动流体高（渗透率未标定）|MFI_HIGH_UNCAL', '可动流体高（未标定）', '#66c2a5'],
+         ['可动流体中（渗透率未标定）|MFI_MID_UNCAL', '可动流体中（未标定）', '#fee08b'],
+         ['低效/致密|LOW_EFF|TIGHT', '低效/致密', '#fdae61'],
+         ['高束缚水（渗透率未标定）|HIGH_BVI_UNCAL', '高束缚水（未标定）', '#fc8d59'],
+         ['非储层|NON_RESERVOIR', '非储层', '#9e9e9e'],
+         ['无资料|NO_DATA', '无资料', '#eceff1'],
+     ]},
+    {'id': 'IMG_FRAC_CONF', 'name': '成像裂缝置信图例', 'note': 'R188 IMG_FRAC_CONF 定性道使用',
+     'codes': [
+         ['双证（张开裂缝高置信）|HIGH_CONF', '双证（张开裂缝高置信）', '#c0392b'],
+         ['单证（电成像：需排除泥质条带/层理）|FMI_ONLY', '单证（电成像）', '#e67e22'],
+         ['单证（声成像：需排除井壁粗糙/扩径）|UBI_ONLY', '单证（声成像）', '#f39c12'],
+         ['未发育|NONE_FRAC', '未发育', '#eceff1'],
+         ['无资料|NO_DATA|无', '无资料', '#bdbdbd'],
+     ]},
+    {'id': 'SPECIAL_INTERPRETATION', 'name': '专项综合解释图例', 'note': 'R188 SPECIAL_INTERPRETATION 定性道使用',
+     'codes': [
+         ['裂缝型有效储层|FRACTURED_RES', '裂缝型有效储层', '#7b241c'],
+         ['常规有效储层|CONVENTIONAL_RES', '常规有效储层', '#1a9850'],
+         ['低效储层|LOW_EFF_RES', '低效储层', '#f4d03f'],
+         ['高束缚水低产|HIGH_BVI', '高束缚水低产', '#e67e22'],
+     ]},
+    {'id': 'CROSS_CHECK', 'name': '交叉复核提示图例', 'note': 'R188 CROSS_CHECK 提示文本道使用',
+     'codes': [
+         ['电/声成像双证张开裂缝：裂缝型储层，注意漏失与产能贡献|FRAC_HC', '裂缝型油气层', '#c0392b'],
+         ['成像显示张开裂缝，复核裂缝型储层/井壁漏失|FRAC_NON_HC', '非油气层但裂缝发育', '#d35400'],
+         ['核磁可动流体偏低，复核流体结论与产能|LOW_MFI', '油气层但可动流体偏低', '#f39c12'],
+         ['核磁渗透率<1.0 mD，复核产能与渗透率标定|LOW_PERM|核磁渗透率', '油气层但渗透率过低', '#e67e22'],
+         ['高束缚水/低可动流体，注意低产与束缚水饱和度取值|HIGH_BVI_NOTE', '高束缚水', '#f5b041'],
+         ['崩落/扩径段：成像质量下降，倾角与裂缝拾取需人工复核|UNSTABLE', '井壁不稳定段', '#7f8c8d'],
      ]},
 ]
 

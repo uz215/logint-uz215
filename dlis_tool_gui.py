@@ -212,13 +212,7 @@ class DlisToolWindow(QMainWindow):
             % (dg.get('logical_files', '?'), dg.get('frames', '?'),
                dg.get('parsed_frames', '?'), dg.get('array_channels', 0),
                dg.get('frame_failures', 0), len(df.columns)))
-        self.curve_list.clear()
-        from logint.dlis_tool import _is_array_column
-        for c in df.columns:
-            tag = ' [2D]' if _is_array_column(df[c]) else ''
-            self.curve_list.addItem('%s%s' % (c, tag))
-        if len(self.curve_list):
-            self.curve_list.setCurrentRow(0)
+        self._refresh_curve_list()
         if not quiet:
             _qg.info('成功', 'DLIS读取完成：%d 点 × %d 曲线' % df.shape, self)
         return df
@@ -326,15 +320,26 @@ class DlisToolWindow(QMainWindow):
             return
         try:
             self.tool.rename_curve(name, new)
-            # 刷新列表但不丢已修改数据
-            self.curve_list.clear()
-            from logint.dlis_tool import _is_array_column
-            for c in self.tool.df.columns:
-                self.curve_list.addItem('%s%s' % (c, ' [2D]' if _is_array_column(self.tool.df[c]) else ''))
+            self._refresh_curve_list(select=new)
             self.rename_entry.clear()
             _qg.info('完成', '%s → %s' % (name, new), self)
         except Exception as e:
             _qg.error('错误', str(e), self)
+
+    def _refresh_curve_list(self, select=''):
+        """刷新曲线列表（保留已修改数据）并同步统计标签。"""
+        from logint.dlis_tool import _is_array_column
+        self.curve_list.clear()
+        for c in self.tool.df.columns:
+            self.curve_list.addItem('%s%s' % (c, ' [2D]' if _is_array_column(self.tool.df[c]) else ''))
+        if select:
+            for i in range(self.curve_list.count()):
+                if self.curve_list.item(i).text().startswith(select):
+                    self.curve_list.setCurrentRow(i)
+                    break
+        elif self.curve_list.count():
+            self.curve_list.setCurrentRow(0)
+        self._update_curve_stats()
 
     def delete_selected(self):
         name = self._selected_curve()
@@ -342,10 +347,7 @@ class DlisToolWindow(QMainWindow):
             return
         try:
             self.tool.delete_curve(name)
-            self.curve_list.clear()
-            from logint.dlis_tool import _is_array_column
-            for c in self.tool.df.columns:
-                self.curve_list.addItem('%s%s' % (c, ' [2D]' if _is_array_column(self.tool.df[c]) else ''))
+            self._refresh_curve_list()
             _qg.info('完成', '已删除曲线 %s（另存前可「重新读取」恢复）' % name, self)
         except Exception as e:
             _qg.error('错误', str(e), self)

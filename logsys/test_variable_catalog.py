@@ -34,8 +34,8 @@ def test_defaults():
     print('\n== 默认库结构 ==')
     cat = vc.get_catalog()
     check('15 个族', len(cat['groups']) == 15, len(cat['groups']))
-    check('107 个分支变量（R150 增成像/核磁新产物）', len(cat['variables']) == 107, len(cat['variables']))
-    check('3 个图例', len(cat['legends']) == 3, len(cat['legends']))
+    check('120 个分支变量（R188 增专项解释产物 13 条）', len(cat['variables']) == 120, len(cat['variables']))
+    check('7 个图例（R188 增专项解释 4 个）', len(cat['legends']) == 7, len(cat['legends']))
     check('10 条前缀规则（R150 增 UBI_）', len(cat['prefix_rules']) == 10, len(cat['prefix_rules']))
     names = vc.all_group_names()
     for g in ('深度族', '电阻率族', '岩性族', '解释结论族', '矿物/组分族',
