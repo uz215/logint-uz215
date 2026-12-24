@@ -38,6 +38,28 @@ def check(n, c, d=''):
     print(('  PASS  ' if c else '  FAIL  ') + n + ('' if c else '  ' + str(d)))
 
 
+def _bare_canvas(**attrs):
+    """绕过 __init__ 构造真实 TrackCanvas，只注入测试所需的数据属性。
+
+    所有行为方法（_header_frac / _figure_footer_frac / _header_rows /
+    _draw_track_headers / _draw_interp_track / _draw_track_frames 等）均继承
+    TrackCanvas 本身，不再手写代理桩，避免 logvis 新增方法或改变方法签名时
+    测试逐个补桩、掩盖真实回归。
+    """
+    from matplotlib.figure import Figure
+    c = lv.TrackCanvas.__new__(lv.TrackCanvas)
+    defaults = dict(
+        figure=Figure(), axes=[], tracks=[], well_data=None,
+        top=0.0, bottom=0.0, layers=None,
+        header_block=lv.HeaderBlockSpec(), footer_block=None,
+        _track_frame_artists=[], _selection_artist=None,
+    )
+    defaults.update(attrs)
+    for k, v in defaults.items():
+        setattr(c, k, v)
+    return c
+
+
 # ---------------------------------------------------------------- 布局解析
 
 #: logvis.py 两处布局构造的**实测值**（改动 logvis 时须同步更新本表）
@@ -495,23 +517,15 @@ def test_r125_header_footer_toggle():
     check('页脚只有 enabled 字段', set(b.to_dict()) == {'enabled'}, b.to_dict())
     b.enabled = True
     tr = [lv.TrackSpec(id='A', name='A', kind='curve', width=1.0)]
-    class _Dummy:
-        tracks = tr
-        footer_block = b
-        def _header_row_count(self, _t):
-            return 1
-        def _header_frac(self):
-            return lv.TrackCanvas._header_frac(self)
-        def _figure_footer_frac(self):
-            return lv.TrackCanvas._figure_footer_frac(self)
-    d = _Dummy()
-    hf = lv.TrackCanvas._header_frac(d)
-    fh = lv.TrackCanvas._figure_footer_frac(d)
+    d = _bare_canvas(tracks=tr, footer_block=b)
+    check('测试桩继承真实 TrackCanvas 方法（不再手写代理桩）',
+          isinstance(d, lv.TrackCanvas)
+          and d._header_rows.__func__ is lv.TrackCanvas._header_rows)
+    hf, fh = d._header_frac(), d._figure_footer_frac()
     check('页脚高度=道头区高度', abs(fh - hf) < 1e-9, (fh, hf))
     check('页脚关闭时高度为 0',
-          lv.TrackCanvas._figure_footer_frac(
-              types.SimpleNamespace(footer_block=lv.FooterBlockSpec(),
-                                   tracks=tr)) == 0.0)
+          _bare_canvas(tracks=tr, footer_block=lv.FooterBlockSpec())
+          ._figure_footer_frac() == 0.0)
     rt = lv.FooterBlockSpec.from_dict(b.to_dict())
     check('页脚序列化往返', rt.enabled and rt.to_dict() == {'enabled': True}, rt.to_dict())
     src = open(os.path.join(os.path.dirname(os.path.dirname(
@@ -540,44 +554,25 @@ def test_r127_empty_track_name():
     print('\n--- R127 空道名 ---')
     from matplotlib.figure import Figure
 
-    class _Canvas:
-        def __init__(self, track):
-            self.figure = Figure()
-            self.tracks = [track]
-            self.axes = [self.figure.add_axes([0.1, 0.1, 0.2, 0.5])]
-            self.well_data = types.SimpleNamespace(depth_unit='m')
-
-        def _header_frac(self):
-            return 0.12
-
-        def _axes_bottom(self):
-            return 0.1
-
-        def _header_curve_rows(self, _t, _ax):
-            return [('GR', '#ff0000', '0', '150', 'API', 'solid', 0.0, 1.0)]
-
-        def _header_pair(self, _t):
-            return None, None
-
-        def _curve_pos(self, t, spec):
-            return lv.TrackCanvas._curve_pos(t, spec)
-
-        def _header_fill_rows(self, _t):
-            return []
-
-        def _header_rows(self, t, ax=None):
-            return lv.TrackCanvas._header_rows(self, t, ax)
+    def _mk(track):
+        fig = Figure()
+        ax = fig.add_axes([0.1, 0.1, 0.2, 0.5])
+        c = _bare_canvas(figure=fig, axes=[ax], tracks=[track],
+                         well_data=types.SimpleNamespace(depth_unit='m'))
+        c._header_curve_rows = lambda _t, _ax: [
+            ('GR', '#ff0000', '0', '150', 'API', 'solid', 0.0, 1.0)]
+        return c
 
     curve = lv.TrackSpec(id='EMPTY', name='', kind='curve', width=1.0)
-    c = _Canvas(curve)
-    lv.TrackCanvas._draw_track_headers(c)
+    c = _mk(curve)
+    c._draw_track_headers()
     texts = [t.get_text() for t in c.figure.texts]
     check('空道名曲线道不画道名', 'EMPTY' not in texts and '' not in texts, texts)
     check('空道名仍画曲线刻度行', 'GR' in texts and 'API' in texts, texts)
 
     depth = lv.TrackSpec(id='DEPTH', name='', kind='depth', width=0.3)
-    c = _Canvas(depth)
-    lv.TrackCanvas._draw_track_headers(c)
+    c = _mk(depth)
+    c._draw_track_headers()
     texts = [t.get_text() for t in c.figure.texts]
     check('深度道空名自动补默认道名（R128）', '深度道(m)' in texts, texts)
     check('空道名深度道仍画比例尺', any(t.startswith('1:') for t in texts), texts)
@@ -704,36 +699,14 @@ def test_r131_curve_label_above():
     print('\n--- R131 曲线名在刻度线上方 ---')
     from matplotlib.figure import Figure
 
-    class _Canvas:
-        def __init__(self):
-            self.figure = Figure()
-            self.tracks = [lv.TrackSpec(id='A', name='A', kind='curve', width=1.0)]
-            self.axes = [self.figure.add_axes([0.1, 0.1, 0.2, 0.5])]
-            self.well_data = types.SimpleNamespace(depth_unit='m')
-
-        def _header_frac(self):
-            return 0.12
-
-        def _axes_bottom(self):
-            return 0.1
-
-        def _header_curve_rows(self, _t, _ax):
-            return [('GR', '#ff0000', '0', '150', 'API', 'solid', 0.0, 1.0)]
-
-        def _header_pair(self, _t):
-            return None, None
-
-        def _curve_pos(self, t, spec):
-            return lv.TrackCanvas._curve_pos(t, spec)
-
-        def _header_fill_rows(self, _t):
-            return []
-
-        def _header_rows(self, t, ax=None):
-            return lv.TrackCanvas._header_rows(self, t, ax)
-
-    c = _Canvas()
-    lv.TrackCanvas._draw_track_headers(c)
+    fig = Figure()
+    tr = [lv.TrackSpec(id='A', name='A', kind='curve', width=1.0)]
+    c = _bare_canvas(figure=fig, tracks=tr,
+                     axes=[fig.add_axes([0.1, 0.1, 0.2, 0.5])],
+                     well_data=types.SimpleNamespace(depth_unit='m'))
+    c._header_curve_rows = lambda _t, _ax: [
+        ('GR', '#ff0000', '0', '150', 'API', 'solid', 0.0, 1.0)]
+    c._draw_track_headers()
     label = next(t for t in c.figure.texts if t.get_text() == 'GR')
     line_y = c.axes[0].get_position().y1 + lv.HEADER_BASE_GAP
     check('曲线名位于刻度线上方（不压线）',
@@ -753,17 +726,13 @@ def test_r132_nonreservoir_blank():
             'DRY', 'DRY', 'Oil', 'Oil']
     df = pd.DataFrame({'INTERPRETATION': vals})
 
-    class _Canvas:
-        def __init__(self):
-            self.well_data = types.SimpleNamespace(df=df, depth=depth)
-            self.top, self.bottom = 99.0, 108.0
-            self.layers = None            # 无编辑层时走逐点 INTERPRETATION 回退路径
-            self.figure = Figure()
-            self.axes = [self.figure.add_axes([0.1, 0.1, 0.2, 0.5])]
-
-    c = _Canvas()
+    fig = Figure()
+    c = _bare_canvas(figure=fig, axes=[fig.add_axes([0.1, 0.1, 0.2, 0.5])],
+                     well_data=types.SimpleNamespace(df=df, depth=depth),
+                     top=99.0, bottom=108.0,
+                     layers=None)         # 无编辑层时走逐点 INTERPRETATION 回退路径
     ax = c.axes[0]
-    lv.TrackCanvas._draw_interp_track(c, ax)
+    c._draw_interp_track(ax)
     check('非储层段不画灰色块（3 个结论段而非 4 段）', len(ax.patches) == 3,
           len(ax.patches))
     # R136：色块只占左半幅，右半幅留白写统一层号
@@ -832,30 +801,12 @@ def test_r134_track_frames_and_no_interp_text():
     print('\n--- R134 道框统一/解释层无文字 ---')
     from matplotlib.figure import Figure
     fig = Figure()
-
-    class _Canvas:
-        def __init__(self):
-            self.figure = fig
-            self.axes = []
-            for i in range(3):
-                self.axes.append(fig.add_axes([LEFT + i * 0.2, 0.1, 0.2, 0.5]))
-            self._track_frame_artists = []
-            self._selection_artist = None
-
-        def _data_top(self):
-            return 0.8
-
-        def _header_frac(self):
-            return 0.1
-
-        def _axes_bottom(self):
-            return 0.05
-
     global LEFT
     LEFT = lv.LEFT_MARGIN
-    c = _Canvas()
+    c = _bare_canvas(figure=fig, axes=[
+        fig.add_axes([LEFT + i * 0.2, 0.1, 0.2, 0.5]) for i in range(3)])
     before = len(fig.artists)
-    lv.TrackCanvas._draw_track_frames(c)
+    c._draw_track_frames()
     arts = [a for a in fig.artists[before:] if hasattr(a, 'get_xdata')]
     check('R134 外框四边 + 道间两道竖线', len(arts) == 4 + 2, len(arts))
     check('R134 框线颜色统一为黑', all(
@@ -865,7 +816,7 @@ def test_r134_track_frames_and_no_interp_text():
                    and abs(a.get_xdata()[0] - lv.RIGHT_MARGIN) < 1e-9
                    and abs(a.get_xdata()[1] - lv.RIGHT_MARGIN) < 1e-9]
     check('R134 最右解释道有右边框', len(right_lines) == 1, len(right_lines))
-    lv.TrackCanvas._draw_track_selection(c)
+    c._draw_track_selection()
     check('R134 不再画蓝色选中外框', c._selection_artist is None)
     src = open(os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), 'logvis.py'), encoding='utf-8').read()
