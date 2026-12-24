@@ -21618,6 +21618,27 @@ class WellLogProcessor:
             except Exception as _si:
                 logger.warning('特殊层段应用失败（不影响主流程）: %s', _si)
 
+            # 岩心/XRD/XRF 标定（最终一次，必须在 facies/全部后处理之后、
+            # 分层表生成之前）：井壁取芯岩性为最高优先级证据，避免后续
+            # facies 重算再次覆盖岩心定名。
+            try:
+                if 'processed_data' in self.results \
+                        and self.results['processed_data'] is not None:
+                    from logsys.core_calib import apply_core_lithology
+                    _pd_core, _n_core_final = apply_core_lithology(
+                        self.results['processed_data'])
+                    if _n_core_final:
+                        self.results['processed_data'] = _pd_core
+                        logger.info('岩心标定最终覆盖: %d 点（分层表前）', _n_core_final)
+                        self.results['core_calibration'] = {
+                            'n_points': int(_n_core_final),
+                            'stage': 'before_layers',
+                            'source': 'SWC/Core + XRD/XRF',
+                        }
+            except Exception as _e_core_final:
+                logger.warning('岩心标定最终覆盖失败（不影响主流程）: %s',
+                               _e_core_final)
+
             # 【2026-10-27 R27】按孔隙度截止值分层解释：储层点聚合成层、
             # 层内多数票整层统一、薄层按流体分布规律并入邻层
             # （用户"解释要按孔隙度截止值分层"）

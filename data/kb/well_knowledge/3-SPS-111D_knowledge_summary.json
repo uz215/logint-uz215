@@ -1,0 +1,729 @@
+{
+  "well": "3-SPS-111D",
+  "well_dir": "F:\\360\\Brasil\\CuraCao-3",
+  "bin_m": 50.0,
+  "sources": [],
+  "depth_note": "录井/XRD/XRF 为录井深度，本摘要按大致井段统计，不强制与测井深度对齐；SWC 为测井深度。用于 logInt 检索时按井段/岩性/数值范围引用。",
+  "lithology_zones": [],
+  "xrd_bins": [],
+  "xrf_bins": [],
+  "swc_core": [],
+  "drill_core": [],
+  "mudlog": {
+    "found": true,
+    "file": "3-SPS-111D_Masterlog.pdf",
+    "basic_data": {
+      "casing_program": "SHOE 22\": 3238 m"
+    },
+    "lithology": [],
+    "gas_show": [],
+    "oil_gas_show": [
+      {
+        "depth": null,
+        "unit": null,
+        "grade": "",
+        "text": "OIL SHOW & FLOURESCENCE",
+        "source": "mudlog"
+      },
+      {
+        "depth": null,
+        "unit": null,
+        "grade": "",
+        "text": "OIL SHOW          FLOURESCENCE",
+        "source": "mudlog"
+      },
+      {
+        "depth": null,
+        "unit": null,
+        "grade": "fluorescence",
+        "text": "Fluorescence (%)",
+        "source": "mudlog"
+      },
+      {
+        "depth": null,
+        "unit": null,
+        "grade": "",
+        "text": "Oil Show (%)",
+        "source": "mudlog"
+      }
+    ],
+    "engineering": [
+      {
+        "depth": 6315.0,
+        "unit": "m",
+        "text": "the loss, stuck pipe at depth 6315m.",
+        "source": "mudlog",
+        "formation": "未提供"
+      },
+      {
+        "depth": 6506.0,
+        "unit": "m",
+        "text": "Stucked pipe at 6506m. Released after 8 D-JAR`s hits",
+        "source": "mudlog",
+        "formation": "未提供"
+      }
+    ]
+  },
+  "usage": [
+    "3-SPS-111D XRD 方解石/白云石 数值范围",
+    "3-SPS-111D 录井岩性段",
+    "3-SPS-111D 井壁取芯岩性",
+    "巴西 Aram 碳酸盐岩 酸解 CO2"
+  ],
+  "hierarchy": {
+    "country": "Brazil",
+    "basin": "Santos",
+    "sag": "未填写",
+    "structure": "Curacao",
+    "field": "ARAM",
+    "well": "3-SPS-111D"
+  },
+  "basic_data": {
+    "country": "Brazil",
+    "field": "ARAM",
+    "well": "3-SPS-111D",
+    "company": "PETROBRAS",
+    "coordinates": {
+      "latitude": "25Â° 38' 39.488\" S",
+      "longitude": "44Â° 36' 2.154\" W"
+    },
+    "bit_size": "8.5",
+    "bit_program": "8.5",
+    "casing_record": "",
+    "mud_type": "FPBNA Oleofinico com Salmoura de Cloreto de calcio",
+    "mud_density": "12.30000019073",
+    "mud_viscosity": "142",
+    "fluid_loss": "2.400000095367",
+    "borehole_record": "",
+    "spud_date": "",
+    "td_date": "",
+    "well_type": "",
+    "note": "坐标/井别/钻头程序/套管程序/日期等归基础数据；空值表示井信息未提供。",
+    "casing_program": "SHOE 22\": 3238 m"
+  },
+  "stratigraphy": {
+    "formation_tops": [],
+    "target_formation": "",
+    "formation_names": [],
+    "note": "地层顶来自井数据 Fm/Formation 表或地质设计；逐条岩性知识带 formation；无地层顶时标“未提供”。"
+  },
+  "testing": {
+    "intervals": [],
+    "files": [],
+    "contacts": [
+      {
+        "type": "OWC",
+        "depth": 6676.0,
+        "unit": "m",
+        "source": "Curacao-3井测井解释汇报_.pptx",
+        "confidence": 0.6,
+        "evidence": "OWC:6676m（MD）\n          -6559m（TVDSS）\n     BVE组目的层：Curacao-3井的BVE组顶海拔-6414m， 比CuraC"
+      }
+    ],
+    "owc": {
+      "type": "OWC",
+      "depth": 6676.0,
+      "unit": "m",
+      "source": "Curacao-3井测井解释汇报_.pptx",
+      "confidence": 0.6,
+      "evidence": "OWC:6676m（MD）\n          -6559m（TVDSS）\n     BVE组目的层：Curacao-3井的BVE组顶海拔-6414m， 比CuraC"
+    },
+    "gwc": null
+  },
+  "log_interpretation": {
+    "layers": 0,
+    "note": "层表结论不入井知识：结论只存 output/3-SPS-111D/3-SPS-111D_interpretation_layers.csv，由人工复核修改；程序每次重跑应重新判别",
+    "excluded_from_knowledge": true,
+    "source_file": "output/3-SPS-111D/3-SPS-111D_interpretation_layers.csv"
+  },
+  "gas_show": [
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 4986.0,
+      "base": 4989.8,
+      "max": 1046.59,
+      "median": 1046.59,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 4996.5,
+      "base": 4997.5,
+      "max": 1027.78,
+      "median": 1027.78,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 5003.0,
+      "base": 5010.0,
+      "max": 1122.95,
+      "median": 1082.45,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 5045.0,
+      "base": 5046.2,
+      "max": 1003.22,
+      "median": 998.165,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 5056.0,
+      "base": 5063.2,
+      "max": 1141.46,
+      "median": 1045.3,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 5065.2,
+      "base": 5067.5,
+      "max": 1113.95,
+      "median": 1113.95,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 5070.8,
+      "base": 5074.2,
+      "max": 1096.03,
+      "median": 1090.28,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 5078.5,
+      "base": 5079.5,
+      "max": 1043.62,
+      "median": 1043.62,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 5083.2,
+      "base": 5084.0,
+      "max": 1013.02,
+      "median": 1013.02,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 5753.0,
+      "base": 5753.2,
+      "max": 2492.61,
+      "median": 2492.61,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 5759.5,
+      "base": 5795.8,
+      "max": 2551.17,
+      "median": 1729.235,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 5798.5,
+      "base": 5867.2,
+      "max": 2984.98,
+      "median": 1882.67,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 6519.8,
+      "base": 6521.2,
+      "max": 2527.0,
+      "median": 1684.54,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 6523.0,
+      "base": 6526.0,
+      "max": 5693.99,
+      "median": 2693.59,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 6528.2,
+      "base": 6529.0,
+      "max": 1436.86,
+      "median": 1292.82,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 6531.2,
+      "base": 6536.0,
+      "max": 1661.47,
+      "median": 1442.62,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 6539.8,
+      "base": 6542.0,
+      "max": 1107.03,
+      "median": 1045.185,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 6590.8,
+      "base": 6591.8,
+      "max": 1082.63,
+      "median": 1005.4,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 6621.0,
+      "base": 6624.8,
+      "max": 1327.72,
+      "median": 1167.145,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    },
+    {
+      "file": "3-SPS-111D_DDP_GasAv-prof.las",
+      "curve": "C1",
+      "top": 6626.2,
+      "base": 6627.0,
+      "max": 1022.02,
+      "median": 1014.195,
+      "depth_basis": "gas/mud logging (approx)",
+      "note": "≥P90 992.004",
+      "formation": "未提供"
+    }
+  ],
+  "oil_gas_show": [],
+  "engineering": [
+    {
+      "depth": 6315.0,
+      "unit": "m",
+      "text": "the loss, stuck pipe at depth 6315m.",
+      "source": "mudlog",
+      "formation": "未提供"
+    },
+    {
+      "depth": 6506.0,
+      "unit": "m",
+      "text": "Stucked pipe at 6506m. Released after 8 D-JAR`s hits",
+      "source": "mudlog",
+      "formation": "未提供"
+    }
+  ],
+  "categories": {
+    "basic_data": {
+      "country": "Brazil",
+      "field": "ARAM",
+      "well": "3-SPS-111D",
+      "company": "PETROBRAS",
+      "coordinates": {
+        "latitude": "25Â° 38' 39.488\" S",
+        "longitude": "44Â° 36' 2.154\" W"
+      },
+      "bit_size": "8.5",
+      "bit_program": "8.5",
+      "casing_record": "",
+      "mud_type": "FPBNA Oleofinico com Salmoura de Cloreto de calcio",
+      "mud_density": "12.30000019073",
+      "mud_viscosity": "142",
+      "fluid_loss": "2.400000095367",
+      "borehole_record": "",
+      "spud_date": "",
+      "td_date": "",
+      "well_type": "",
+      "note": "坐标/井别/钻头程序/套管程序/日期等归基础数据；空值表示井信息未提供。",
+      "casing_program": "SHOE 22\": 3238 m"
+    },
+    "stratigraphy": {
+      "formation_tops": [],
+      "target_formation": "",
+      "formation_names": [],
+      "note": "地层顶来自井数据 Fm/Formation 表或地质设计；逐条岩性知识带 formation；无地层顶时标“未提供”。"
+    },
+    "lithology": {
+      "zones": [],
+      "xrd_bins": [],
+      "xrf_bins": [],
+      "swc_core": [],
+      "drill_core": []
+    },
+    "testing": {
+      "intervals": [],
+      "files": [],
+      "contacts": [
+        {
+          "type": "OWC",
+          "depth": 6676.0,
+          "unit": "m",
+          "source": "Curacao-3井测井解释汇报_.pptx",
+          "confidence": 0.6,
+          "evidence": "OWC:6676m（MD）\n          -6559m（TVDSS）\n     BVE组目的层：Curacao-3井的BVE组顶海拔-6414m， 比CuraC"
+        }
+      ],
+      "owc": {
+        "type": "OWC",
+        "depth": 6676.0,
+        "unit": "m",
+        "source": "Curacao-3井测井解释汇报_.pptx",
+        "confidence": 0.6,
+        "evidence": "OWC:6676m（MD）\n          -6559m（TVDSS）\n     BVE组目的层：Curacao-3井的BVE组顶海拔-6414m， 比CuraC"
+      },
+      "gwc": null
+    },
+    "log_interpretation": {
+      "layers": 0,
+      "note": "层表结论不入井知识：结论只存 output/3-SPS-111D/3-SPS-111D_interpretation_layers.csv，由人工复核修改；程序每次重跑应重新判别",
+      "excluded_from_knowledge": true,
+      "source_file": "output/3-SPS-111D/3-SPS-111D_interpretation_layers.csv"
+    },
+    "gas_show": [
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 4986.0,
+        "base": 4989.8,
+        "max": 1046.59,
+        "median": 1046.59,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 4996.5,
+        "base": 4997.5,
+        "max": 1027.78,
+        "median": 1027.78,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 5003.0,
+        "base": 5010.0,
+        "max": 1122.95,
+        "median": 1082.45,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 5045.0,
+        "base": 5046.2,
+        "max": 1003.22,
+        "median": 998.165,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 5056.0,
+        "base": 5063.2,
+        "max": 1141.46,
+        "median": 1045.3,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 5065.2,
+        "base": 5067.5,
+        "max": 1113.95,
+        "median": 1113.95,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 5070.8,
+        "base": 5074.2,
+        "max": 1096.03,
+        "median": 1090.28,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 5078.5,
+        "base": 5079.5,
+        "max": 1043.62,
+        "median": 1043.62,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 5083.2,
+        "base": 5084.0,
+        "max": 1013.02,
+        "median": 1013.02,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 5753.0,
+        "base": 5753.2,
+        "max": 2492.61,
+        "median": 2492.61,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 5759.5,
+        "base": 5795.8,
+        "max": 2551.17,
+        "median": 1729.235,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 5798.5,
+        "base": 5867.2,
+        "max": 2984.98,
+        "median": 1882.67,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 6519.8,
+        "base": 6521.2,
+        "max": 2527.0,
+        "median": 1684.54,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 6523.0,
+        "base": 6526.0,
+        "max": 5693.99,
+        "median": 2693.59,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 6528.2,
+        "base": 6529.0,
+        "max": 1436.86,
+        "median": 1292.82,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 6531.2,
+        "base": 6536.0,
+        "max": 1661.47,
+        "median": 1442.62,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 6539.8,
+        "base": 6542.0,
+        "max": 1107.03,
+        "median": 1045.185,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 6590.8,
+        "base": 6591.8,
+        "max": 1082.63,
+        "median": 1005.4,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 6621.0,
+        "base": 6624.8,
+        "max": 1327.72,
+        "median": 1167.145,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      },
+      {
+        "file": "3-SPS-111D_DDP_GasAv-prof.las",
+        "curve": "C1",
+        "top": 6626.2,
+        "base": 6627.0,
+        "max": 1022.02,
+        "median": 1014.195,
+        "depth_basis": "gas/mud logging (approx)",
+        "note": "≥P90 992.004",
+        "formation": "未提供"
+      }
+    ],
+    "oil_gas_show": [],
+    "engineering": [
+      {
+        "depth": 6315.0,
+        "unit": "m",
+        "text": "the loss, stuck pipe at depth 6315m.",
+        "source": "mudlog",
+        "formation": "未提供"
+      },
+      {
+        "depth": 6506.0,
+        "unit": "m",
+        "text": "Stucked pipe at 6506m. Released after 8 D-JAR`s hits",
+        "source": "mudlog",
+        "formation": "未提供"
+      }
+    ],
+    "core_descriptions": [
+      {
+        "file": "4-SPS-112_SampleChart.doc",
+        "well": "",
+        "field": "",
+        "formation": "( DocumentSummaryInformation 8 MsoDataStore SRCR UDV T1PJG 0 2 Item",
+        "top": null,
+        "base": null,
+        "gas_avg": "",
+        "description": "",
+        "lithology": [],
+        "gas_show": [],
+        "oil_gas_show": []
+      }
+    ]
+  },
+  "hierarchy_evidence": [
+    "Curacao-3井测井解释汇报_.pptx: 桑托斯(Santos)盆地盐下地层综合柱状图",
+    "Curacao-3井测井解释汇报_.pptx: 该井位置：位于CuraCao-1井的东北向5.36km，阿拉姆中部CuraCao构造东缘。"
+  ],
+  "geo_scan_contacts": [
+    {
+      "type": "OWC",
+      "depth": 6676.0,
+      "unit": "m",
+      "source": "Curacao-3井测井解释汇报_.pptx",
+      "confidence": 0.6,
+      "evidence": "OWC:6676m（MD）\n          -6559m（TVDSS）\n     BVE组目的层：Curacao-3井的BVE组顶海拔-6414m， 比CuraC"
+    }
+  ],
+  "error": "未找到井目录标定表（SWC/XRD/XRF/Coredata）；将用设计/录井图/井信息生成知识",
+  "core_descriptions": [
+    {
+      "file": "4-SPS-112_SampleChart.doc",
+      "well": "",
+      "field": "",
+      "formation": "( DocumentSummaryInformation 8 MsoDataStore SRCR UDV T1PJG 0 2 Item",
+      "top": null,
+      "base": null,
+      "gas_avg": "",
+      "description": "",
+      "lithology": [],
+      "gas_show": [],
+      "oil_gas_show": []
+    }
+  ]
+}
