@@ -10031,6 +10031,13 @@ class ReportGenerator:
         _hc_html, _plot_dir_rel = _build_hc_reason_sections(results, config)
         # 【R59 用户定案】分析方法与图版说明总论（每口井统一方法论）
         _method_html = _build_methodology_section(results, config)
+        # 【R188】声/电成像 + 核磁联合解释章节（无专项成果时为空串）
+        _special_html = ''
+        try:
+            from special_interpretation import build_report_section
+            _special_html = build_report_section(results)
+        except Exception as _se:
+            logger.warning('声/电成像+核磁联合解释章节生成失败: %s', _se)
 
         # 报告内容
         html_content = f"""
@@ -10090,6 +10097,9 @@ class ReportGenerator:
                 <!-- 【2026-10-13】逐油气层解释原因归因 + 交汇图 -->
                 {_hc_html}
             </div>
+            
+            <!-- 【R188】声/电成像 + 核磁联合解释 -->
+            {_special_html}
             
             <div class="section">
                 <h2>可视化结果</h2>
@@ -21809,6 +21819,27 @@ class WellLogProcessor:
                 else:
                     logger.error("无处理数据可可视化")
             
+            # 【R188】声/电成像 + 核磁联合解释：把三个专项作业的逐深度成果
+            # 变成解释结论（可动流体/渗透率、裂缝双证、SHmax、与常规结论交叉复核）。
+            # 无专项产物时静默跳过；异常不影响 CSV/LAS/成图/报告主流程。
+            if self.config.get('special_interpretation', True):
+                try:
+                    from special_interpretation import run_special_interpretation
+                    _si = run_special_interpretation(
+                        str(self.config.get('well_name', '')
+                            or getattr(self, 'well_name', '')),
+                        str(self.config.get('output_dir', 'output')),
+                        processed_data=self.results.get('processed_data'))
+                    if _si:
+                        self.results['special_interpretation'] = _si
+                        logger.info('声/电成像+核磁联合解释完成：%d 点，%d 个解释层段，摘要 %s',
+                                    _si['points'], len(_si['intervals']),
+                                    (_si.get('files') or {}).get('json', ''))
+                    else:
+                        logger.info('未发现声/电成像/核磁专项成果，跳过联合解释')
+                except Exception as _sie:
+                    logger.warning('声/电成像+核磁联合解释失败（不影响主流程）: %s', _sie)
+
             # 6. 生成报告
             if self.config['report_generation']:
                 logger.info("Step 7: 生成报告")
