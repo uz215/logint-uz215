@@ -1,41 +1,45 @@
 @echo off
-chcp 65001 >nul 2>&1
+chcp 936 >nul 2>&1
 rem ============================================================
-rem  æ¢å¤å†…å¤–ç½‘åŒé€šï¼ˆå¹‚ç­‰ç‰ˆï¼‰
-rem  F:\360\src\æ¢å¤å†…å¤–ç½‘åŒé€š.bat
+rem  »Ö¸´ÄÚÍâÍøË«Í¨£¨ÎÈ¶¨°æ / ÃÝµÈ / ¿ÉÊØ»¤£©
+rem  F:\360\src\»Ö¸´ÄÚÍâÍøË«Í¨.bat
 rem
-rem  å†…ç½‘ï¼šæœ‰çº¿ç½‘å¡ï¼ˆæŒ‰ IP 11.0.53.84 è‡ªåŠ¨å®šä½ï¼‰
-rem  å¤–ç½‘ï¼šWLAN cplgjgcc2021
+rem  ÄÚÍø£ºÓÐÏßÍø¿¨£¨°´ IP 11.0.53.84 ×Ô¶¯¶¨Î»½Ó¿Ú£©
+rem  ÍâÍø£ºWLAN cplgjgcc2021
 rem
-rem  æ ¸å¿ƒåŽŸåˆ™ï¼šåªè¡¥é™æ€è·¯ç”±ï¼Œä¸åŠ¨å·²ç»è¿žé€šçš„æ— çº¿ç½‘å¡ã€‚
-rem   1) WLAN å·²è¿žä¸Šç›®æ ‡ SSID æ—¶ï¼Œä¸æ‰§è¡Œä»»ä½• netsh wlan å‘½ä»¤ï¼›
-rem   2) æ°¸ä¸è‡ªåŠ¨æ‰§è¡Œ netsh wlan set radios state=on â€”â€”
-rem      è¯¥å‘½ä»¤åœ¨ Intel ç½‘å¡ä¸Šä¼šè®©å°„é¢‘å…ˆå…³å†å¼€ï¼Œæ•´æœºç½‘ç»œçž¬æ–­æ•°ç§’ï¼Œ
-rem      è±†åŒ…ç­‰é•¿è¿žæŽ¥å®¢æˆ·ç«¯ä¼šå› æ­¤è¢«åˆ¤ç½‘ç»œä¸å¯ç”¨è€Œé€€å‡ºæˆ–é‡å¯ï¼›
-rem   3) ç¡®éœ€å¤ä½å°„é¢‘æ—¶ï¼Œæ˜¾å¼åŠ å‚æ•° /radioï¼›
-rem   4) è·¯ç”±å‚æ•°å·²æ­£ç¡®æ—¶ç›´æŽ¥è·³è¿‡ï¼Œä¸åš delete+add ç©ºçª—ã€‚
+rem  Éè¼ÆÔ­Ôò£º
+rem   1) Ö»²¹È±Ê§µÄÂ·ÓÉÓëÁ¬½Ó£¬ÒÑÕýÈ·µÄÒ»ÂÉ²»¶¯£¬±ÜÃâË²¶Ï£»
+rem   2) Ä¬ÈÏ²»¸´Î»ÎÞÏßÉäÆµ£¨Intel Íø¿¨»áÏÈ¹ØÔÙ¿ª£¬³¤Á¬½Ó»áµô£©£»
+rem   3) ÄÚÍøÄ¬ÈÏÂ·ÓÉÖ»½µÓÅÏÈ¼¶²»É¾³ý£¬¾²Ì¬Â·ÓÉ¾«È·Ö¸ÏòÄÚÍø£»
+rem   4) Ã¿´ÎÔËÐÐ×öÁ¬Í¨ÐÔÑéÖ¤£¬/loop ¿É³£×¤×ÔÓú¡£
 rem
-rem  å‚æ•°ï¼š
-rem    /silent  é™é»˜æ‰§è¡Œï¼Œä¾›ç™»å½•è‡ªå¯è°ƒç”¨
-rem    /radio   å…è®¸å¤ä½æ— çº¿å°„é¢‘ï¼ˆä¼šçž¬æ–­æ•°ç§’ï¼‰
-rem    /check   åªè¯»æ£€æŸ¥ï¼Œä¸æ”¹åŠ¨ä»»ä½•é…ç½®
+rem  ±¾ÎÄ¼þ±ØÐë±£´æÎª GBK(936) ±àÂë£¬²»Òª¸Ä³É UTF-8£º
+rem  cmd ÔÚ UTF-8 ÎÞ BOM µÄ bat ÀïÖ´ÐÐ chcp ºó»á°´×Ö·ûÆ«ÒÆ¶Á´í×Ö½Ú£¬
+rem  ÖÐÎÄ×¢ÊÍÐÐ»á±»²ð³ÉÆ¬¶Îµ±³ÉÃüÁîÖ´ÐÐ£¨¾É°æÔËÐÐ±¨´íµÄ¸ùÒò£©¡£
+rem
+rem  ²ÎÊý£¨¿É×éºÏ£¬ÈÎÒâË³Ðò£©£º
+rem    /silent  ¾²Ä¬£¬¹©µÇÂ¼×ÔÆôµ÷ÓÃ
+rem    /radio   ÔÊÐí¸´Î»ÎÞÏßÉäÆµ£¨»áË²¶ÏÊýÃë£©
+rem    /check   Ö»¶Á¼ì²é£¬²»¸Ä¶¯ÈÎºÎÅäÖÃ
+rem    /loop    ÊØ»¤Ä£Ê½£¬Ã¿ 60 Ãë¸´²éÒ»´Î£¨Òþº¬¾²Ä¬£©
 rem ============================================================
-setlocal EnableExtensions
+setlocal EnableExtensions EnableDelayedExpansion
 color 0A
-title æ¢å¤å†…å¤–ç½‘åŒé€š
+title »Ö¸´ÄÚÍâÍøË«Í¨
 
 set "SILENT=0"
 set "ALLOW_RADIO=0"
 set "CHECK_ONLY=0"
-if /i "%~1"=="/silent" set "SILENT=1"
-if /i "%~1"=="/radio"  set "ALLOW_RADIO=1"
-if /i "%~1"=="/check"  set "CHECK_ONLY=1"
-if /i "%~2"=="/silent" set "SILENT=1"
-if /i "%~2"=="/radio"  set "ALLOW_RADIO=1"
-if /i "%~2"=="/check"  set "CHECK_ONLY=1"
-if /i "%~3"=="/silent" set "SILENT=1"
-if /i "%~3"=="/radio"  set "ALLOW_RADIO=1"
-if /i "%~3"=="/check"  set "CHECK_ONLY=1"
+set "LOOP=0"
+for %%a in (%*) do (
+    if /i "%%~a"=="/silent" set "SILENT=1"
+    if /i "%%~a"=="/radio"  set "ALLOW_RADIO=1"
+    if /i "%%~a"=="/check"  set "CHECK_ONLY=1"
+    if /i "%%~a"=="/loop"   set "LOOP=1"
+)
+if "%LOOP%"=="1" set "SILENT=1"
+if "%CHECK_ONLY%"=="1" set "LOOP=0"
+if "%CHECK_ONLY%"=="1" set "SILENT=1"
 
 set "INTRANET_IP=11.0.53.84"
 set "GW_FALLBACK=11.0.53.65"
@@ -43,123 +47,164 @@ set "WLAN_SSID=cplgjgcc2021"
 set "PROXY=10.22.96.29:8080"
 set "DNS_INT=10.33.176.66"
 set "GW_WLAN=192.168.100.254"
+set "WLAN_IF="
 set "ETH_IF="
 set "GW="
 set "LOCK=%TEMP%\dualnet_restore.lockdir"
 
 echo.
 echo ============================================================
-echo   æ¢å¤å†…å¤–ç½‘åŒé€š  ï¼ˆå¹‚ç­‰ç‰ˆï¼‰
+echo   »Ö¸´ÄÚÍâÍøË«Í¨  £¨ÎÈ¶¨°æ£©
 echo ============================================================
 echo.
 
-rem ---- 1. ç®¡ç†å‘˜æƒé™ï¼šåªè¯»æ£€æŸ¥æ¨¡å¼ä¸è¦æ±‚ ----
+rem ---- 1. ¹ÜÀíÔ±È¨ÏÞ£ºÖ»¶Á¼ì²éÄ£Ê½²»ÒªÇó ----
 if "%CHECK_ONLY%"=="1" goto :adm_ok
 net session >nul 2>&1
 if not errorlevel 1 goto :adm_ok
-echo [æç¤º] éœ€è¦ç®¡ç†å‘˜æƒé™ï¼Œæ­£åœ¨è¯·æ±‚ UAC ææƒ...
-set "PS_ELEV=Start-Process -FilePath '%~f0' -Verb RunAs"
-if "%SILENT%"=="1" set "PS_ELEV=Start-Process -FilePath '%~f0' -ArgumentList '/silent' -Verb RunAs -WindowStyle Hidden"
+echo [ÌáÊ¾] ÐèÒª¹ÜÀíÔ±È¨ÏÞ£¬ÕýÔÚÇëÇó UAC ÌáÈ¨...
+set "PS_ELEV=Start-Process -FilePath '%~f0' -ArgumentList '%*' -Verb RunAs"
+if "%SILENT%"=="1" set "PS_ELEV=Start-Process -FilePath '%~f0' -ArgumentList '%*' -Verb RunAs -WindowStyle Hidden"
 powershell -NoProfile -Command "%PS_ELEV%" >nul 2>&1
 if errorlevel 1 goto :err_elev
 exit /b 0
 :err_elev
-echo [é”™è¯¯] ææƒå¤±è´¥ï¼Œè¯·å³é”®æœ¬æ–‡ä»¶é€‰ã€Œä»¥ç®¡ç†å‘˜èº«ä»½è¿è¡Œã€ã€‚
+echo [´íÎó] ÌáÈ¨Ê§°Ü£¬ÇëÓÒ¼ü±¾ÎÄ¼þÑ¡¡¸ÒÔ¹ÜÀíÔ±Éí·ÝÔËÐÐ¡¹¡£
 if "%SILENT%"=="0" pause
 exit /b 1
 :adm_ok
 
-rem ---- 2. å•å®žä¾‹é”ï¼šé¿å…ç™»å½•è‡ªå¯ä¸Žæ‰‹åŠ¨è¿è¡Œå åŠ  ----
+rem ---- 2. µ¥ÊµÀýËø£º±ÜÃâµÇÂ¼×ÔÆôÓëÊÖ¶¯ÔËÐÐµþ¼Ó ----
 if "%CHECK_ONLY%"=="1" goto :lock_ok
 if not exist "%LOCK%" goto :lock_new
-powershell -NoProfile -Command "$p='%LOCK%'; try { $t=((Get-Date)-(Get-Item -LiteralPath $p -Force).CreationTime).TotalSeconds } catch { $t=0 }; if ($t -lt 90) { exit 1 } else { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue; exit 0 }" >nul 2>&1
+powershell -NoProfile -Command "$p='%LOCK%'; try { $t=((Get-Date)-(Get-Item -LiteralPath $p -Force).LastWriteTime).TotalSeconds } catch { $t=0 }; if ($t -lt 600) { exit 1 } else { Remove-Item -LiteralPath $p -Recurse -Force -EA SilentlyContinue; exit 0 }" >nul 2>&1
 if errorlevel 1 goto :lock_busy
 :lock_new
 2>nul md "%LOCK%"
 goto :lock_ok
 :lock_busy
-echo [è·³è¿‡] å·²æœ‰å®žä¾‹æ­£åœ¨æ‰§è¡Œï¼Œæœ¬æ¬¡ä¸é‡å¤è¿è¡Œã€‚
+echo [Ìø¹ý] ÒÑÓÐÊµÀýÕýÔÚÖ´ÐÐ£¬±¾´Î²»ÖØ¸´ÔËÐÐ¡£
 if "%SILENT%"=="0" pause
 exit /b 0
 :lock_ok
 
-rem ---- 3. å®šä½å†…ç½‘ç½‘å¡æŽ¥å£ä¸Žç½‘å…³ ----
-for /f "tokens=1" %%i in ('powershell -NoProfile -Command "Get-NetIPAddress -IPAddress %INTRANET_IP% -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty InterfaceIndex" 2^>nul') do set "ETH_IF=%%i"
+:run_once
+echo ------------------------------------------------------------
+echo [%DATE% %TIME%] ¿ªÊ¼¼ì²é£¨ÄÚÍø %INTRANET_IP% / ÍâÍø %WLAN_SSID%£©
+
+rem ---- 3. ¶¨Î»ÄÚÍøÍø¿¨½Ó¿ÚÓëÍø¹Ø ----
+for /f "tokens=1" %%i in ('powershell -NoProfile -Command "Get-NetIPAddress -IPAddress %INTRANET_IP% -EA SilentlyContinue | Select-Object -First 1 -ExpandProperty InterfaceIndex" 2^>nul') do set "ETH_IF=%%i"
 if not defined ETH_IF set "ETH_IF=7"
-echo [1/4] å†…ç½‘ç½‘å¡: æŽ¥å£ç´¢å¼• %ETH_IF%   IP %INTRANET_IP%
-
-for /f "tokens=1" %%g in ('powershell -NoProfile -Command "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceIndex -eq %ETH_IF% -and $_.NextHop -ne '0.0.0.0' } | Select-Object -First 1 -ExpandProperty NextHop" 2^>nul') do set "GW=%%g"
+for /f "tokens=1" %%g in ('powershell -NoProfile -Command "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -EA SilentlyContinue | Where-Object { $_.InterfaceIndex -eq %ETH_IF% -and $_.NextHop -ne '0.0.0.0' } | Select-Object -First 1 -ExpandProperty NextHop" 2^>nul') do set "GW=%%g"
 if not defined GW set "GW=%GW_FALLBACK%"
-echo        å†…ç½‘ç½‘å…³: %GW%
+echo [1/5] ÄÚÍøÍø¿¨: ½Ó¿Ú %ETH_IF%   IP %INTRANET_IP%   Íø¹Ø %GW%
 
-rem ---- 4. æ— çº¿ï¼šå·²è¿žä¸Šç›®æ ‡ SSID å°±å®Œå…¨ä¸ç¢° ----
-echo [2/4] æ£€æŸ¥æ— çº¿çŠ¶æ€...
-set "WLAN_OK=1"
-powershell -NoProfile -Command "if ((netsh wlan show interfaces) -match '%WLAN_SSID%') { exit 0 } else { exit 1 }" >nul 2>&1
-if errorlevel 1 set "WLAN_OK=0"
+for /f "tokens=1" %%w in ('powershell -NoProfile -Command "Get-NetAdapter -Name 'WLAN' -EA SilentlyContinue | Select-Object -First 1 -ExpandProperty ifIndex" 2^>nul') do set "WLAN_IF=%%w"
+if not defined WLAN_IF set "WLAN_IF=19"
+echo        WLAN ½Ó¿Ú: %WLAN_IF%   ÍâÍøÍø¹Ø %GW_WLAN%
 
+rem ---- 4. ÎÞÏß£ºÒÑÁ¬ÉÏÄ¿±ê SSID ¾ÍÍêÈ«²»Åö£»·ñÔòÖØÁ¬²¢µÈ´ýÈ·ÈÏ ----
+echo [2/5] ¼ì²éÎÞÏß×´Ì¬...
+set "WLAN_OK=0"
+netsh wlan show interfaces | findstr /i /c:"SSID" | findstr /i /c:"%WLAN_SSID%" >nul 2>&1
+if not errorlevel 1 set "WLAN_OK=1"
 if "%WLAN_OK%"=="1" goto :wlan_done
-echo        æœªè¿žæŽ¥ %WLAN_SSID%ï¼Œå‡†å¤‡å‘èµ·è¿žæŽ¥
+echo        Î´Á¬½Ó %WLAN_SSID%£¬×¼±¸ÖØÁ¬
 if "%CHECK_ONLY%"=="1" goto :wlan_done
 if "%ALLOW_RADIO%"=="1" goto :wlan_radio
 goto :wlan_connect
 :wlan_radio
-echo        [è­¦å‘Š] æŒ‰å‚æ•°å¤ä½æ— çº¿å°„é¢‘ï¼Œç½‘ç»œä¼šçž¬æ–­æ•°ç§’
+echo        [¾¯¸æ] °´²ÎÊý¸´Î»ÎÞÏßÉäÆµ£¬ÍøÂç»áË²¶ÏÊýÃë
 netsh wlan set radios state=on >nul 2>&1
 :wlan_connect
-netsh wlan connect name="%WLAN_SSID%" >nul 2>&1
-if errorlevel 1 goto :wlan_fail
-echo        å·²å‘èµ·è¿žæŽ¥è¯·æ±‚ï¼Œç­‰å¾… 3 ç§’...
-ping -n 4 127.0.0.1 >nul 2>&1
+netsh wlan connect name="%WLAN_SSID%" ssid="%WLAN_SSID%" >nul 2>&1
+set /a TRIES=0
+:wlan_wait
+ping -n 3 127.0.0.1 >nul 2>&1
+netsh wlan show interfaces | findstr /i /c:"SSID" | findstr /i /c:"%WLAN_SSID%" >nul 2>&1
+if not errorlevel 1 goto :wlan_connected
+set /a TRIES+=1
+if %TRIES% LSS 8 goto :wlan_wait
+echo        [¾¯¸æ] 20 ÃëÄÚÎ´Á¬ÉÏ %WLAN_SSID%£¬Çë¼ì²éÈÈµãÓëÎÞÏß¿ª¹Ø
 goto :wlan_done
-:wlan_fail
-echo        è­¦å‘Š: è¿žæŽ¥è¯·æ±‚å¤±è´¥ï¼Œè¯·æ£€æŸ¥æ— çº¿å¼€å…³æˆ–çƒ­ç‚¹æ˜¯å¦åœ¨èŒƒå›´å†…
+:wlan_connected
+set "WLAN_OK=1"
+echo        ÒÑÁ¬½Ó %WLAN_SSID%
 :wlan_done
-
-rem ---- 5. é™æ€è·¯ç”±ï¼šå·²æ­£ç¡®å°±ä¸åŠ¨ï¼Œå¦åˆ™é‡å»º ----
+if "%WLAN_OK%"=="1" echo        ÎÞÏß×´Ì¬: OK
 if "%CHECK_ONLY%"=="1" goto :route_skip
+
+rem ---- 5. ÄÚÍø¾²Ì¬Â·ÓÉ£ºÒÑÕýÈ·¾Í²»¶¯£¬·ñÔòÖØ½¨ ----
 set "ROUTE_OK=0"
-powershell -NoProfile -Command "if (@(Get-NetRoute -DestinationPrefix '10.0.0.0/8','11.0.0.0/8' -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -eq '%GW%' -and $_.InterfaceIndex -eq %ETH_IF% }).Count -ge 2) { exit 0 } else { exit 1 }" >nul 2>&1
+powershell -NoProfile -Command "if (@(Get-NetRoute -DestinationPrefix '10.0.0.0/8','11.0.0.0/8' -EA SilentlyContinue | Where-Object { $_.NextHop -eq '%GW%' -and $_.InterfaceIndex -eq %ETH_IF% }).Count -ge 2) { exit 0 } else { exit 1 }" >nul 2>&1
 if not errorlevel 1 set "ROUTE_OK=1"
 if "%ROUTE_OK%"=="1" goto :route_keep
-echo [3/4] é…ç½®å†…ç½‘é™æ€è·¯ç”±ï¼ˆé‡å»ºï¼‰...
+echo [3/5] ÅäÖÃÄÚÍø¾²Ì¬Â·ÓÉ£¨ÖØ½¨£©...
 route delete 10.0.0.0 mask 255.0.0.0 >nul 2>&1
 route -p delete 10.0.0.0 mask 255.0.0.0 >nul 2>&1
 route delete 11.0.0.0 mask 255.0.0.0 >nul 2>&1
 route -p delete 11.0.0.0 mask 255.0.0.0 >nul 2>&1
 route -p add 10.0.0.0 mask 255.0.0.0 %GW% IF %ETH_IF% metric 20 >nul 2>&1
 route -p add 11.0.0.0 mask 255.0.0.0 %GW% IF %ETH_IF% metric 20 >nul 2>&1
-echo        å·²å†™å…¥ 10.0.0.0/8 ä¸Ž 11.0.0.0/8ï¼ŒæŒ‡å‘ %GW%ï¼ˆIF %ETH_IF%ï¼‰
-goto :route_ok
+echo        ÒÑÐ´Èë 10.0.0.0/8 Óë 11.0.0.0/8£¬Ö¸Ïò %GW%£¨IF %ETH_IF%£©
+goto :route_default
 :route_keep
-echo [3/4] å†…ç½‘é™æ€è·¯ç”±å·²æ­£ç¡®ï¼Œä¸é‡å»º
-goto :route_ok
+echo [3/5] ÄÚÍø¾²Ì¬Â·ÓÉÒÑÕýÈ·£¬²»ÖØ½¨
+
+rem ---- 6. Ä¬ÈÏÂ·ÓÉ£ºÍâÍøÓÅÏÈ + ÄÚÍøÄ¬ÈÏÂ·ÓÉ½µÓÅÏÈ¼¶ ----
+:route_default
+echo [4/5] Ð£×¼Ä¬ÈÏÂ·ÓÉ...
+if "%WLAN_OK%"=="0" goto :default_skip
+powershell -NoProfile -Command "$r=@(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -EA SilentlyContinue | Where-Object { $_.InterfaceIndex -eq %WLAN_IF% -and $_.NextHop -eq '%GW_WLAN%' }); if ($r.Count -gt 0) { exit 0 } else { exit 1 }" >nul 2>&1
+if not errorlevel 1 goto :default_wlan_ok
+route add 0.0.0.0 mask 0.0.0.0 %GW_WLAN% IF %WLAN_IF% metric 5 >nul 2>&1
+echo        ²¹Ð´ÍâÍøÄ¬ÈÏÂ·ÓÉ %GW_WLAN%£¨IF %WLAN_IF% metric 5£©
+:default_wlan_ok
+powershell -NoProfile -Command "$r=@(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -EA SilentlyContinue | Where-Object { $_.InterfaceIndex -eq %ETH_IF% -and $_.NextHop -eq '%GW%' }); if ($r.Count -gt 0 -and $r[0].RouteMetric -lt 400) { exit 1 } else { exit 0 }" >nul 2>&1
+if not errorlevel 1 goto :default_skip
+route change 0.0.0.0 mask 0.0.0.0 %GW% metric 400 IF %ETH_IF% >nul 2>&1
+echo        ÄÚÍøÄ¬ÈÏÂ·ÓÉ½µÎª metric 400£¨Ö»×÷±¸ÓÃ£¬²»ÇÀ¹«ÍøÁ÷Á¿£©
+goto :route_done
+:default_skip
+echo        Ä¬ÈÏÂ·ÓÉÒÑÕýÈ·»òÎÞÏßÎ´¾ÍÐ÷£¬Ìø¹ýÐ´Èë
+goto :route_done
 :route_skip
-echo [3/4] æ£€æŸ¥æ¨¡å¼ï¼šè·³è¿‡è·¯ç”±å†™å…¥
-:route_ok
+echo [3/5] ¼ì²éÄ£Ê½£ºÌø¹ý¾²Ì¬Â·ÓÉÐ´Èë
+echo [4/5] ¼ì²éÄ£Ê½£ºÌø¹ýÄ¬ÈÏÂ·ÓÉÐ£×¼
+:route_done
 
-rem ---- 6. è¿žé€šæ€§éªŒè¯ ----
-echo [4/4] è¿žé€šæ€§éªŒè¯:
+rem ---- 7. Á¬Í¨ÐÔÑéÖ¤ ----
+echo [5/5] Á¬Í¨ÐÔÑéÖ¤:
 echo.
-echo   --- å†…ç½‘ ---
-ping -n 1 -w 800 10.22.96.29 >nul 2>&1 && echo     10.22.96.29   å†…ç½‘ä»£ç†   OK || echo     10.22.96.29   å†…ç½‘ä»£ç†   FAIL
-ping -n 1 -w 800 %DNS_INT%   >nul 2>&1 && echo     %DNS_INT%    å†…ç½‘DNS    OK || echo     %DNS_INT%    å†…ç½‘DNS    FAIL
-echo   --- å¤–ç½‘ ---
-ping -n 1 -w 800 %GW_WLAN%   >nul 2>&1 && echo     %GW_WLAN%    WLANç½‘å…³   OK || echo     %GW_WLAN%    WLANç½‘å…³   FAIL
-ping -n 1 -w 800 223.5.5.5   >nul 2>&1 && echo     223.5.5.5     å…¬ç½‘       OK || echo     223.5.5.5     å…¬ç½‘       FAIL
-echo   --- ä»£ç† ---
-curl -s -m 10 -x http://%PROXY% -o nul -w "    GitHub via proxy: HTTP %%{http_code}  ï¼ˆ000 è¡¨ç¤ºä¸é€šï¼‰\n" https://github.com 2>nul
+echo   --- ÄÚÍø ---
+ping -n 1 -w 800 10.22.96.29 >nul 2>&1 && echo     10.22.96.29   ÄÚÍø´úÀí   OK || echo     10.22.96.29   ÄÚÍø´úÀí   FAIL
+ping -n 1 -w 800 %DNS_INT%   >nul 2>&1 && echo     %DNS_INT%    ÄÚÍøDNS    OK || echo     %DNS_INT%    ÄÚÍøDNS    FAIL
+echo   --- ÍâÍø ---
+ping -n 1 -w 800 %GW_WLAN%   >nul 2>&1 && echo     %GW_WLAN%    WLANÍø¹Ø   OK || echo     %GW_WLAN%    WLANÍø¹Ø   FAIL
+ping -n 1 -w 800 223.5.5.5   >nul 2>&1 && echo     223.5.5.5     ¹«Íø       OK || echo     223.5.5.5     ¹«Íø       FAIL
+echo   --- Â·ÓÉÕªÒª ---
+powershell -NoProfile -Command "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -EA SilentlyContinue | ForEach-Object { '     IF ' + $_.InterfaceIndex + '  ' + $_.NextHop + '  metric ' + $_.RouteMetric }"
+echo   --- ´úÀí ---
+curl -s -m 8 -x http://%PROXY% -o nul -w "    GitHub via proxy: HTTP %%{http_code}  (000 = proxy unavailable)\n" https://github.com 2>nul
+curl -s -m 8 -o nul -w "    GitHub direct   : HTTP %%{http_code}  (000 = no direct route)\n" https://github.com 2>nul
 
-rem ---- 7. æ”¶å°¾ ----
+if not "%LOOP%"=="1" goto :finish
+echo [%TIME%] ÊØ»¤Ä£Ê½£º60 Ãëºó¸´²é£¬Ctrl+C ÍË³ö
+powershell -NoProfile -Command "(Get-Item -LiteralPath '%LOCK%' -EA SilentlyContinue).LastWriteTime = Get-Date" >nul 2>&1
+ping -n 61 127.0.0.1 >nul 2>&1
+goto :run_once
+
+:finish
 if "%CHECK_ONLY%"=="0" rmdir "%LOCK%" 2>nul
-
 echo.
 echo ============================================================
-echo   å®Œæˆã€‚æœ¬æ¬¡æœªå¤ä½æ— çº¿å°„é¢‘ï¼Œä¸ä¼šé€ æˆç½‘ç»œçž¬æ–­ã€‚
-echo   - å…¬ç½‘ FAIL ä½†ä»£ç† HTTP 200ï¼šæ­£å¸¸ï¼Œå…¬ç½‘èµ°ä»£ç†å³å¯
-echo   - å†…ç½‘ FAILï¼šæ£€æŸ¥å†…ç½‘ç½‘çº¿æ˜¯å¦æ’å¥½
-echo   - å¯é‡å¤æ‰§è¡Œï¼šè·¯ç”±å·²æ­£ç¡®åˆ™ä¸åŠ¨ï¼Œæ— çº¿å·²è¿žæŽ¥åˆ™ä¸é‡è¿ž
+echo   ¼ì²éÍê³É¡£Î´¸´Î»ÎÞÏßÉäÆµÔò²»»áÔì³ÉÍøÂçË²¶Ï¡£
+echo   - ÄÚÍø¿¿ 10/8 Óë 11/8 ¾²Ì¬Â·ÓÉ£¬ÍâÍø¿¿ WLAN Ä¬ÈÏÂ·ÓÉ
+echo   - ¹«Íø FAIL£ºÏÈ¿´ [2/5] ÎÞÏßÊÇ·ñÒÑÁ¬ÉÏÄ¿±ê SSID
+echo   - ´úÀí 000£º´úÀí·þÎñ±¾Éí²»¿ÉÓÃ£¬²»´ú±íÄÚÍø²»Í¨
+echo   - ¿ÉÖØ¸´Ö´ÐÐ£»ÐèÒª³¤ÆÚ×ÔÓúÓÃ /silent /loop
 echo ============================================================
 echo.
 if "%SILENT%"=="0" pause
 endlocal
+exit /b 0
