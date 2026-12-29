@@ -40,7 +40,7 @@ try:                                    # matplotlib 3.10+ 推荐 qtagg（同时
 except Exception:                       # 老版本仍提供 qt5agg
     from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PyQt5.QtCore import Qt, QMimeData
+from PyQt5.QtCore import Qt, QMimeData, QTimer
 from PyQt5.QtGui import QDrag, QFont, QKeySequence, QColor
 from PyQt5.QtWidgets import QAction
 from PyQt5.QtWidgets import (
@@ -987,6 +987,13 @@ def _lith_ink_tile(ref_file, tpx=None):
                 _frac = float(_cm.mean())
                 _frac = min(max(_frac, 0.01), 0.6)
                 _m = _cov >= float(np.quantile(_cov, 1.0 - _frac))
+                # 【R196b 2026-12-25 111D 用户反馈"玄武岩应红底不是黑底"】
+                # 分位阈值退化守卫：稀疏墨迹（basalt.png 的 Γ 线只占 ~19%
+                # 面积，BOX 降采样后 81% 瓦片像素 coverage=0）时分位数正好
+                # 落在 0 → _m 全选 → 整瓦变纯墨色（综合图玄武岩画成全黑的
+                # 根因）。墨迹占比远超预期时改用"过半覆盖才算墨"。
+                if _m.mean() > max(0.9, _frac * 3.0):
+                    _m = _cov >= 0.5
                 _shape = _SYMBOL_REF_INK_SHAPE.get(str(ref_file))
                 if _shape:
                     _m = _shape_ink_mask(_m, *_shape)
@@ -4585,6 +4592,9 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             _flags = {'has_res_trad': bool(trad_res_cols),
                       'has_res_array': bool(array_res_cols),
                       'has_gas': bool(has_gas),
+                      'has_nmr': bool(_any_col(
+                          list(getattr(data, 'columns', [])),
+                          ['MBVM', 'MPHE', 'MPHS'])),
                       'has_calib': bool(_any_col(
                           list(getattr(data, 'columns', [])),
                           ['XRD_CAL', 'XRD_DOL', 'XRD_QTZ', 'XRF_AL',
@@ -4622,6 +4632,7 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             IDX_LITHO_FILL = IDX_FACIES = None
             IDX_REG = _q_map.get('REG')
             IDX_FORM = _q_map.get('FORM')
+            IDX_NMR = None  # 核磁道仅综合图布局
         else:
             # 【2026-10-15 用户要求】综合图道布局动态化：
             #   ①传统电阻率(RD/RS/MSFL 3条)与阵列电阻率(AT/AF/M2R 全系列)两者都有
@@ -4632,6 +4643,9 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             _flags = {'has_res_trad': bool(trad_res_cols),
                       'has_res_array': bool(array_res_cols),
                       'has_gas': bool(has_gas),
+                      'has_nmr': bool(_any_col(
+                          list(getattr(data, 'columns', [])),
+                          ['MBVM', 'MPHE', 'MPHS'])),
                       'has_calib': bool(_any_col(
                           list(getattr(data, 'columns', [])),
                           ['XRD_CAL', 'XRD_DOL', 'XRD_QTZ', 'XRF_AL',
@@ -4653,6 +4667,8 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
             IDX_POR = _idx_map['POR']
             IDX_DEPTH = _idx_map['DEPTH']
             IDX_SW = _idx_map['SWPOR']
+            # 【R196】核磁道（综合图）：模板启用且有 MR 曲线时才有
+            IDX_NMR = _idx_map.get('NMR')
             IDX_GAS = _idx_map.get('GAS')
             IDX_LITHO_FILL = _idx_map['LITHO_FILL']
             IDX_FACIES = _idx_map['FACIES']
@@ -5313,6 +5329,56 @@ def _render_log_plot(data, results, gas_data=None, quicklook=False,
                     _plot_curve(ax6, data[por_col], depth, 'green', (0, 0.5), depth_max, depth_min, curve_height_ratio, header_bottom_y)
                     draw_tick_line(ax6, TICK_POSITIONS_CM['upper_middle'], 'green')
                     draw_tick_labels(ax6, TICK_POSITIONS_CM['upper_middle'], f'{por_col} (v/v)', 0, 0.5, 'green')
+
+        # ========== 核磁道（综合图，R196 用户要求"综合图带入核磁解释结果"） ==========
+        # MR 交付成果：MBVM 可动流体、MPHS 总孔隙度（%PU 线性 0-50）；
+        # PERM 渗透率（对数 0.2-2000 mD，非储层归0 置 NaN 自动断开）。
+        # 【R196】draw_tick_line/draw_tick_labels 是本函数内的局部辅助，
+        # 因此核磁道绘制逻辑必须内联在本函数作用域内（勿再抽成模块级函数）。
+        if not quicklook and IDX_NMR is not None:
+            ax_nmr = axes[IDX_NMR]
+            _setup_track_with_header(ax_nmr, depth_max, depth_min, curve_height_ratio,
+                                     header_bottom_y, header_top_y)
+            _nmr_valid = False
+            if 'VALID_CURVES_COUNT' in data.columns:
+                _nmr_valid = data['VALID_CURVES_COUNT'].max() >= 3
+
+            def _pu(series):
+                s = pd.to_numeric(series, errors='coerce').copy()
+                _mx = float(np.nanmax(s.values)) if s.notna().any() else 0.0
+                if 0 < _mx <= 1.5:          # v/v 小数 → %PU
+                    s = s * 100.0
+                return s
+
+            # MPHS 总孔隙度（槽1，黑）
+            _mphs_col = _find_column(data, ['MPHS', 'TCMR', 'TPOR_NMR'])
+            if _mphs_col and _nmr_valid:
+                _plot_curve(ax_nmr, _pu(data[_mphs_col]), depth, 'black', (0, 50),
+                            depth_max, depth_min, curve_height_ratio, header_bottom_y)
+                draw_tick_line(ax_nmr, ALIGNED_POSITIONS_CM[1], 'black')
+                draw_tick_labels(ax_nmr, ALIGNED_POSITIONS_CM[1],
+                                 f'{_mphs_col} (pu)', 0, 50, 'black')
+            # MBVM 可动流体（槽0，蓝虚线）——核磁解释的核心成果
+            _mbvm_col = _find_column(data, ['MBVM', 'FFI', 'CMFF'])
+            if _mbvm_col and _nmr_valid:
+                _plot_curve(ax_nmr, _pu(data[_mbvm_col]), depth, 'blue', (0, 50),
+                            depth_max, depth_min, curve_height_ratio, header_bottom_y,
+                            linestyle='--')
+                draw_tick_line(ax_nmr, ALIGNED_POSITIONS_CM[0], 'blue')
+                draw_tick_labels(ax_nmr, ALIGNED_POSITIONS_CM[0],
+                                 f'{_mbvm_col} (pu)', 0, 50, 'blue')
+            # PERM 渗透率（槽2，绿，对数）——≤0 置 NaN 断开（对数轴无 0）
+            _perm_col = _find_column(data, ['PERM', 'PERMEABILITY', 'K_NMR'])
+            if _perm_col and _nmr_valid:
+                perm_plot = pd.to_numeric(data[_perm_col], errors='coerce').copy()
+                perm_plot[perm_plot <= 0] = np.nan
+                _plot_log_curve(ax_nmr, perm_plot, depth, 'green', (0.2, 2000.0),
+                                depth_max, depth_min, curve_height_ratio, header_bottom_y)
+                _draw_log_gridlines(ax_nmr, header_bottom_y, 0.2, 2000.0)
+                draw_tick_line(ax_nmr, ALIGNED_POSITIONS_CM[2], 'green')
+                draw_tick_labels(ax_nmr, ALIGNED_POSITIONS_CM[2],
+                                 f'{_perm_col} (mD)', 0.2, 2000, 'green', fontsize_value=7)
+                logger.info('核磁道绘制: %s/%s/%s', _mphs_col, _mbvm_col, _perm_col)
 
         # ========== 岩性剖面道（quick look 简化正图不画） ==========
         if not quicklook:
@@ -7173,6 +7239,11 @@ def _setup_profile_track(ax, data, depth, depth_min, depth_max, curve_height_rat
         (['VQuartz', 'VSAND'],           'sandstone', 'Sandstone', _lith_bg_color('sandstone'), 'ref'),
         (['VOL_CALCITE', 'VCalcite'],    'limestone', 'Limestone', _lith_bg_color('limestone'), 'ref'),
         (['VOL_DOLOM', 'VDolomite'],     'dolomite',  'Dolomite',  _lith_bg_color('dolomite'),  'ref'),
+        # 【R196 2026-12-25 3-SPS-111D 用户要求"综合图带入元素结果"】玄武岩/
+        # 硬石膏入矿物堆叠：元素（ELAN/ECS）交付的 VOL_BASALT/VOL_ANHY 是
+        # 6912m 以下火成岩段最权威证据（此前列被误删，剖面道整段画灰岩）
+        (['VOL_BASALT', 'VBasalt'],      'basalt',    'Basalt',    _lith_bg_color('basalt'),    'ref'),
+        (['VOL_ANHY', 'VAnhydrite'],     'anhydrite', 'Anhydrite', _lith_bg_color('anhydrite'), 'ref'),
     ]
 
     # 【2026-10-19 机制化】删除 _sym_dots/_sym_dash/_sym_brick/_SYM 死代码：
@@ -8895,7 +8966,8 @@ def visualize_fluid_crossplots(data, results=None, output_dir='output',
                                depth_unit='ft', min_thickness=3.0,
                                gas_data=None, dpi=150, verbose=True,
                                lith_colors=None, lith_cn=None,
-                               crossplots=None, figsize=None):
+                               crossplots=None, figsize=None,
+                               fluid_templates=None, fluid_constraints=None):
     """生成流体交会图（气红 / 油深绿 / 水蓝，info.json 流体颜色组可改，按层号标注）。
 
     Parameters
@@ -8926,6 +8998,12 @@ def visualize_fluid_crossplots(data, results=None, output_dir='output',
         None 用内置 CROSSPLOTS。
     figsize : tuple, optional
         画布尺寸（英寸）；None 用内置 (11.5, 8.6)。
+    fluid_templates : dict, optional
+        【R197b】油气水模板锚点 {类型: {Sw, PHI, RT}}（logInt 传来的解释依据）；
+        提供时在流体面板叠加模板锚点（★）。
+    fluid_constraints : dict, optional
+        【R197b】约束条件阈值 {rt_gas, rt_oil, rt_water, sw_hc, sw_deny, por_hc}；
+        提供时在流体面板叠加约束虚线——图版即解释依据（三原则=距离/相似性/反向惩罚）。
 
     Returns
     -------
@@ -9088,6 +9166,64 @@ def visualize_fluid_crossplots(data, results=None, output_dir='output',
         ax.set_xlabel(xlab, fontsize=11)
         ax.set_ylabel(ylab, fontsize=11)
         ax.grid(alpha=0.3, lw=0.5)
+
+        # 【R197b】流体面板叠加油气水模板锚点（★）与约束条件虚线——
+        # 图版即解释依据：三原则（距离/相似性/反向惩罚）+ 约束条件。
+        _tpl_anchor_handles = []
+        if mode == 'fluid':
+            _pct_ax = ('%' in ylab)
+            _is_rt_panel = '电阻率' in xlab
+            _is_sw_panel = '含水饱和度' in xlab
+            if fluid_templates:
+                _anchor_xy = []
+                for tk, tv in (fluid_templates or {}).items():
+                    _c = _fam_color.get(tk, '#888888')
+                    if _is_rt_panel and tv.get('RT'):
+                        _ax_, _ay_ = float(tv['RT']), float(tv['PHI']) * 100.0
+                    elif _is_sw_panel and tv.get('Sw'):
+                        _ax_, _ay_ = float(tv['Sw']) * 100.0, float(tv['PHI']) * 100.0
+                    else:
+                        continue
+                    ax.scatter(_ax_, _ay_, marker='*', s=200, c=_c,
+                               edgecolors='k', linewidths=0.8, zorder=8)
+                    ax.annotate(tk, (_ax_, _ay_), fontsize=7.5, color=_c,
+                                ha='left', va='center', xytext=(4, 0),
+                                textcoords='offset points', zorder=8)
+                    _anchor_xy.append(tk)
+                if _anchor_xy:
+                    _tpl_anchor_handles.append(Line2D(
+                        [0], [0], marker='*', color='w', markerfacecolor='#bbb',
+                        markeredgecolor='k', markersize=12, label='模板锚点'))
+            if fluid_constraints:
+                _fc = fluid_constraints
+                if _is_rt_panel:
+                    _bl = __import__('matplotlib.transforms',
+                                     fromlist=['blended_transform_factory']
+                                     ).blended_transform_factory(
+                        ax.transData, ax.transAxes)
+                    for ck, cl in (('rt_gas', 'rt_gas'), ('rt_oil', 'rt_oil'),
+                                   ('rt_water', 'rt_water')):
+                        if _fc.get(cl):
+                            cv = float(_fc[cl])
+                            ax.axvline(cv, color='#666', ls='--', lw=1.0,
+                                       alpha=0.8, zorder=2)
+                            ax.text(cv, 0.01, ' %s' % cl, fontsize=7,
+                                    color='#666', ha='left', va='bottom',
+                                    transform=_bl, zorder=2)
+                elif _is_sw_panel:
+                    for ck, cl in (('sw_hc', 'sw_hc'), ('sw_deny', 'sw_deny')):
+                        if _fc.get(cl):
+                            ax.axvline(float(_fc[cl]) * 100.0, color='#666',
+                                       ls='--', lw=1.0, alpha=0.8, zorder=2)
+                    if _fc.get('por_hc'):
+                        ax.axhline(float(_fc['por_hc']) * 100.0, color='#666',
+                                   ls='--', lw=1.0, alpha=0.8, zorder=2)
+                    ax.text(0.99, 0.02, '虚线: sw_hc/sw_deny/por_hc 约束',
+                            transform=ax.transAxes, fontsize=7.5, color='#666',
+                            ha='right', va='bottom')
+                elif _pct_ax:
+                    pass
+
         # 【R41 用户定案】岩性面板（含全部数据，可能有饱和坏点）用稳健截轴；
         # 流体面板（只绘储层数据）维持单次分位截断
         if mode == 'lith':
@@ -9117,6 +9253,7 @@ def visualize_fluid_crossplots(data, results=None, output_dir='output',
                               markerfacecolor=_fam_color[k],
                               markeredgecolor='k', markersize=9, label=FLUID_LABEL_CN[k])
                        for k in FLUID_COLOR if k in cnt]
+            handles += _tpl_anchor_handles
             _legend_title = '流体类型'
         ax.legend(handles=handles, loc='upper left', fontsize=8.5,
                   title=_legend_title, title_fontsize=9, framealpha=0.92)
@@ -9126,7 +9263,8 @@ def visualize_fluid_crossplots(data, results=None, output_dir='output',
             _note = ('点色 = 岩性（与综合图岩性道同一套图例颜色）；'
                      '圆圈内数字为层号（自上而下）')
         else:
-            _note = '油 = 深绿，气 = 红，水 = 蓝；圆圈内数字为层号（自上而下）'
+            _note = ('油 = 深绿，气 = 红，水 = 蓝；圆圈内数字为层号（自上而下）；'
+                     '★=油气水模板锚点，虚线=约束条件【解释依据：距离/相似性/反向惩罚三原则】')
         fig.text(0.5, 0.935, _note,
                  ha='center', fontsize=9.5, color='#444')
         fig.text(0.5, 0.912,
@@ -9219,12 +9357,15 @@ def enhance_visualization(data, results, gas_data=None,
 
 
 def visualize_fluid(data, results, output_dir=None, gas_data=None,
-                    depth_unit='auto', min_thickness=3.0):
+                    depth_unit='auto', min_thickness=3.0,
+                    fluid_templates=None, fluid_constraints=None):
     """logvis 的流体交会图入口（功能已于 2026-10-14 原生并入本模块）。
 
     【2026-10-08 统一岩性符号】岩性交会图的着色/图例传 入 LITH_BG_COLORS
     （与岩性道/PROFILE道/图头图例同一套颜色）与 logInt.LITHOLOGY_RULES
     的中文岩性名。logInt 顶层 import 本模块，故这里必须延迟 import 防循环。
+    【R197b】fluid_templates/fluid_constraints 未传时自动从 logInt 取默认
+    模板与激活截止值——每口井的油气水图版都带解释依据（模板锚点+约束线）。
     """
     setup_chinese_font()
     if depth_unit and str(depth_unit).lower() in ('m', 'ft'):
@@ -9238,9 +9379,21 @@ def visualize_fluid(data, results, output_dir=None, gas_data=None,
         _lith_cn = {r['key']: r['cn'] for r in LITHOLOGY_RULES if 'cn' in r}
     except Exception as _e:
         logger.debug('读取 LITHOLOGY_RULES 中文岩性名失败: %s', _e)
-    # 特殊岩性（不一定在 LITHOLOGY_RULES 中）补中文/英文图例名
     _lith_cn.setdefault('volcanic', '火山岩')
     _lith_cn.setdefault('basalt', '玄武岩')
+    # 【R197b】油气水模板锚点 + 约束条件（解释依据入图）
+    if fluid_templates is None or fluid_constraints is None:
+        try:
+            from logInt import (FLUID_TEMPLATES_DEFAULT as _FTD,
+                                get_active_cutoffs as _gac)
+            _ftpl = fluid_templates or dict(_FTD)
+            _fcon = fluid_constraints or dict(_gac())
+        except Exception as _e:
+            logger.debug('读取油气水模板/截止值失败: %s', _e)
+            _ftpl = fluid_templates
+            _fcon = fluid_constraints
+    else:
+        _ftpl, _fcon = fluid_templates, fluid_constraints
     # 【2026-10-10 图版化】交汇图直接调用 templates/cppt.json 图版：
     # crossplots（组合表）/ figure.figsize / figure.dpi / min_thickness 可配
     _tpl = load_plot_template('cppt') or {}
@@ -9255,7 +9408,8 @@ def visualize_fluid(data, results, output_dir=None, gas_data=None,
         data, results, output_dir=out, depth_unit=depth_unit or 'ft',
         gas_data=gas_data, min_thickness=min_thickness,
         lith_colors=_lith_colors, lith_cn=_lith_cn,
-        crossplots=_crossplots, figsize=_figsize, dpi=_dpi)
+        crossplots=_crossplots, figsize=_figsize, dpi=_dpi,
+        fluid_templates=_ftpl, fluid_constraints=_fcon)
 
 
 # ============================================================================
@@ -9289,6 +9443,9 @@ TRACK_CONDITIONS = {
     'RES_ARRAY': 'has_res_array',
     'GAS':       'has_gas',
     'CALIB':     'has_calib',
+    # 【R196 2026-12-25 3-SPS-111D】核磁道：有 MR 交付曲线（MBVM/MPHE/MPHS）
+    # 才开道——综合图带入核磁解释结果（用户要求）
+    'NMR':       'has_nmr',
 }
 
 #: 硬编码兜底布局：与 logvis.py 中 quicklook / composite 两处构造逐一对齐。
@@ -9314,6 +9471,7 @@ FALLBACK_LAYOUT: dict[str, list] = {
         ('POR', 1.25),
         ('DEPTH', 0.5),
         ('SWPOR', 1.0),
+        ('NMR', 1.0),
         ('GAS', 'gas'),
         ('LITHO_FILL', 1.0),
         ('FACIES', 1.0),
@@ -9334,6 +9492,7 @@ TRACK_NAMES = {
     'SWPOR':      '含水饱和度道',
     'POR2':       '孔隙度道(2)',
     'CALIB':      '标定道',
+    'NMR':        '核磁道',
     'GAS':        '气测道',
     'PROFILE':    '剖面道',
     'LITHO_FILL': '岩性填充道',
@@ -9353,6 +9512,9 @@ TRACK_KINDS = {
     'SWPOR':      ('curve',          ['Sw']),
     'POR2':       ('curve',          ['porosity']),
     'CALIB':      ('curve',          []),
+    # 【R196】核磁道：MR 交付曲线 MBVM(可动)/MPHS(总孔隙度)/PERM(渗透率)；
+    # MPHE 与 PHI 高度重复（PHIE←MPHE）不入道
+    'NMR':        ('curve',          ['MBVM', 'MPHS', 'PERM']),
     'GAS':        ('gas',            ['TG']),
     'PROFILE':    ('profile',        []),
     'LITHO_FILL': ('lithology',      []),
@@ -9454,6 +9616,12 @@ class CurveSpec:
     # 【R177】道内横向占位（0–1，占道宽比例）：x0<x1；默认整道 0..1（多曲线叠绘）
     x0: float = 0.0
     x1: float = 1.0
+    # 【R195】显示滤波（对齐 TechLog curve filter）：只改画法，不动数据与成果
+    smooth: int = 0                  # 平滑窗口点数；0/1=关，偶数自动+1（3–31）
+    smooth_mode: str = 'mean'        # mean 均值平滑 | median 中值去尖峰
+    # 【R195】截止线（对齐 TechLog cutoff）：道内竖线 + 超限充填
+    # [{value, color, style, fill(none|right|left|between), alpha, label}, ...]
+    cutoffs: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -9704,6 +9872,7 @@ def save_static_logvis_layout(well_name: str, output_dir, data, quicklook: bool,
             'has_res_array': bool(_any_col(cols, ['AT10', 'AT20', 'AT30', 'AT60', 'AT90',
                                                   'M2R1', 'AF10'])),
             'has_gas': bool(_any_col(cols, ['TG', 'C1TG', 'GAS', 'TOTAL_GAS'])),
+            'has_nmr': bool(_any_col(cols, ['MBVM', 'MPHE', 'MPHS'])),
             'has_calib': bool(_any_col(cols, ['XRD_CAL', 'XRD_DOL', 'XRD_QTZ',
                                               'XRF_AL', 'CORE_LITH',
                                               'CALC_LIME_CO2', 'CALC_DOL_CO2'])),
@@ -9910,6 +10079,165 @@ def decimate_for_pixels(values, depth, top, bottom, pixel_height: int,
     n_bins = int(max(min_bins, min(max_bins, pixel_height * 0.75)))
     dv, di = envelope_decimate(vw, n_bins)
     return dv, dw[di], idx_all[di]
+
+
+# ============================================================================
+# 【R195】曲线显示滤波与统计（对齐 TechLog：curve filter / cutoff / histogram）
+# 这一节全部是**纯函数**：只做数值换算，不碰 GUI、不写文件，
+# 交互画布与自检脚本共用同一份实现。
+# ============================================================================
+SMOOTH_MODE_CN = {'mean': '均值平滑', 'median': '中值去尖峰'}
+SMOOTH_WINDOWS = (0, 3, 5, 7, 9, 11, 15)
+CUTOFF_FILL_CN = {'none': '不填充', 'right': '填右侧（超上限）',
+                  'left': '填左侧（低于下限）', 'between': '填曲线与线之间'}
+CUTOFF_Styles = ('--', '-', '-.', ':')
+
+
+def smooth_values(values, window=0, mode='mean'):
+    """【R195】显示平滑/去尖峰：只用于画图，**不改数据、不写成果**。
+
+    TechLog 的 curve filter 就是这个定位：客户要"看着干净"，但不能改原始
+    曲线与解释结果。这里用 pandas 居中滑动窗（min_periods=窗长一半），
+    NaN 段不会被均值"补"出来（少于 min_periods 个有效值的位置仍是 NaN），
+    保证井筒/空曲线段在图上不开天窗。
+    """
+    v = np.asarray(values, dtype=float)
+    try:
+        w = int(window or 0)
+    except (TypeError, ValueError):
+        w = 0
+    if w <= 1 or v.size < 3:
+        return v
+    w = min(w, 31)
+    if w % 2 == 0:                      # 居中窗必须奇数，否则中心偏一格
+        w += 1
+    mp = max(1, w // 2)
+    s = pd.Series(v)
+    try:
+        if str(mode or 'mean').lower() == 'median':
+            out = s.rolling(w, center=True, min_periods=mp).median()
+        else:
+            out = s.rolling(w, center=True, min_periods=mp).mean()
+    except Exception:                   # 极端输入（object dtype 等）原样返回
+        return v
+    return out.to_numpy(dtype=float)
+
+
+def cutoff_entry(value, color='', fill='none', style='--', alpha=0.18, label=''):
+    """【R195】规范化一条截止线配置（对话框/菜单/布局还原共用一套字段）。"""
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(val):
+        return None
+    fl = str(fill or 'none').lower()
+    if fl not in CUTOFF_FILL_CN:
+        fl = 'none'
+    st = str(style or '--')
+    if st not in CUTOFF_Styles:
+        st = '--'
+    try:
+        a = float(alpha)
+    except (TypeError, ValueError):
+        a = 0.18
+    return {'value': val,
+            'color': str(color or '#d62728'),
+            'fill': fl,
+            'style': st,
+            'alpha': max(0.0, min(1.0, a)),
+            'label': str(label or '')}
+
+
+def normalize_cutoffs(items) -> list:
+    """截止线列表去脏：非数值/重复值丢弃，按值升序（与刻度方向无关）。"""
+    out, seen = [], set()
+    for it in (items or []):
+        if isinstance(it, dict):
+            e = cutoff_entry(it.get('value'), it.get('color', ''),
+                             it.get('fill', 'none'), it.get('style', '--'),
+                             it.get('alpha', 0.18), it.get('label', ''))
+        else:
+            e = cutoff_entry(it)
+        if e is None:
+            continue
+        key = round(e['value'], 9)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(e)
+    out.sort(key=lambda d: d['value'])
+    return out
+
+
+def numeric_series(series) -> np.ndarray:
+    """列 → float 数组：布尔 / True-False / 数字文本都按数值对待。
+
+    【R195】成果 LAS 里混进布尔或文本列（`True`/`False`、`'0.0'`）时，旧实现
+    直接 `to_numpy(dtype=float)` 抛 `ValueError`，**整幅图都打不开**；这里改成
+    "能转就转、不能转就当空值"，脏列只影响自己那条线，别的道照画。
+    """
+    try:
+        if pd.api.types.is_bool_dtype(series):
+            return series.to_numpy(dtype=float)
+    except Exception:
+        pass
+    try:
+        arr = pd.to_numeric(series, errors='coerce').to_numpy(dtype=float)
+    except Exception:
+        arr = np.full(len(series), np.nan)
+    if arr.size and np.all(~np.isfinite(arr)):
+        try:
+            m = {'true': 1.0, 'false': 0.0, 'yes': 1.0, 'no': 0.0,
+                 '是': 1.0, '否': 0.0, 'y': 1.0, 'n': 0.0}
+            arr = (series.astype(str).str.strip().str.lower().map(m)
+                   .astype(float).to_numpy(dtype=float))
+        except Exception:
+            pass
+    return arr
+
+
+def curve_stats(values, scale='lin', bins=40):
+    """【R195】曲线统计：样本数/极值/均值/中位/P10/P50/P90 + 直方图。
+
+    对数刻度只统计正值（与 `_curve_x_to_unit` 的口径一致，否则 log10 无意义）；
+    直方图分箱在对数轴上按 logspace 均分，线性轴按 linspace 均分，
+    保证"画出来的柱宽"与"道上的刻度宽度"观感一致。
+    """
+    v = np.asarray(values, dtype=float).ravel()
+    v = v[np.isfinite(v)]
+    is_log = str(scale or '').lower() == 'log'
+    if is_log:
+        v = v[v > 0]
+    out = {'n': int(v.size), 'scale': 'log' if is_log else 'lin',
+           'min': None, 'max': None, 'mean': None, 'median': None,
+           'p10': None, 'p50': None, 'p90': None,
+           'edges': np.array([]), 'counts': np.array([]), 'hist_x': np.array([])}
+    if v.size == 0:
+        return out
+    try:
+        p10, p50, p90 = np.nanpercentile(v, [10, 50, 90])
+    except Exception:
+        p10 = p50 = p90 = float(np.nanmedian(v))
+    out.update({'min': float(np.nanmin(v)), 'max': float(np.nanmax(v)),
+                'mean': float(np.nanmean(v)), 'median': float(np.nanmedian(v)),
+                'p10': float(p10), 'p50': float(p50), 'p90': float(p90)})
+    lo, hi = out['min'], out['max']
+    if not np.isfinite(lo) or not np.isfinite(hi):
+        return out
+    nb = max(4, min(200, int(bins or 40)))
+    if hi <= lo:                        # 常量曲线：给一根占满的柱
+        pad = abs(lo) * 0.05 or 1.0
+        lo, hi = lo - pad, hi + pad
+    if is_log:
+        edges = np.logspace(np.log10(lo), np.log10(hi), nb + 1)
+    else:
+        edges = np.linspace(lo, hi, nb + 1)
+    counts, edges = np.histogram(v, bins=edges)
+    out['edges'] = edges
+    out['counts'] = counts
+    out['hist_x'] = (edges[:-1] + edges[1:]) / 2.0
+    return out
 
 
 # ============================================================================
@@ -10326,10 +10654,10 @@ class WellData:
         return (float(self.depth[0]), float(self.depth[-1]))
 
     def series(self, column: str):
-        """取一列的数值数组（缺列返回空数组）。"""
+        """取一列的数值数组（缺列返回空数组；布尔/文本列按 0/1 或 NaN）。"""
         if self.df is None or column not in self.df.columns:
             return np.array([], dtype=float)
-        return self.df[column].to_numpy(dtype=float)
+        return numeric_series(self.df[column])
 
 
 # --------------------------------------------------------------------------
@@ -13781,7 +14109,11 @@ class TrackCanvas(FigureCanvasQTAgg):
                 self._draw_qualitative_series(ax, df[c.column], depth, c)
                 has_qual = True
                 continue
-            raw = df[c.column].to_numpy(dtype=float)
+            raw = numeric_series(df[c.column])
+            # 【R195】显示滤波：先在全分辨率上滤，再按像素抽稀，
+            # 否则先抽稀（包络）再滤会把薄层尖峰当成噪声抹掉。
+            if int(getattr(c, 'smooth', 0) or 0) > 1:
+                raw = smooth_values(raw, c.smooth, getattr(c, 'smooth_mode', 'mean'))
             vals, dvals, _ = decimate_for_pixels(raw, depth, self.top, self.bottom, px_h)
             if vals.size == 0:
                 continue
@@ -13802,6 +14134,8 @@ class TrackCanvas(FigureCanvasQTAgg):
             self._draw_curve_fill(ax, df, depth, c, xnorm, dvals,
                                   lo, hi, _c0, _c1, t)
             ax.plot(xnorm, dvals, color=curve_color(c), ls=c.linestyle, lw=c.linewidth)
+            # 【R195】截止线/超限充填：画在曲线之上，值按本条曲线自己的刻度换算
+            self._draw_curve_cutoffs(ax, c, lo, hi, _c0, _c1, xnorm, dvals)
         if has_qual:
             ax.set_xlim(0, 1)
             ax.set_xticks([])
@@ -13965,6 +14299,65 @@ class TrackCanvas(FigureCanvasQTAgg):
 
         # solid：最基本的"两条曲线之间填充"
         ax.fill_betweenx(d, xa, xb, color=col1, alpha=alpha, linewidth=0)
+
+    # ------------------------------------------------------------------
+    # 【R195】截止线（TechLog cutoff）：道内竖线 + 超限充填 + 数值签
+    # ------------------------------------------------------------------
+    def _draw_curve_cutoffs(self, ax, c: CurveSpec, lo: float, hi: float,
+                            c0: float, c1: float, xnorm=None, dvals=None) -> int:
+        """把 CurveSpec.cutoffs 画成本条曲线刻度上的竖线，返回实际画了几条。
+
+        换算口径：截止值 → `_curve_x_to_unit` →（含反向刻度）→ 道内占位
+        `c0..c1`，所以与曲线本身"同一把尺子"，改刻度时截止线自动跟着走。
+        超出刻度范围的值不画（TechLog 同样不画，避免线贴在道框上冒充边界）。
+        """
+        cuts = normalize_cutoffs(getattr(c, 'cutoffs', None) or [])
+        if not cuts:
+            return 0
+        scale = str(getattr(c, 'scale', 'lin') or 'lin')
+        y0, y1 = float(self.top), float(self.bottom)
+        ymin, ymax = min(y0, y1), max(y0, y1)
+        drawn = 0
+        for cut in cuts:
+            val = float(cut['value'])
+            xu = self._curve_x_to_unit(np.array([val], dtype=float), scale, lo, hi)
+            if xu is None or not np.isfinite(xu[0]):
+                continue
+            u = float(xu[0])
+            if u < -0.001 or u > 1.001:      # 落在刻度外 → 不画
+                continue
+            u = min(1.0, max(0.0, u))
+            x = c0 + u * (c1 - c0)
+            col = str(cut.get('color') or '#d62728')
+            alpha = float(cut.get('alpha') or 0.18)
+            fill = str(cut.get('fill') or 'none')
+            if fill == 'right' and c1 - x > 1e-6:
+                ax.fill_betweenx([ymin, ymax], x, c1, color=col, alpha=alpha,
+                                 linewidth=0, zorder=1.5)
+            elif fill == 'left' and x - c0 > 1e-6:
+                ax.fill_betweenx([ymin, ymax], c0, x, color=col, alpha=alpha,
+                                 linewidth=0, zorder=1.5)
+            elif fill == 'between' and xnorm is not None and dvals is not None:
+                xa = np.asarray(xnorm, dtype=float)
+                dd = np.asarray(dvals, dtype=float)
+                if xa.size == dd.size and xa.size > 1:
+                    # 只填"曲线已越过截止线的那一侧"，曲线侧按点取，NaN 自动断段
+                    left = np.minimum(xa, x)
+                    right = np.maximum(xa, x)
+                    ax.fill_betweenx(dd, left, right, color=col, alpha=alpha,
+                                     linewidth=0, zorder=1.6)
+            ax.axvline(x, color=col, ls=str(cut.get('style') or '--'),
+                       lw=0.8, alpha=0.95, zorder=5)
+            lab = str(cut.get('label') or '').strip() or f'{val:g}'
+            try:
+                ax.text(x + 0.008, ymin, lab, rotation=90, fontsize=5.2,
+                        color=col, ha='left', va='top', zorder=6,
+                        bbox=dict(fc='white', ec='none', pad=0.4, alpha=0.75),
+                        clip_on=True)
+            except Exception:
+                pass
+            drawn += 1
+        return drawn
 
     @staticmethod
     def _sample_curve_at(df, column: str, depths, depth_axis):
@@ -15826,6 +16219,156 @@ def _load_template(kind: str):
         return None
 
 
+class _CutoffDialog(QDialog):
+    """【R195】截止线设置（对齐 TechLog cutoff）。
+
+    一行一条：数值 / 颜色 / 填充侧 / 线型 / 说明。填充侧提供
+    「不填充、填右侧（超上限）、填左侧（低于下限）、填曲线与线之间」——
+    解释图里最常用的是把 VSH>0.5、Sw>0.6 的那一侧涂掉。
+    """
+
+    COLS = ('数值', '颜色', '填充', '线型', '说明')
+
+    def __init__(self, parent=None, cutoffs=None, column: str = '', scale: str = 'lin'):
+        super().__init__(parent)
+        self.setWindowTitle(f'截止线：{column or "曲线"}')
+        self.resize(560, 300)
+        self._cuts = normalize_cutoffs(cutoffs or [])
+        lay = QVBoxLayout(self)
+        tip = QLabel('截止值按本条曲线自己的刻度换算（对数/反向刻度同样适用）；'
+                     '超范围的值不画。')
+        tip.setStyleSheet('color:#666;')
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+        self.table = QTableWidget(0, len(self.COLS))
+        self.table.setHorizontalHeaderLabels(list(self.COLS))
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.itemChanged.connect(self._on_item_changed)
+        lay.addWidget(self.table, 1)
+        row = QHBoxLayout()
+        for text, slot in (('添加一行', self._add_row),
+                           ('删除所选', self._del_row),
+                           ('清空', self._clear)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self._rebuild()
+
+    # -- 表格 ↔ 数据 -----------------------------------------------------
+    def _rebuild(self):
+        tb = self.table
+        tb.blockSignals(True)
+        tb.setRowCount(0)
+        for i, c in enumerate(self._cuts):
+            tb.insertRow(i)
+            tb.setItem(i, 0, QTableWidgetItem(f'{c["value"]:g}'))
+            btn = QPushButton(c['color'])
+            btn.setStyleSheet('background:%s; color:%s; font-weight:bold;' % (
+                c['color'], '#ffffff' if _dark_color(c['color']) else '#000000'))
+            btn.clicked.connect(lambda _c=False, r=i: self._pick_color(r))
+            tb.setCellWidget(i, 1, btn)
+            cb = QComboBox()
+            for text, val in ((CUTOFF_FILL_CN['none'], 'none'),
+                              (CUTOFF_FILL_CN['right'], 'right'),
+                              (CUTOFF_FILL_CN['left'], 'left'),
+                              (CUTOFF_FILL_CN['between'], 'between')):
+                cb.addItem(text, val)
+            cb.setCurrentIndex(max(cb.findData(c['fill']), 0))
+            cb.currentIndexChanged.connect(
+                lambda _i=0, r=i, w=cb: self._on_fill(r, w))
+            tb.setCellWidget(i, 2, cb)
+            cs = QComboBox()
+            for text, val in (('虚线', '--'), ('实线', '-'), ('点划线', '-.'),
+                              ('点线', ':')):
+                cs.addItem(text, val)
+            cs.setCurrentIndex(max(cs.findData(c['style']), 0))
+            cs.currentIndexChanged.connect(
+                lambda _i=0, r=i, w=cs: self._on_style(r, w))
+            tb.setCellWidget(i, 3, cs)
+            tb.setItem(i, 4, QTableWidgetItem(c.get('label', '')))
+        tb.resizeColumnsToContents()
+        tb.blockSignals(False)
+
+    def _row_of(self, w):
+        for r in range(self.table.rowCount()):
+            if self.table.cellWidget(r, 2) is w or self.table.cellWidget(r, 3) is w:
+                return r
+        return -1
+
+    def _on_fill(self, row, combo):
+        if 0 <= row < len(self._cuts):
+            self._cuts[row]['fill'] = combo.currentData() or 'none'
+
+    def _on_style(self, row, combo):
+        if 0 <= row < len(self._cuts):
+            self._cuts[row]['style'] = combo.currentData() or '--'
+
+    def _on_item_changed(self, item):
+        r, col = item.row(), item.column()
+        if not (0 <= r < len(self._cuts)):
+            return
+        if col == 0:
+            e = cutoff_entry(item.text().strip(), self._cuts[r].get('color'),
+                             self._cuts[r].get('fill'), self._cuts[r].get('style'),
+                             self._cuts[r].get('alpha'), self._cuts[r].get('label'))
+            if e is None:
+                item.setText(f'{self._cuts[r]["value"]:g}')
+            else:
+                self._cuts[r]['value'] = e['value']
+        elif col == 4:
+            self._cuts[r]['label'] = item.text().strip()
+
+    def _pick_color(self, row):
+        if not (0 <= row < len(self._cuts)):
+            return
+        col = QColorDialog.getColor(QColor(self._cuts[row]['color']), self, '截止线颜色')
+        if col.isValid():
+            self._cuts[row]['color'] = col.name()
+            self._rebuild()
+
+    def _add_row(self):
+        # 新行默认值必须避开已有值：归一化按值去重，直接沿用末值会"加了却消失"
+        if self._cuts:
+            vals = {round(c['value'], 9) for c in self._cuts}
+            lo = min(c['value'] for c in self._cuts)
+            hi = max(c['value'] for c in self._cuts)
+            step = abs(hi - lo) / max(len(self._cuts), 1) or (abs(hi) * 0.1 or 1.0)
+            v = hi + step
+            for _ in range(100):
+                if round(v, 9) not in vals:
+                    break
+                v += step
+        else:
+            v = 0.0
+        e = cutoff_entry(v, '#d62728', 'none', '--')
+        if e is not None:
+            self._cuts.append(e)
+            self._rebuild()
+
+    def _del_row(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
+        if not rows and self._cuts:
+            rows = [len(self._cuts) - 1]
+        for r in rows:
+            if 0 <= r < len(self._cuts):
+                self._cuts.pop(r)
+        self._rebuild()
+
+    def _clear(self):
+        self._cuts = []
+        self._rebuild()
+
+    def cutoffs(self) -> list:
+        return normalize_cutoffs(self._cuts)
+
+
 class _CurveEditDialog(QDialog):
     """【R110】曲线属性：显示名 / 颜色 / 线型 / 刻度类型 / 左右刻度 / 填充。
 
@@ -15837,7 +16380,7 @@ class _CurveEditDialog(QDialog):
         super().__init__(parent)
         spec = spec or CurveSpec(column='')
         self.setWindowTitle(f'曲线属性：{spec.label or spec.column}')
-        self.resize(380, 300)
+        self.resize(400, 430)
         form = QFormLayout(self)
         form.addRow('列名', QLabel(spec.column))
         self.ed_name = QLineEdit(spec.label or spec.column)
@@ -15876,10 +16419,44 @@ class _CurveEditDialog(QDialog):
         self.ed_x1.setPlaceholderText('右边界 %，默认 100')
         form.addRow('占位居左 %', self.ed_x0)
         form.addRow('占位居右 %', self.ed_x1)
+        # 【R195】显示滤波：只改画法（TechLog curve filter），不动数据与成果
+        self.cmb_smooth = QComboBox()
+        for w in SMOOTH_WINDOWS:
+            self.cmb_smooth.addItem('关' if int(w) <= 1 else f'{int(w)} 点', int(w))
+        self.cmb_smooth.setCurrentIndex(
+            max(self.cmb_smooth.findData(int(getattr(spec, 'smooth', 0) or 0)), 0))
+        form.addRow('显示平滑', self.cmb_smooth)
+        self.cmb_smode = QComboBox()
+        for text, val in (('均值平滑', 'mean'), ('中值去尖峰', 'median')):
+            self.cmb_smode.addItem(text, val)
+        self.cmb_smode.setCurrentIndex(
+            max(self.cmb_smode.findData(str(getattr(spec, 'smooth_mode', 'mean')
+                                         or 'mean')), 0))
+        form.addRow('平滑方式', self.cmb_smode)
+        # 【R195】截止线：数值/颜色/填充侧/线型，单独对话框（可多条）
+        self._cutoffs = normalize_cutoffs(getattr(spec, 'cutoffs', None) or [])
+        self.btn_cut = QPushButton(self._cut_text())
+        self.btn_cut.clicked.connect(self._edit_cutoffs)
+        form.addRow('截止线', self.btn_cut)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         form.addRow(bb)
+
+    def _cut_text(self) -> str:
+        if not self._cutoffs:
+            return '截止线…（无）'
+        vals = '/'.join(f'{c["value"]:g}' for c in self._cutoffs[:4])
+        more = '' if len(self._cutoffs) <= 4 else f' 等 {len(self._cutoffs)} 条'
+        return f'截止线…（{vals}{more}）'
+
+    def _edit_cutoffs(self):
+        dlg = _CutoffDialog(self, self._cutoffs,
+                            column=self.ed_name.text().strip(),
+                            scale=self.cmb_scale.currentData() or 'lin')
+        if dlg.exec_() == QDialog.Accepted:
+            self._cutoffs = dlg.cutoffs()
+            self.btn_cut.setText(self._cut_text())
 
     def _pick_color(self):
         c = QColorDialog.getColor(QColor(self._color), self, '曲线颜色')
@@ -15909,6 +16486,14 @@ class _CurveEditDialog(QDialog):
             spec.x1 = max(1.0, min(100.0, float(b))) / 100.0
         if not (float(spec.x1) - float(spec.x0) >= 0.02):
             spec.x0, spec.x1 = 0.0, 1.0
+        # 【R195】显示滤波 + 截止线（写回后随布局落盘、模板复制）
+        try:
+            w = int(self.cmb_smooth.currentData() or 0)
+        except (TypeError, ValueError):
+            w = 0
+        spec.smooth = 0 if w <= 1 else w
+        spec.smooth_mode = self.cmb_smode.currentData() or 'mean'
+        spec.cutoffs = normalize_cutoffs(self._cutoffs)
 
 
 class _CurveFillDialog(QDialog):
@@ -16553,6 +17138,11 @@ class LogViewWindow(QMainWindow):
         # 【R189】两曲线之间填充（TechLog fill）：选两条曲线 → 五种填充样式
         _act(m_track, '曲线填充…（选两条曲线）', self._fill_between_selected, 'Ctrl+Shift+F')
         _act(m_track, '清除所选填充', self._clear_fill_selected)
+        # 【R195】曲线显示：滤波 + 截止线（只改画法，不动数据与成果）
+        _act(m_track, '曲线显示平滑…（所选曲线）', self._edit_selected_curve)
+        _act(m_track, '曲线截止线…（所选曲线）', self._edit_cutoff_selected,
+             'Ctrl+Shift+K')
+        _act(m_track, '清除所选曲线截止线', self._clear_cutoff_selected)
         # 【R191】密度-中子交会：一键套 TechLog 标准叠加刻度（DEN 1.95–2.95 / CNL 45→-15）
         _act(m_track, '密度-中子交会（标准叠加刻度）', self._apply_dn_overlay_cmd)
         m_track.addSeparator()
@@ -17261,7 +17851,8 @@ class LogViewWindow(QMainWindow):
         row_edit = QHBoxLayout()
         for text, slot in (('编辑曲线…', self._edit_selected_curve),
                            ('编辑道…', self._edit_selected_track),
-                           ('曲线填充…', self._fill_between_selected)):
+                           ('曲线填充…', self._fill_between_selected),
+                           ('截止线…', self._edit_cutoff_selected)):
             b = QPushButton(text)
             b.clicked.connect(slot)
             row_edit.addWidget(b)
@@ -17360,6 +17951,210 @@ class LogViewWindow(QMainWindow):
         row_l2.addStretch(1)
         ll.addLayout(row_l2)
         self.nb.addTab(tab_layer, '解释层')
+
+        # 【R195】页签5：统计（当前深度窗口内的直方图 + 分位，定截止线用）
+        tab_stat = QWidget()
+        self._build_stats_panel(tab_stat)
+        self.nb.addTab(tab_stat, '统计')
+
+    # ------------------------------------------------------------------
+    # 【R195】统计页签：当前窗口直方图 + P10/P50/P90（对齐 TechLog histogram）
+    # ------------------------------------------------------------------
+    def _build_stats_panel(self, parent):
+        """右侧「统计」页签：不占道宽、不进版式，静态出图零影响。
+
+        曲线分布随深度窗口实时重算；看到的分位可直接一键设为截止线，
+        与「曲线截止线…」写同一份 CurveSpec.cutoffs。
+        """
+        lay = QVBoxLayout(parent)
+        top = QHBoxLayout()
+        self.cmb_stat_curve = QComboBox()
+        self.cmb_stat_curve.setMinimumWidth(120)
+        self.cmb_stat_curve.currentIndexChanged.connect(self.refresh_stats)
+        top.addWidget(self.cmb_stat_curve, 1)
+        self.chk_stat_log = QCheckBox('对数轴')
+        self.chk_stat_log.toggled.connect(self.refresh_stats)
+        top.addWidget(self.chk_stat_log)
+        lay.addLayout(top)
+        self.lbl_stat = QLabel('—')
+        self.lbl_stat.setStyleSheet('color:#333;')
+        self.lbl_stat.setWordWrap(True)
+        lay.addWidget(self.lbl_stat)
+        self.stat_fig = Figure(figsize=(3.4, 2.2), dpi=90)
+        self.stat_canvas = FigureCanvasQTAgg(self.stat_fig)
+        self.stat_canvas.setMinimumHeight(180)
+        lay.addWidget(self.stat_canvas, 1)
+        row = QHBoxLayout()
+        for p in (10, 50, 90):
+            b = QPushButton(f'P{p} 设截止')
+            b.clicked.connect(lambda _c=False, q=p: self._apply_stat_cutoff(q))
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+        hint = QLabel('统计范围 = 当前视图深度窗口；截止线只改作图，不改数据与成果。')
+        hint.setStyleSheet('color:#777;')
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+    def _stat_column(self) -> str:
+        if not hasattr(self, 'cmb_stat_curve'):
+            return ''
+        return str(self.cmb_stat_curve.currentData() or '')
+
+    def _refresh_stats_curve_list(self, keep: str = ''):
+        """统计下拉：先按道序收集图上画着的数值曲线，再补变量目录（最多 400 条）。"""
+        if not hasattr(self, 'cmb_stat_curve'):
+            return
+        keep = keep or self._stat_column()
+        df = getattr(getattr(self, 'data', None), 'df', None)
+        _cols = getattr(df, 'columns', None)
+        cols = set(list(_cols)) if _cols is not None else set()
+        items, seen = [], set()
+        for t in (self.tracks or []):
+            for c in (t.curves or []):
+                if str(getattr(c, 'scale', '')) == 'qualitative':
+                    continue
+                col = str(getattr(c, 'column', '') or '')
+                if not col or col in seen or (cols and col not in cols):
+                    continue
+                seen.add(col)
+                items.append((f'{c.label or col}｜{t.name or t.id}', col))
+        for it in (getattr(self, 'catalog', None) or []):
+            col = str(getattr(it, 'column', '') or '')
+            if not col or col in seen or getattr(it, 'is_array', False):
+                continue
+            if cols and col not in cols:
+                continue
+            seen.add(col)
+            items.append((f'{col}｜{getattr(it, "family", "") or "目录"}', col))
+            if len(items) >= 400:
+                break
+        self.cmb_stat_curve.blockSignals(True)
+        self.cmb_stat_curve.clear()
+        for text, col in items:
+            self.cmb_stat_curve.addItem(text, col)
+        idx = self.cmb_stat_curve.findData(keep) if keep else -1
+        self.cmb_stat_curve.setCurrentIndex(idx if idx >= 0 else (0 if items else -1))
+        self.cmb_stat_curve.blockSignals(False)
+        self.refresh_stats()
+
+    def refresh_stats(self, *_args):
+        """按当前曲线 + 当前深度窗口重画直方图与分位（可在无 GUI 下直接调用）。"""
+        if not hasattr(self, 'stat_canvas'):
+            return None
+        fig = self.stat_fig
+        fig.clear()
+        ax = fig.add_subplot(111)
+        col = self._stat_column()
+        df = getattr(getattr(self, 'data', None), 'df', None)
+        self._stat_last = None
+        if not col or df is None or col not in getattr(df, 'columns', ()):
+            ax.set_axis_off()
+            ax.text(0.5, 0.5, '（无曲线）', ha='center', va='center',
+                    transform=ax.transAxes, fontsize=8, color='#999999')
+            self.lbl_stat.setText('—')
+            self.stat_canvas.draw_idle()
+            return None
+        depth = getattr(getattr(self, 'data', None), 'depth', None)
+        vals = pd.to_numeric(df[col], errors='coerce').to_numpy(dtype=float)
+        top = float(getattr(self.canvas, 'top', 0.0) or 0.0)
+        bottom = float(getattr(self.canvas, 'bottom', 0.0) or 0.0)
+        if depth is not None and len(depth) == vals.size and bottom != top:
+            vals = vals[depth_window_slice(np.asarray(depth, dtype=float), top, bottom)]
+        scale = 'log' if self.chk_stat_log.isChecked() else 'lin'
+        st = curve_stats(vals, scale, bins=36)
+        self._stat_last = {'column': col, 'stats': st, 'scale': scale}
+        if st['n'] == 0:
+            ax.set_axis_off()
+            ax.text(0.5, 0.5, f'{col}\n（窗口内无有效值）', ha='center', va='center',
+                    transform=ax.transAxes, fontsize=7.5, color='#999999')
+            self.lbl_stat.setText(f'{col}：窗口内无有效值')
+            self.stat_canvas.draw_idle()
+            return st
+        edges, counts = st['edges'], st['counts']
+        try:
+            if scale == 'log':
+                ax.set_xscale('log')
+            ax.bar(edges[:-1], counts, width=np.diff(edges), align='edge',
+                   color='#4c98d6', edgecolor='white', linewidth=0.3)
+        except Exception:
+            pass
+        for key, p, ccol in (('p10', 10, '#2ca02c'), ('p50', 50, '#1f77b4'),
+                             ('p90', 90, '#d62728')):
+            v = st.get(key)
+            if v is None or not np.isfinite(v):
+                continue
+            try:
+                ax.axvline(float(v), color=ccol, ls='--', lw=0.9)
+                ax.text(float(v), 0.97, f'P{p}', transform=ax.get_xaxis_transform(),
+                        ha='center', va='top', fontsize=5.5, color=ccol,
+                        bbox=dict(fc='white', ec='none', pad=0.3, alpha=0.7))
+            except Exception:
+                pass
+        try:
+            ax.set_title(f'{col}｜{("对数" if scale == "log" else "线性")}分布', fontsize=7)
+            ax.tick_params(labelsize=6, length=2)
+            for s in ('top', 'right'):
+                ax.spines[s].set_visible(False)
+            fig.tight_layout(pad=0.4)
+        except Exception:
+            pass
+        unit = ''
+        try:
+            cv = getattr(self, 'canvas', None)
+            if cv is not None and hasattr(cv, '_curve_unit'):
+                unit = cv._curve_unit(col)
+        except Exception:
+            unit = ''
+        self.lbl_stat.setText(
+            '%s n=%d｜均值 %.4g｜中位 %.4g｜P10 %.4g｜P90 %.4g｜范围 %.4g–%.4g%s'
+            % (col, st['n'], st['mean'], st['median'], st['p10'], st['p90'],
+               st['min'], st['max'], f'｜{unit}' if unit else ''))
+        self.stat_canvas.draw_idle()
+        return st
+
+    def _schedule_stats(self):
+        """视图变化后合并刷新：滚动一次只重算一次，不在每个像素上重画。"""
+        if not hasattr(self, 'stat_canvas'):
+            return
+        t = getattr(self, '_stat_timer', None)
+        if t is None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(self.refresh_stats)
+            self._stat_timer = t
+        t.start(150)
+
+    def _apply_stat_cutoff(self, percentile):
+        """把 P10/P50/P90 写成本轮曲线的截止线（值随当前窗口统计走）。"""
+        st = getattr(self, '_stat_last', None)
+        if not st:
+            _qg.info('统计', '先在「统计」页签里选一条曲线（窗口内要有有效值）。', self)
+            return
+        key = {10: 'p10', 50: 'p50', 90: 'p90'}.get(int(percentile))
+        val = (st.get('stats') or {}).get(key) if key else None
+        if val is None or not np.isfinite(float(val)):
+            _qg.info('统计', '当前窗口没有可用分位值。', self)
+            return
+        col = st['column']
+        _t, spec = self._selected_curve_spec()
+        if spec is None or str(spec.column) != str(col):
+            spec = None
+            for tt in (self.tracks or []):
+                for c in (tt.curves or []):
+                    if str(c.column) == str(col):
+                        spec = c
+                        break
+                if spec is not None:
+                    break
+        if spec is None:
+            _qg.info('统计', f'曲线 {col} 当前不在图上，先把它加到道里再设截止线。', self)
+            return
+        ccol = {10: '#2ca02c', 50: '#1f77b4', 90: '#d62728'}.get(int(percentile), '#d62728')
+        cuts = list(getattr(spec, 'cutoffs', None) or [])
+        cuts.append(cutoff_entry(float(val), ccol, 'none', '--',
+                                 label=f'P{percentile}'))
+        self._apply_cutoffs(spec, cuts)
 
     # ------------------------------------------------------------------
     # 【R122】图头版式编辑器（独立于道/曲线）
@@ -17728,6 +18523,7 @@ class LogViewWindow(QMainWindow):
             'has_res_array': bool(_any_col(cols, ['AT10', 'AT20', 'AT30', 'AT60', 'AT90',
                                                   'M2R1', 'AF10'])),
             'has_gas': bool(_any_col(cols, ['TG', 'C1TG', 'GAS', 'TOTAL_GAS'])),
+            'has_nmr': bool(_any_col(cols, ['MBVM', 'MPHE', 'MPHS'])),
             'has_calib': bool(_any_col(cols, ['XRD_CAL', 'XRD_DOL', 'XRD_QTZ',
                                               'XRF_AL', 'CORE_LITH',
                                               'CALC_LIME_CO2', 'CALC_DOL_CO2'])),
@@ -17771,6 +18567,14 @@ class LogViewWindow(QMainWindow):
                     _lab = f'{_lab} ⇄ {c.fill_to_curve}'
                 elif getattr(c, 'fill_to', None) is not None:
                     _lab = f'{_lab} ⇄ {c.fill_to:g}'
+                # 【R195】滤波与截止线在树上标出来，一眼看出"这条线被改过显示"
+                if int(getattr(c, 'smooth', 0) or 0) > 1:
+                    _m = 'm' if str(getattr(c, 'smooth_mode', 'mean')) == 'median' else ''
+                    _lab = f'{_lab} ~{int(c.smooth)}{_m}'
+                _cuts = normalize_cutoffs(getattr(c, 'cutoffs', None) or [])
+                if _cuts:
+                    _vals = '/'.join(f'{x["value"]:g}' for x in _cuts[:3])
+                    _lab = f'{_lab} ✂{_vals}{"…" if len(_cuts) > 3 else ""}'
                 ci = QTreeWidgetItem([_lab, c.scale])
                 ci.setData(0, Qt.UserRole, c.column)
                 ti.addChild(ci)
@@ -17794,6 +18598,8 @@ class LogViewWindow(QMainWindow):
         self.tree_tracks.blockSignals(False)
         if self.tracks:
             self.canvas.set_selected_track(self._selected_track)
+        # 【R195】曲线增减/改道后，统计下拉跟着重建（保持当前选择）
+        self._refresh_stats_curve_list()
 
     def _refresh_canvas_header(self):
         """图头 = 独立 HeaderBlockSpec（不跟道/曲线绑定）。"""
@@ -17821,6 +18627,8 @@ class LogViewWindow(QMainWindow):
         if getattr(self, 'canvas', None) is not None:
             self.canvas.catalog = self.catalog      # 道头取单位用
         self._refresh_nav_curves()
+        # 【R195】目录变了统计下拉也要跟着变
+        self._refresh_stats_curve_list()
 
     def _refresh_nav_curves(self):
         """把本井全部曲线挂到当前井节点下，按族分组，可直接拖到画布。"""
@@ -18191,6 +18999,70 @@ class LogViewWindow(QMainWindow):
             spec_a.label or spec_a.column,
             spec_a.fill_to_curve or f'常量边 {spec_a.fill_to}',
             TrackCanvas._FILL_MODE_CN.get(spec_a.fill_mode, spec_a.fill_mode)))
+
+    # ------------------------------------------------------------------
+    # 【R195】截止线：所选曲线的 cutoff 列表（对话框 / 一键清除）
+    # ------------------------------------------------------------------
+    def _selected_curve_spec(self):
+        """当前选中的曲线 CurveSpec：树里选中的曲线节点优先，其次当前道首条。"""
+        pairs = self._selected_curve_items()
+        cur = self.tree_tracks.currentItem()
+        if cur is not None and cur.parent() is not None:
+            tid = self._track_id_by_tree_item(cur.parent())
+            col = str(cur.data(0, Qt.UserRole) or '') or cur.text(0)
+            if tid and col:
+                pairs = [(tid, str(col))] + [p for p in pairs if p != (tid, str(col))]
+        for tid, col in pairs:
+            t = next((x for x in self.tracks if x.id == tid), None)
+            if t is not None:
+                spec = next((c for c in t.curves if c.column == col), None)
+                if spec is not None:
+                    return t, spec
+        t = next((x for x in self.tracks if x.id == self._current_track_id()), None)
+        if t is not None and t.curves:
+            return t, t.curves[0]
+        return None, None
+
+    def _edit_cutoff_selected(self):
+        t, spec = self._selected_curve_spec()
+        if spec is None:
+            _qg.info('截止线', '请先在「道与曲线」里选中一条曲线，再设截止线。', self)
+            return
+        if str(getattr(spec, 'scale', '')) == 'qualitative':
+            _qg.info('截止线', '定性色块曲线没有数值刻度，不能设截止线。', self)
+            return
+        dlg = _CutoffDialog(self, getattr(spec, 'cutoffs', None) or [],
+                            column=spec.label or spec.column,
+                            scale=str(getattr(spec, 'scale', 'lin') or 'lin'))
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        self._apply_cutoffs(spec, dlg.cutoffs())
+
+    def _clear_cutoff_selected(self):
+        t, spec = self._selected_curve_spec()
+        if spec is None:
+            return
+        if not (getattr(spec, 'cutoffs', None) or []):
+            self._update_status('所选曲线本来就没有截止线')
+            return
+        self._apply_cutoffs(spec, [])
+
+    def _apply_cutoffs(self, spec, cutoffs):
+        """写回截止线 → 重绘 → 落盘（布局/模板带着走）。"""
+        spec.cutoffs = normalize_cutoffs(cutoffs)
+        self.canvas.set_tracks(self.tracks)
+        self._refresh_track_tree()
+        self._save_layout(silent=True)
+        if spec.cutoffs:
+            self._update_status('截止线已设置：%s｜%s' % (
+                spec.label or spec.column,
+                '、'.join(f'{c["value"]:g}' for c in spec.cutoffs)))
+        else:
+            self._update_status('已清除截止线：%s' % (spec.label or spec.column))
+        try:
+            self.refresh_stats()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # 【R191】密度-中子交会：标准叠加刻度（DEN 1.95–2.95 / CNL 45→-15）
@@ -18998,6 +19870,8 @@ class LogViewWindow(QMainWindow):
             self.vscroll.blockSignals(False)
         except Exception:
             pass
+        # 【R195】深度窗口变了 → 统计直方图跟着重算（合并刷新，不逐像素重画）
+        self._schedule_stats()
 
     def _sync_hscroll(self):
         """横向滚动条 ↔ 画布横向偏移（放大倍数=1 时禁用）。"""

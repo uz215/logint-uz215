@@ -178,8 +178,8 @@ def test_logvis_from_las():
 def test_menu_and_gui_hook():
     src = open(os.path.join(ROOT, 'logsys', 'project_browser.py'),
                encoding='utf-8').read()
-    check('R190 数据菜单新增 DLIS 读取与编辑独立入口',
-          'DLIS 读取与编辑…' in src and 'def _menu_dlis_tool' in src)
+    check('R190 数据菜单 DLIS 独立入口（R201 改名 DLIS 读写）',
+          'DLIS 读写…' in src and 'def _menu_dlis_tool' in src)
     check('R190 交互绘图传入井名成果 LAS',
           'find_well_las(out_dir, w.name)' in src)
     gui = open(os.path.join(ROOT, 'dlis_tool_gui.py'), encoding='utf-8').read()

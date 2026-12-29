@@ -140,8 +140,8 @@ def test_data_menu():
     try:
         b = pb.ProjectBrowser(td)
         acts = [a.text() for a in b.win.findChildren(QAction)]
-        check('数据菜单含「DLIS 读取与编辑…」',
-              any('DLIS 读取与编辑' in a for a in acts))
+        check('数据菜单含「DLIS 读写…」（R201 改名）',
+              any('DLIS 读写' in a for a in acts))
         b._menu_dlis_tool()
         check('回调打开独立工具窗',
               hasattr(b, '_dlis_tool_win') and b._dlis_tool_win is not None)

@@ -2948,8 +2948,8 @@ class ProjectBrowser:
                 ('数据清洗', '单位归一 + 缺测/非法值 + 深度整理', self._show_func_clean),
                 ('数据质检', '深度/曲线/值域检查并出报告', self._show_func_qc),
                 ('数据导出', '曲线集导出 CSV / XLSX / LAS / DLIS', self._show_func_export),
-                ('DLIS 读取与编辑…',
-                 '独立打开任意 DLIS 文件：二维通道 / 曲线编辑 / 真实回写 / 导出 LAS',
+                ('DLIS 读写…',
+                 '独立打开任意 DLIS 文件：二维通道 / 曲线编辑 / 文件头与曲线注释编辑 / 真实回写 / 导出 LAS',
                  self._menu_dlis_tool),
                 ('变量库', '族 → 分支变量 → 图例：增删改与绘图方式',
                  self._show_func_catalog)):
@@ -3702,7 +3702,7 @@ class ProjectBrowser:
             win.show()
             # 非模态工具窗必须保留引用，避免被 GC 回收
             self._dlis_tool_win = win
-            self._log('DLIS 读取与编辑已打开%s'
+            self._log('DLIS 读写已打开%s'
                       % (f'（预填：{os.path.basename(init)}）' if init else '（可打开任意 DLIS 文件）'))
         except Exception as e:
             self._log(f'DLIS 工具打开失败：{e}')

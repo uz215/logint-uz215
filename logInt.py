@@ -2741,6 +2741,18 @@ class DataLoader:
         except Exception as e:
             logger.warning("曲线描述挖掘失败: %s", e)
             return sem
+        # ---- 【R196 2026-12-25 3-SPS-111D】交付描述纠偏：SLB Quant-ELAN
+        # 交付里 VOL_BASALT（玄武岩体积）的 descr 误写为 "Monazite Volume
+        # Fraction"（独居石）——助记符 VOL_BASALT 是唯一权威标识，描述
+        # 错误不能让它被当成放射性矿物/无关曲线（曾因此整列被误删，6912m
+        # 以下火成岩证据丢失）。这里把描述改回玄武岩语义并输出日志。
+        _bas = sem.get('VOL_BASALT')
+        if _bas and ('monazite' in str(_bas.get('desc', '')).lower()
+                     or '独居石' in str(_bas.get('desc', ''))):
+            _bas['desc'] = '玄武岩体积分数（ELAN 交付描述误标为独居石放射性矿物，R196 纠偏）'
+            _bas['tags'] = sorted(set(_bas.get('tags', []) + ['igneous', 'basalt']))
+            logger.warning("曲线语义纠偏: VOL_BASALT 交付描述误标 'Monazite'，"
+                           "按助记符改回玄武岩体积（R196）")
         # ---- 挖掘结果利用说明 ----
         def _cols_with(tag):
             return [k for k, v in sem.items() if tag in v['tags']]
@@ -3726,17 +3738,29 @@ INTERPRETATION_RULES = [
     # 【R84 修正·2026-10-31 定案】水层＝高 Sw，不看 RT（高阻水层同样判水）。
     # 旧 must(Sw>=0.5, POR>=0.10) + core(RT<20/25) 会让高阻水层(如 RT100)
     # core 零命中→落 None，低孔高 Sw 水层被 DRY 抢走。改为 Sw/POR 单一口径。
+    # 【R197b 2026-12-25 用户定案】不给水层加 PERM deny——"水层是高SW没错，
+    # 但高SW也是算出来的，调整要有依据，不能盲目"；Sw 参数依据=Pickett 图版
+    # +Rw 知识沉淀（archie 组）。无产能高 Sw 段的干层裁决在逐点解释流程里
+    # 由产能约束（PERM<perm_dry_max → DRY，先于流体类型）承担。
     {
         'key': 'WATER', 'core_min': 1,
         'must': [('Sw', '>=', 0.65), ('POR', '>=', 0.06)],
         'core': [('Sw', '>=', 0.65, 2.0)],
         'deny': [],
     },
-    # 干层＝低孔储层且非水（Sw<0.65）；RT 不是判据。
+    # 【R197 2026-12-25 用户定案】干层＝产能概念：孔隙度达储层下限但渗透率
+    # 低于产能下限，出不了油（也出不了水）＝干层。旧口径 POR∈[0.06,0.10)
+    # 且 Sw<0.65 是孔隙度带切分，与产能无关——3-SPS-111D 16 号层
+    # (6670.24-6672.00m PHI 9.1-9.8%、PERM 0.9-5.6mD、Sw 0.49-0.63、
+    # RT 17-18 与上下油层同量级、Sw 不升反降、C1≈10x 盖层上背景窗)
+    # 被误判干层，连续油层被从底部掏出干层岛（15 OIL / 16 DRY / 17 OIL
+    # 交替）。用户原话："干层应该是比油层孔隙度差、渗透率低，导致产能
+    # 不够……干层要看渗透率很低，出不了油，那就是干层"。Sw 不再进干层
+    # 判据（含油性与产能是两个维度）；PERM 缺测时不判干层。
     {
         'key': 'DRY', 'core_min': 1,
-        'must': [('POR', '>=', 0.06), ('POR', '<', 0.10), ('Sw', '<', 0.65)],
-        'core': [('Sw', '>=', 0.5, 1.0), ('Sw', '<', 0.5, 0.5)],
+        'must': [('POR', '>=', 0.06), ('PERM', '<', 0.1)],
+        'core': [('PERM', '<', 0.1, 2.0)],
         'deny': [],
     },
 ]
@@ -3747,7 +3771,11 @@ INTERPRETATION_RULES = [
 # 留空=用默认）；键值 None 表示未配置（沿用各使用处的内联默认）。
 DEFAULT_CUTOFFS = {
     'por_hc': None,       # 油气层孔隙度下限（默认 0.06；储层过滤碳酸盐岩/其它分叉 0.06/0.08）
-    'por_dry_max': None,  # 干层孔隙度上限 = 水层孔隙度下限（默认 0.10）
+    'por_dry_max': None,  # 【R197 已废弃】干层孔隙度上限（旧 0.10 孔隙度带切分口径
+                          # 已废除，干层改按渗透率产能口径 perm_dry_max；键保留
+                          # 兼容旧 info.json，填了不再生效）
+    'perm_dry_max': None,  # 干层渗透率上限=产能下限(mD，默认 0.1)：POR 达储层
+                          # 下限但 PERM 低于此值出不了油(也出不了水)=干层【R197】
     'sw_hc': None,        # 油气层含水饱和度上限（默认 0.5）
     'sw_deny': None,      # Sw 否决线（默认 0.65）
     'rt_gas': None,       # 气层 RT 下限（默认 50 ohm·m）
@@ -3763,9 +3791,12 @@ _CUTOFF_PARAM_DOCS = {
     'por_hc': '油气层孔隙度下限(小数)。储层岩性但孔隙度低于此值=不解释'
               '(结论留空,不成层,无图例)；默认 0.06(巴西海上深水经验值,'
               '碳酸盐岩；其它岩性默认 0.08)',
-    'por_dry_max': '干层孔隙度上限=水层孔隙度下限(小数)。孔隙度≥por_hc '
-                   '但低于此值且出不来油气也不是水层=干层DRY(独立成层)；'
-                   '默认 0.10',
+    'por_dry_max': '【R197 已废弃】旧"干层孔隙度上限"按孔隙度带切分判干层，'
+                   '与产能无关（3-SPS-111D 16 号层 PHI 9.6% 误判干层），已废除；'
+                   '填了不再生效，保留键兼容旧 info.json',
+    'perm_dry_max': '干层渗透率上限=产能下限(mD)。孔隙度达储层下限但渗透率'
+                    '低于此值，出不了油(也出不了水)=干层；水层判据同样受它'
+                    '约束(无产能高Sw段归干层)；默认 0.1',
     'sw_hc': '油气层含水饱和度上限(小数)。Sw 低于此值才可能解释为油气层；'
              '默认 0.5',
     'sw_deny': 'Sw 否决线(小数)。Sw 高于此值否决油气层结论；默认 0.65',
@@ -3776,6 +3807,162 @@ _CUTOFF_PARAM_DOCS = {
     'gr_max': '储层 GR 上限(API)。GR 高于此值判非储层；留空=按本井裸眼段 '
               'GR P10+30 自适应（放射性砂岩区块必用，TITAS-31 为 ~268）',
 }
+
+# =============================================================================
+# 【R197b 2026-12-25 用户定案】油气水模板 + 三原则判别（解释依据唯一口径）
+# 用户原话："水层是高SW这没错的，但是高SW也是算出来的，说明算的参数取得有
+# 问题，就是调整也是要有依据的，不能盲目，还是要建立油气水的模板，三原则
+# （距离、相似性，反向惩罚）比较，加上约束条件来解释，每口井解释完必须要
+# 有油气水图版，这才是解释依据"。
+#
+# 结构：流体类型 -> {Sw, PHI, RT} 特征锚点（Sw/PHI 小数，RT ohm·m）。
+# 锚点依据：油气层 Sw 通常 <0.5 取 0.30（2026-10-20 定案口径）、RT 30/50
+# 延续 R84/R196 规则档；水层 Sw≈0.90（含水段 Sw→1，R58 铁证线 0.85 之上）、
+# RT 取典型含水段量级；干层=产能概念（PHI 接近储层下限），Sw/RT 仅展示。
+# 分井覆盖：<井名>info.json「油气水模板」组（人工填非空数值即生效）。
+# 逐点判别见 classify_by_template（距离/相似性/反向惩罚 + 约束条件）；
+# 每口井解释后油气水图版由 logvis 交会图叠加模板锚点与约束线出图。
+# =============================================================================
+FLUID_TEMPLATES_DEFAULT = {
+    'GAS':   {'Sw': 0.30, 'PHI': 0.15, 'RT': 50.0},
+    'OIL':   {'Sw': 0.30, 'PHI': 0.15, 'RT': 30.0},
+    'WATER': {'Sw': 0.90, 'PHI': 0.15, 'RT': 8.0},
+    'DRY':   {'Sw': 0.60, 'PHI': 0.04, 'RT': 10.0},
+}
+
+_FLUID_TEMPLATE_DOCS = {
+    'GAS': '气层模板锚点：Sw/PHI 填小数、RT 填 ohm·m；留空=默认(0.30/0.15/50)',
+    'OIL': '油层模板锚点：Sw/PHI 填小数、RT 填 ohm·m；留空=默认(0.30/0.15/30)',
+    'WATER': '水层模板锚点：Sw/PHI 填小数、RT 填 ohm·m；留空=默认(0.90/0.15/8)',
+    'DRY': '干层模板锚点（展示用，判别走产能约束）：留空=默认(0.60/0.04/10)',
+}
+
+
+def build_fluid_templates(extra=None):
+    """油气水模板：默认锚点 + info.json「油气水模板」组覆盖（非空数值生效）。"""
+    import copy as _cp
+    tpls = _cp.deepcopy(FLUID_TEMPLATES_DEFAULT)
+    if isinstance(extra, dict):
+        for k, sec in extra.items():
+            if k not in tpls or not isinstance(sec, dict):
+                continue
+            for ax in ('Sw', 'PHI', 'RT'):
+                v = sec.get(ax)
+                if v is None or str(v).strip() == '':
+                    continue
+                try:
+                    tpls[k][ax] = float(v)
+                except (TypeError, ValueError):
+                    pass
+    return tpls
+
+
+def load_fluid_templates(well_dir, well_name='', src_dir=None):
+    """读 <井名>info.json「油气水模板」组（候选位置与解释截止值同口径）。"""
+    _name = str(well_name or '').strip() or 'well'
+    _cands = []
+    try:
+        wd = Path(well_dir)
+        _cands.append(wd / (_name + 'info.json'))
+        _cands.append(wd.parent / (_name + 'info.json'))
+        if src_dir:
+            _cands.append(Path(src_dir) / (_name + 'info.json'))
+    except Exception:
+        pass
+    merged = {}
+    for p in _cands:
+        try:
+            if not p.exists():
+                continue
+            cfg = json.loads(p.read_text(encoding='utf-8'))
+            sec = cfg.get('油气水模板') if isinstance(cfg, dict) else None
+            if not isinstance(sec, dict):
+                continue
+            for k, v in sec.items():
+                if isinstance(v, dict):
+                    merged.setdefault(k, {}).update(v)  # 后序候选覆盖前序
+        except Exception as e:
+            logger.warning("油气水模板读取失败 %s: %s", p, e)
+    return build_fluid_templates(merged)
+
+
+def classify_by_template(sw_v, phi_val, rt_v, perm_v=None,
+                         templates=None, cut=None, threshold=0.35):
+    """【R197b】油气水模板三原则判别：距离 + 相似性 + 反向惩罚。
+
+    · 距离：Sw/PHI 线性域（尺度 0.5/0.15）、RT 对数域（尺度 1.5 个十进位）
+      的归一化欧氏距离；
+    · 相似性：sim = 1/(1+距离)；
+    · 反向惩罚：关键证据方向与模板相反时 sim×0.5（可叠加）——
+      油气模板：Sw>=sw_deny（点在水侧）/ PERM<perm_dry_max（无产能）；
+      水模板：Sw<sw_hc（点在烃侧）/ PERM<perm_dry_max（出不了水）；
+      干模板：PERM>=perm_dry_max（有产能，干层是产能概念）。
+    · 约束（内嵌）：GAS 需 RT>rt_gas 证据；sim_eff>=threshold 中取最大者；
+      平票保守归水（水是默认流体）。无有效候选 → None（R33 依据不足）。
+
+    Returns: (结论, sim_eff, 依据说明) 或 None。
+    """
+    tpls = templates or build_fluid_templates(None)
+    try:
+        sw_v = float(sw_v)
+    except (TypeError, ValueError):
+        sw_v = np.nan
+    try:
+        phi_val = float(phi_val)
+    except (TypeError, ValueError):
+        phi_val = np.nan
+    try:
+        rt_v = float(rt_v)
+    except (TypeError, ValueError):
+        rt_v = np.nan
+    perm_v = np.nan if perm_v is None else float(perm_v)
+    if not (np.isfinite(sw_v) and np.isfinite(rt_v) and np.isfinite(phi_val)):
+        return None
+    _cut = cut if isinstance(cut, dict) else {}
+    pdm = float(_cut.get('perm_dry_max') or 0.1)
+    swh = float(_cut.get('sw_hc') or 0.5)
+    swd = float(_cut.get('sw_deny') or 0.65)
+    rtg = float(_cut.get('rt_gas') or 50.0)
+    best = None
+    # 迭代序=平票时后序优先：GAS < OIL < DRY < WATER（保守归水/干）
+    for key in ('GAS', 'OIL', 'DRY', 'WATER'):
+        tpl = tpls.get(key)
+        if not tpl:
+            continue
+        if key == 'GAS' and not (np.isfinite(rt_v) and rt_v > rtg):
+            continue  # 约束：气层需 RT 证据，不允许模板距离"顺带"成气
+        d2 = (((sw_v - tpl['Sw']) / 0.5) ** 2
+              + ((phi_val - tpl['PHI']) / 0.15) ** 2
+              + ((np.log10(max(rt_v, 0.1)) - np.log10(max(float(tpl['RT']), 0.1)))
+                 / 1.5) ** 2)
+        sim = 1.0 / (1.0 + np.sqrt(d2))
+        pen, pens = 1.0, []
+        if key in ('GAS', 'OIL'):
+            if np.isfinite(sw_v) and sw_v > swd:
+                pen *= 0.5
+                pens.append('Sw>=%.2f(水侧)' % swd)
+            if np.isfinite(perm_v) and perm_v < pdm:
+                pen *= 0.5
+                pens.append('PERM<%.2f(无产能)' % pdm)
+        elif key == 'DRY':
+            if np.isfinite(perm_v) and perm_v >= pdm:
+                pen *= 0.5
+                pens.append('PERM>=%.2f(有产能)' % pdm)
+        elif key == 'WATER':
+            if np.isfinite(sw_v) and sw_v < swh:
+                pen *= 0.5
+                pens.append('Sw<%.2f(烃侧)' % swh)
+            if np.isfinite(perm_v) and perm_v < pdm:
+                pen *= 0.5
+                pens.append('PERM<%.2f(出不了水)' % pdm)
+        sim_eff = sim * pen
+        if sim_eff >= threshold and (best is None or sim_eff > best[1] + 1e-12):
+            _why = ('距离%.3f 相似性%.3f 反向惩罚%s → 相似性(惩罚后)%.3f'
+                    % (float(np.sqrt(d2)), sim,
+                       ('×' + '×'.join(pens)) if pens else '无', sim_eff))
+            best = (key, sim_eff, _why)
+    return best
+
 
 # =============================================================================
 # 【R105 2026-11-26 用户定案】地区解释方法库（写进 logInt，不再靠每次口头交代）
@@ -4270,7 +4457,7 @@ def load_interpretation_cutoffs(well_dir, well_name='', src_dir=None):
             ', '.join('%s=%g' % (k, merged[k]) for k in _ov)))
     else:
         print('  解释截止值: 未找到 <井名>info.json 配置（默认=巴西海上深水经验值: '
-              'por_hc 0.06 / por_dry_max 0.10 / sw_hc 0.5 / sw_deny 0.65 / '
+              'por_hc 0.06 / perm_dry_max 0.1 / sw_hc 0.5 / sw_deny 0.65 / '
               'rt_gas 50 / rt_oil 30 / rt_water 20）')
     return merged
 
@@ -5766,6 +5953,15 @@ def drop_invalid_curves(data, keep=('MD', 'DEPTH', 'TVD', 'TVDSS')):
         if n < max(10, int(0.05 * len(v))):
             _dropped[c] = '有效点<5%'
             continue
+        # 【R196 2026-12-25 3-SPS-111D 用户定案】矿物体积证据曲线（VOL_*）
+        # 跳过"直线"判据：ELAN/ECS 交付的矿物体积信号可**只集中在短井段**
+        # （111D 的 VOL_BASALT 仅 6921m 以下 ~6% 井段有值，全井 P5=P95=0
+        # 被本判据误删 → 元素主控被方解石抢走 → 6912m 以下火成岩整段
+        # 误判灰岩并解释出 3 层假 OIL）。证据曲线只要不是几乎全井缺测
+        # （上一条判据仍生效）就保留，交给岩性链的矿物主控/玄武岩锚段
+        # 自行消化。
+        if str(c).upper().startswith('VOL_'):
+            continue
         p5, p95 = float(v.quantile(0.05)), float(v.quantile(0.95))
         _scale = _curve_scale(c)
         _lim = max(0.05 * _scale, 1e-9)
@@ -7163,13 +7359,14 @@ def build_interpretation_rules(cut=None):
     if not cut or not any(cut.get(k) is not None for k in DEFAULT_CUTOFFS):
         return INTERPRETATION_RULES
     por = cut['por_hc'] if cut.get('por_hc') is not None else 0.06
-    dry = cut['por_dry_max'] if cut.get('por_dry_max') is not None else 0.10
+    pdm = (cut['perm_dry_max'] if cut.get('perm_dry_max') is not None
+           else 0.1)   # 【R197】干层渗透率上限(产能下限)，PERM 条件共用
     swh = cut['sw_hc'] if cut.get('sw_hc') is not None else 0.5
     swd = cut['sw_deny'] if cut.get('sw_deny') is not None else 0.65
     rg = cut['rt_gas'] if cut.get('rt_gas') is not None else 50.0
     ro = cut['rt_oil'] if cut.get('rt_oil') is not None else 30.0
     rw = cut['rt_water'] if cut.get('rt_water') is not None else 20.0
-    _vmap = {0.06: por, 0.10: dry, 0.5: swh, 0.65: swd,
+    _vmap = {0.06: por, 0.1: pdm, 0.5: swh, 0.65: swd,
              50.0: rg, 55.0: rg * 1.1,
              30.0: ro, 35.0: ro * 35.0 / 30.0,
              20.0: rw, 25.0: rw * 25.0 / 20.0}
@@ -7183,18 +7380,24 @@ def build_interpretation_rules(cut=None):
     return rules
 
 
-def match_interpretation_rules(sw_v, phi_val, rt_v, rules=None):
+def match_interpretation_rules(sw_v, phi_val, rt_v, perm_v=None, rules=None):
     """解释结论 must/core/deny 判定（简化路径与高级引擎共用的唯一阈值实现）。
 
     Args:
         sw_v/phi_val/rt_v: 归一化后的含水饱和度(小数)、孔隙度(小数)、电阻率(ohm·m)。
+        perm_v: 渗透率(mD)，【R197】干层产能口径判据；缺测(None/NaN)时 PERM
+                条件比较恒 False（老井无 PERM 列行为不变：干层让位距离兜底）。
         rules: 规则表，默认 INTERPRETATION_RULES。
 
     Returns:
         (结论, score, 命中说明) 或 None（无规则通过 → 调用方走距离兜底）。
     """
     rules = rules or INTERPRETATION_RULES
-    vals = {'Sw': sw_v, 'POR': phi_val, 'RT': rt_v}
+    try:
+        perm_v = float(perm_v) if perm_v is not None else np.nan
+    except (TypeError, ValueError):
+        perm_v = np.nan
+    vals = {'Sw': sw_v, 'POR': phi_val, 'RT': rt_v, 'PERM': perm_v}
 
     def _cmp(key, op, thr):
         v = vals.get(key)
@@ -7672,15 +7875,33 @@ def apply_regional_no_water_veto(data):
     return n
 
 
-def enforce_layer_fluid_order(data, max_gap=8.0):
+def _layer_sw_median(data, idx):
+    """小层 Sw 中位数（R198 分异整饰用：上覆水层证据强度）。"""
+    try:
+        _col = 'Sw' if 'Sw' in data.columns else (
+            'SW' if 'SW' in data.columns else None)
+        if _col is None:
+            return float('nan')
+        _v = pd.to_numeric(data.iloc[idx][_col], errors='coerce').dropna()
+        return float(_v.median()) if len(_v) else float('nan')
+    except Exception:
+        return float('nan')
+
+
+def enforce_layer_fluid_order(data, max_gap=8.0, sw_deny=None):
     """【R143】层级气水顺序整饰：相邻、无泥岩/膏盐隔层的储层小层，
     自上而下必须满足 气→油→水。逐点分异只处理 ≥min_fluid_pts 的连续段，
     薄层（1-2 点）和分层后多数票可能再次产生"水上气下"；本函数在按层
     聚合之后直接按小层结论复核，发现倒置就整层互换结论（不改孔隙度/
     饱和度，不跨隔层）。8m 内且层间无泥岩/膏盐，视为同一砂体：致密
-    夹层只降低物性、不构成压力隔层。"""
+    夹层只降低物性、不构成压力隔层。
+
+    【R198 2026-12-25 用户定案】"水上油下"整饰改重流体证据优先（详见
+    函数内注释）：上覆水层 Sw 中位 ≥sw_deny 时其下轻流体小层降级 WATER；
+    不再把铁证水层互换成油气。sw_deny 缺省 0.65，可由 cutoffs 分井覆盖。"""
     if data is None or len(data) == 0:
         return 0
+    _sw_deny = 0.65 if sw_deny is None else float(sw_deny)
     if 'LAYER_ID' not in data.columns or 'INTERPRETATION' not in data.columns:
         return 0
     if 'MD' not in data.columns:
@@ -7724,21 +7945,39 @@ def enforce_layer_fluid_order(data, max_gap=8.0):
                 continue
         if GRAVITY_ORDER[a['lab']] <= GRAVITY_ORDER[b['lab']]:
             continue
-        # 倒置：上部重流体（水）在下部轻流体（气/油）之上 → 整层互换
+        # 【R198 2026-12-25 用户定案】倒置整饰改为"重流体证据优先"，废弃
+        # 整层标签互换：互换只挪标签不改物性，3-SPS-111D 实测把 6782-6785m
+        # 的 Sw=1.0 铁证水层换成了 OIL、把盖层下气测补偿的弱证据油层换成了
+        # WATER——制造"Sw=1.0 的油层"自相矛盾成果（145407 图 21-23 号层）。
+        # 重力分异的物理含义：同一砂体内 OWC 之下不应有轻流体——上覆水层
+        # 的 Sw 证据（≥sw_deny）成立时，其下轻流体小层降级为 WATER（油层
+        # 让位）；上覆水证据不足（Sw<sw_deny，疑误判水）不动，留报告示警。
+        # 油上气下倒置同理：降级 GAS→OIL（气层须有专有证据，R33 口径）。
         _la, _lb = a['lab'], b['lab']
-        for k in a['idx']:
-            data.iloc[k, idx_pos] = _lb
-            if itp_pos is not None:
-                data.iloc[k, itp_pos] = _lb
+        _new_b = None
+        if _la == 'WATER' and _lb in ('OIL', 'GAS'):
+            _sw_a = _layer_sw_median(data, a['idx'])
+            if np.isfinite(_sw_a) and _sw_a >= _sw_deny:
+                _new_b = 'WATER'
+        elif _la == 'OIL' and _lb == 'GAS':
+            _new_b = 'OIL'
+        if _new_b is None:
+            logger.info('层级气水顺序整饰: %.1f-%.1fm(%s) 与 %.1f-%.1fm(%s) '
+                        '倒置但上覆水层 Sw 证据不足（<%.2f），不整饰',
+                        a['top'], a['bot'], _la, b['top'], b['bot'], _lb,
+                        _sw_deny)
+            continue
         for k in b['idx']:
-            data.iloc[k, idx_pos] = _la
+            data.iloc[k, idx_pos] = _new_b
             if itp_pos is not None:
-                data.iloc[k, itp_pos] = _la
-        logger.info('层级气水顺序整饰: %.1f-%.1fm(%s) 与 %.1f-%.1fm(%s) '
-                    '倒置 → 互换为 %s/%s',
-                    a['top'], a['bot'], _la, b['top'], b['bot'], _lb, _lb, _la)
-        a['lab'], b['lab'] = _lb, _la
-        n_fix += len(a['idx']) + len(b['idx'])
+                data.iloc[k, itp_pos] = _new_b
+        logger.info('层级气水顺序整饰: %.1f-%.1fm(%s, Sw中位=%.2f) 之下 '
+                    '%.1f-%.1fm(%s) 倒置 → %s（重流体证据优先, 不互换标签）',
+                    a['top'], a['bot'], _la,
+                    _layer_sw_median(data, a['idx']) if _la == 'WATER' else -1.0,
+                    b['top'], b['bot'], _lb, _new_b)
+        b['lab'] = _new_b
+        n_fix += len(b['idx'])
     if n_fix:
         logger.info('层级气水顺序整饰完成: 共 %d 点按 气→油→水 互换', n_fix)
     return n_fix
@@ -9491,16 +9730,19 @@ def _build_methodology_section(results, config=None):
         <li><b>图版判据</b>：逐层对上述交会图与曲线做 must/core/deny 判别（见下）。</li>
       </ul>
 
-      <h3>四、图版判别思路（must / core / deny）</h3>
+      <h3>四、解释判定（约束条件 + 油气水模板三原则，R197b 2026-12-25 定案）</h3>
       <ul style="font-size:13px;line-height:1.7;">
-        <li><b>must（必要条件）</b>：缺一则直接排除该流体结论。例：油层必须
-        Sw&lt;0.5 且 φ≥6%，否则不可能是油层。</li>
-        <li><b>core（核心证据，M-of-K）</b>：多项物性/电性证据累计权重达阈值才成立
-        （如 RT 抬升、Sw 降低、孔隙度有效 等）。</li>
-        <li><b>deny（否决条件）</b>：满足则排除油气层。例：Sw&gt;0.65 或 φ&lt;6%
-        否决一切油气层结论。</li>
-        <li><b>兜底</b>：逐点未命中图版时按归一化距离就近归类（RT 取对数域），
-        避免"一会油一会水"的层内交错误判。</li>
+        <li><b>约束1（产能·干层）</b>：PERM&lt;perm_dry_max（默认 0.1mD）出不了油
+        （也出不了水）→ 干层。干层是产能概念，与含油性无关，先于流体类型裁决。</li>
+        <li><b>约束2（水层=高Sw）</b>：Sw≥sw_deny（默认 0.65）→ 水层，不看 RT
+        （R84 定案）。Sw 为阿尔奇重算值，参数依据=Pickett 图版+Rw 知识沉淀
+        （info.json archie 组），不盲目调参。</li>
+        <li><b>模板三原则</b>：油气水模板锚点（分井可配，见交会图★）逐点比较——
+        <b>距离</b>（Sw/PHI 线性、RT 对数域归一化欧氏距离）、<b>相似性</b>
+        （1/(1+距离)≥0.35）、<b>反向惩罚</b>（证据方向与模板相反时相似性打折：
+        油气模板遇 Sw 高/无产能、水模板遇 Sw 低、干模板遇有产能）。</li>
+        <li><b>依据不足</b>：三原则无有效候选 → 不解释（结论留空，R33）。
+        解释完成后油气水交会图叠加深模板锚点与约束线，即为解释依据图版。</li>
       </ul>
     </div>
     """
@@ -9996,13 +10238,12 @@ def _build_hc_reason_sections(results, config=None):
     _plate_desc = (
         '<div style="font-size:12px;background:#f7f7f7;border:1px solid #ddd;'
         'border-radius:6px;padding:8px 10px;margin:6px 0;">'
-        '<b>解释图版标准（must/core/deny 原则）：</b>'
-        '气层 = Sw&lt;0.50 且 孔隙度≥10%（必选）+ RT&gt;50Ω·m（核心）；'
-        '油层 = Sw&lt;0.50 且 孔隙度≥10%（必选）+ RT&gt;30Ω·m（核心）；'
-        '水层 = Sw≥0.50 且 孔隙度≥10%（必选）+ RT&lt;20~25Ω·m（核心）；'
-        '干层 = 孔隙度6%~10%的低孔储层。'
-        '否决条件：Sw&gt;0.65 或 孔隙度&lt;6% 时排除油气层；'
-        '逐点未命中图版时按归一化距离就近归类（RT取对数域）。'
+        '<b>解释判定（R197b：约束条件 + 油气水模板三原则）：</b>'
+        '约束1 产能：PERM&lt;perm_dry_max(默认0.1mD) 出不了油 → 干层；'
+        '约束2 水层=高Sw：Sw≥sw_deny(默认0.65) → 水层（不看RT）；'
+        '其余逐点按油气水模板三原则（距离/相似性/反向惩罚）判别，'
+        '无有效候选 → 不解释。模板锚点与约束线见各层交会图（★与虚线），'
+        '即为解释依据。'
         '各层交汇图背景点仅取全井储层段数据，泥岩等非储层不参与。</div>')
     return '<h3>逐油气层解释原因分析与交汇图</h3>' + _plate_desc + ''.join(sections), 'crossplots'
 
@@ -19757,6 +19998,17 @@ class WellLogProcessor:
                 cutoffs = dict(DEFAULT_CUTOFFS)
             set_active_cutoffs(cutoffs)
             _rules_well = build_interpretation_rules(cutoffs)
+            # 【R197b】油气水模板加载（分井「油气水模板」组覆盖，留空=默认锚点）；
+            # 逐点判别=约束条件+模板三原则，模板随 results 传递给交会图出图。
+            try:
+                _tpl_well = load_fluid_templates(
+                    str(well_output_dir), str(getattr(self, 'well_name', '')),
+                    _src_dir)
+                self.results['fluid_templates'] = _tpl_well
+            except Exception as _tpe:
+                logger.warning("油气水模板加载回退默认: %s", _tpe)
+                _tpl_well = build_fluid_templates(None)
+                self.results['fluid_templates'] = _tpl_well
             # 【R105】地区方法库接入：孟加拉/其它地区的方法在井级未配置时补位，
             # 并把"固定门槛"（RT 50、GR 120、φ 0.06）换成相对门槛。
             _region_info = {}
@@ -21002,7 +21254,14 @@ class WellLogProcessor:
                                 _rules_well = build_interpretation_rules(cutoffs)
                             except Exception as _ge:
                                 logger.warning("GR/相对门槛标定异常，沿用原值：%s", _ge)
-                            
+                            # 【R197b】约束条件阈值（标定后的分井截止值）
+                            _pdm = (cutoffs.get('perm_dry_max')
+                                    if cutoffs.get('perm_dry_max') is not None
+                                    else 0.1)
+                            _swd = (cutoffs.get('sw_deny')
+                                    if cutoffs.get('sw_deny') is not None
+                                    else 0.65)
+
                             for idx in range(len(data)):
                                 row = data.iloc[idx]
                                 
@@ -21050,9 +21309,18 @@ class WellLogProcessor:
                                     })
                                     continue
                                 
-                                # ========== 图版判别（must/core/deny 规则优先，归一化距离兜底） ==========
-                                # 用户图版已表为 INTERPRETATION_RULES（模块级唯一实现）：
-                                #   must=特征条件 / core=核心计算模块量化证据(M-of-K) / deny=否决条件
+                                # ========== 解释判定【R197b 用户定案】约束条件 + 油气水模板三原则 ==========
+                                # 解释依据 = 油气水模板三原则（距离/相似性/反向惩罚）
+                                # + 约束条件；规则表 INTERPRETATION_RULES 保留为约束
+                                # 口径文档与逐层图版归因（不再逐点短路）。
+                                # 约束1【产能·干层】PERM<perm_dry_max → DRY：干层是
+                                #   产能概念（渗透率低出不了油），与含油性无关，先于
+                                #   流体类型裁决（PERM 缺测时约束不触发，老井行为不变）；
+                                # 约束2【水层=高Sw】R84 定案：Sw>=sw_deny → WATER（不看
+                                #   RT）；Sw 为阿尔奇重算值，参数依据=Pickett 图版+Rw
+                                #   知识沉淀（info.json archie 组），不盲目调参；
+                                # 模板三原则：classify_by_template（距离/相似性/反向
+                                #   惩罚），未命中 → ''（R33 依据不足=不解释）。
                                 similarity = {}
                                 rule_based = False
                                 sw_v = row.get('Sw', row.get('SW', np.nan))
@@ -21070,43 +21338,38 @@ class WellLogProcessor:
                                 if np.isfinite(rt_v) and rt_v <= 0:
                                     rt_v = np.nan
 
-                                _mcd = match_interpretation_rules(sw_v, phi_val, rt_v,
-                                                                  rules=_rules_well)
-                                if _mcd is not None:
-                                    result, _score, _why = _mcd
+                                # 【R197】干层产能口径：解释时 PERM 列须已就绪
+                                # （孔隙度/渗透率计算在解释之前；缺测按 NaN 容错）
+                                try:
+                                    _perm_v = float(row.get('PERM', np.nan))
+                                except (TypeError, ValueError):
+                                    _perm_v = np.nan
+
+                                result, _why = '', ''
+                                if np.isfinite(_perm_v) and _perm_v < _pdm:
+                                    # 约束1：无产能 → 干层（出不了油也出不了水）
+                                    result = 'DRY'
                                     rule_based = True
-                                    logger.debug("解释规则命中 %s@%.1f: %s", result, row['MD'], _why)
-
-                                if not rule_based:
-                                    # 归一化欧氏距离（RT用对数域，各维量纲一致）
-                                    # Sw<0.5偏向油气候选，否则偏向水/干候选
-                                    if np.isfinite(sw_v) and sw_v < 0.5:
-                                        cand_types = ('GAS', 'OIL')
-                                    else:
-                                        cand_types = ('WATER', 'DRY')
-                                    vsh_c = vsh_val if np.isfinite(vsh_val) else 0.0
-                                    vsh_c = min(max(vsh_c, 0.0), 1.0)
-
-                                    def _sim_norm(rt_t):
-                                        if not (np.isfinite(sw_v) and np.isfinite(rt_v)
-                                                and np.isfinite(phi_val)):
-                                            return np.nan
-                                        d = np.sqrt(
-                                            ((sw_v - 0.5) / 0.5) ** 2 +
-                                            ((vsh_c - 0.3) / 0.7) ** 2 +
-                                            ((np.log10(max(rt_v, 0.2)) - np.log10(rt_t)) / 1.5) ** 2 +
-                                            ((min(max(phi_val, 0.0), 0.4) * 100.0 - 15.0) / 15.0) ** 2)
-                                        return 1.0 / (1.0 + d)
-
-                                    similarity = {ft: _sim_norm(templates[ft][2])
-                                                  for ft in cand_types}
-                                    valid_types = {k: v for k, v in similarity.items()
-                                                   if np.isfinite(v) and v >= similarity_threshold}
-                                    if valid_types:
-                                        result = max(valid_types.items(), key=lambda x: x[1])[0]
-                                    else:
-                                        # 【R33】依据不足=不解释(结论留空)
-                                        result = ''
+                                    similarity = {'DRY': 1.0}
+                                    _why = ('约束1产能: PERM=%.3f<%.2f 出不了油'
+                                            % (_perm_v, _pdm))
+                                elif np.isfinite(sw_v) and sw_v >= _swd:
+                                    # 约束2：高 Sw → 水层（R84，不看 RT）
+                                    result = 'WATER'
+                                    rule_based = True
+                                    similarity = {'WATER': 1.0}
+                                    _why = ('约束2高Sw: Sw=%.3f>=%.3f（阿尔奇重算，'
+                                            '依据=Pickett/Rw 沉淀）' % (sw_v, _swd))
+                                else:
+                                    _mcd = classify_by_template(
+                                        sw_v, phi_val, rt_v, perm_v=_perm_v,
+                                        templates=_tpl_well, cut=cutoffs)
+                                    if _mcd is not None:
+                                        result, _sim3, _why = _mcd
+                                        rule_based = True
+                                        similarity = {result: _sim3}
+                                    logger.debug("模板三原则判定 %s@%.1f: %s",
+                                                 result, row['MD'], _why or '依据不足')
                                 
                                 # ========== 干层储层验证（简化路径，统一实现） ==========
                                 # 干层首先是储层！非储层不能判为干层
@@ -21524,7 +21787,8 @@ class WellLogProcessor:
                     _pd_rh, _nre = rejudge_hc_below_seal(
                         self.results['processed_data'],
                         gas_data=_gas_rh,
-                        por_hc=cutoffs.get('por_hc'))
+                        por_hc=cutoffs.get('por_hc'),
+                        perm_dry_max=cutoffs.get('perm_dry_max'))
                     self.results['processed_data'] = _pd_rh
                     if _nre:
                         logger.info("盖层下油气补偿: %d 点已改判", _nre)
@@ -21684,7 +21948,8 @@ class WellLogProcessor:
                     # 层级气水顺序整饰，若发生互换必须重建层表，保证
                     # CSV/图面/层表三处一致（否则层表仍是旧标签）。
                     _n_lfo = enforce_layer_fluid_order(
-                        self.results['processed_data'])
+                        self.results['processed_data'],
+                        sw_deny=cutoffs.get('sw_deny'))
                     if _n_lfo:
                         build_interpretation_layer_table(
                             self.results['processed_data'],
@@ -23713,19 +23978,34 @@ def collect_well_info(results, well_dir):
             },
             '解释截止值': {
                 '_说明': ('解释截止值分井配置：默认=巴西海上深水经验值（por_hc 0.06、'
-                        'por_dry_max 0.10、sw_hc 0.5、sw_deny 0.65、rt_gas 50、'
+                        'perm_dry_max 0.1、sw_hc 0.5、sw_deny 0.65、rt_gas 50、'
                         'rt_oil 30、rt_water 20），每个区块每口井可能不同——'
                         '人工填写非空数值即覆盖本井解释（孔隙度/饱和度填小数，'
-                        'RT 单位 ohm·m），留空用默认；储层岩性但孔隙度低于 por_hc '
-                        '的点不解释（结论留空、不成层、无图例）'),
+                        'PERM 单位 mD，RT 单位 ohm·m），留空用默认；储层岩性但'
+                        '孔隙度低于 por_hc 的点不解释（结论留空、不成层、无图例）；'
+                        '干层=孔隙度达下限但渗透率低于 perm_dry_max 出不了油'
+                        '【R197 产能口径，旧 por_dry_max 孔隙度带口径已废除】'),
                 '_参数说明': dict(_CUTOFF_PARAM_DOCS),
                 'por_hc': '',
                 'por_dry_max': '',
+                'perm_dry_max': '',
                 'sw_hc': '',
                 'sw_deny': '',
                 'rt_gas': '',
                 'rt_oil': '',
                 'rt_water': '',
+            },
+            '油气水模板': {
+                '_说明': ('【R197b】油气水模板锚点（解释依据）：逐点按三原则'
+                        '（距离/相似性/反向惩罚）与本模板比较判别流体类型，'
+                        '约束条件（产能/高Sw）优先。人工填非空数值即覆盖本井'
+                        '模板（Sw/PHI 填小数、RT 填 ohm·m），留空=默认锚点；'
+                        '解释后油气水交会图叠加模板锚点（★）与约束线（虚线）。'),
+                '_参数说明': dict(_FLUID_TEMPLATE_DOCS),
+                'GAS': {'Sw': '', 'PHI': '', 'RT': ''},
+                'OIL': {'Sw': '', 'PHI': '', 'RT': ''},
+                'WATER': {'Sw': '', 'PHI': '', 'RT': ''},
+                'DRY': {'Sw': '', 'PHI': '', 'RT': ''},
             },
             '井信息': {
                 '_说明': '业主公司/井名/区块/区域/井别（LAS头 COMPANY/FLD/AREA、录井图、地质设计）；'
@@ -26281,6 +26561,9 @@ def build_interpretation_layer_table(data, well_name, output_dir,
     输出 <井名>_interpretation_layers.csv（utf-8-sig；LAYER_ID 全井连续，
     兼容 syt5945 报告模块；GROUP_ID/GROUP_NAME 为大层归集列；盖层行
     INTERPRETATION=NonReservoir、PHI/SW=0，与总纲 §7.2 非储层强制一致）。
+    另出中文 <井名>_解释成果表.csv：【R199】只列油气相关层（OIL/GAS 行，
+    剔除 WATER/DRY/NonReservoir），层号沿用全井连续编号，并附"备注"列
+    标注 SW_MEAN≥0.5 的低阻待校层（Sw 与解释结论一致性审计）。
     返回层表 DataFrame（无解释结论点时返回 None）。
     """
     import bisect as _bs
@@ -26406,6 +26689,8 @@ def build_interpretation_layer_table(data, well_name, output_dir,
                         'bot': float(_mdv[_seg[-1]]),
                         'lith': _lith_dom, 'lab': _lab, 'n': len(_seg),
                         'phi': _phi, 'rt': _med('RT'),
+                        'gr': _med('GR'),
+                        'perm': _med('PERM'),
                         'sw': _med('Sw') if 'Sw' in data.columns else 0.0})
     # 组内按深度排序
     for _g in _groups:
@@ -26513,6 +26798,7 @@ def build_interpretation_layer_table(data, well_name, output_dir,
                          'INTERPRETATION': 'NonReservoir',
                          'POINTS': 0, 'PHI_MEAN': 0.0,
                          'RT_MEAN': 0.0, 'SW_MEAN': 0.0,
+                         'GR_MEAN': 0.0, 'PERM_MEAN': 0.0,
                          'COMBINED': 'NO', 'SUB_LAYERS': ''})
         for _L in [x for x in _layers if x['gi'] == _gi]:
             _lid += 1
@@ -26537,6 +26823,8 @@ def build_interpretation_layer_table(data, well_name, output_dir,
                          'PHI_MEAN': round(_L['phi'], 4),
                          'RT_MEAN': round(_L['rt'], 2),
                          'SW_MEAN': round(_L['sw'], 3),
+                         'GR_MEAN': round(_L.get('gr', 0.0), 1),
+                         'PERM_MEAN': round(_L.get('perm', 0.0), 4),
                          'COMBINED': 'YES' if _is_comb else 'NO',
                          'SUB_LAYERS': _sub_txt})
     # 【2026-11-05 R60c】把 LAYER_ID 回写到逐点数据：综合图解释道框按层表出框
@@ -26562,11 +26850,51 @@ def build_interpretation_layer_table(data, well_name, output_dir,
         logger.info('解释层表: 无可归集层, 跳过')
         return None
     tdf = pd.DataFrame(recs)
+    # 【R198b 2026-12-25 用户定案】解释成果表列序：层号、顶深、底深、岩性、
+    # 厚度、伽玛、电阻率、孔隙度、含水饱和度、（渗透率）、解释结论——
+    # 成果列在前、归集留痕列（大层/点数/并层）在后。
+    _layer_cols = ['LAYER_ID', 'TOP_MD', 'BASE_MD', 'LITHOLOGY', 'THICKNESS',
+                   'GR_MEAN', 'RT_MEAN', 'PHI_MEAN', 'SW_MEAN', 'PERM_MEAN',
+                   'INTERPRETATION']
+    _meta_cols = [c for c in ('GROUP_ID', 'GROUP_NAME', 'POINTS', 'COMBINED',
+                              'SUB_LAYERS') if c in tdf.columns]
+    tdf = tdf[_layer_cols + _meta_cols]
     _out = str(output_dir) if output_dir is not None else 'output'
     import os as _os57
     _os57.makedirs(_out, exist_ok=True)
     _path = _os57.path.join(_out, '%s_interpretation_layers.csv' % well_name)
     tdf.to_csv(_path, index=False, encoding='utf-8-sig')
+    # 中文表头解释成果表（用户口径列序，供报告/汇报直接引用）。
+    # 【R199 2026-12-25 用户定案】只列油气相关层：剔除 WATER/DRY/
+    # NonReservoir 行（英文层表 CSV 保持全量，供图版/综合图解释道框/
+    # 验收模块按层号对照；层号沿用全井连续编号，不重排）。并新增"备注"
+    # 列落实 Sw 与解释结论一致性审计（用户："sw大于50%那就是水层了，
+    # 解释为油层那就是SW计算有问题"）：Rw/m 已按 Pickett 图版校准
+    # （主水层 464 点拟合 m=2.12、a·Rw=0.0235），OIL/GAS 行 SW_MEAN
+    # 仍 ≥0.5 的为细孔隙结构高束缚水低阻层（Vsh 仅 0.03-0.13，泥质
+    # 附加导电校正无效），备注标出供试油验证，不静默改结论。
+    _cn_map = {'LAYER_ID': '层号', 'TOP_MD': '顶深(m)', 'BASE_MD': '底深(m)',
+               'LITHOLOGY': '岩性', 'THICKNESS': '厚度(m)',
+               'GR_MEAN': '伽玛(GAPI)', 'RT_MEAN': '电阻率(ohmm)',
+               'PHI_MEAN': '孔隙度(小数)', 'SW_MEAN': '含水饱和度',
+               'PERM_MEAN': '渗透率(mD)', 'INTERPRETATION': '解释结论',
+               'GROUP_NAME': '大层', 'POINTS': '点数',
+               'COMBINED': '合并层', 'SUB_LAYERS': '子层明细'}
+    _lab_up = tdf['INTERPRETATION'].astype(str).str.upper()
+    _hc_m = _lab_up.str.contains('OIL') | _lab_up.str.contains('GAS')
+    _cn_all = tdf[[c for c in _layer_cols + _meta_cols if c in _cn_map]].copy()
+    _cn_all['备注'] = [
+        'Sw≥0.5低阻待校' if (_is_hc and float(_sw or 0) >= 0.5) else ''
+        for _is_hc, _sw in zip(_hc_m, tdf['SW_MEAN'])]
+    _cn = _cn_all[_hc_m].rename(columns=_cn_map)
+    _n_hc = int(_hc_m.sum())
+    _n_flag = int((_cn['备注'] != '').sum())
+    _cn_path = _os57.path.join(_out, '%s_解释成果表.csv' % well_name)
+    _cn.to_csv(_cn_path, index=False, encoding='utf-8-sig')
+    logger.info('解释成果表已输出: %s（油气相关 %d/%d 行, Sw≥0.5 待校 %d 层, '
+                '列序: %s）',
+                _os57.path.basename(_cn_path), _n_hc, len(tdf), _n_flag,
+                '、'.join(_cn.columns))
     # 大层汇总留痕
     for _gi, _g in enumerate(_groups):
         _n = sum(1 for x in _layers if x['gi'] == _gi)
@@ -26585,7 +26913,7 @@ def build_interpretation_layer_table(data, well_name, output_dir,
     return tdf
 
 
-def rejudge_hc_below_seal(data, gas_data=None, por_hc=None):
+def rejudge_hc_below_seal(data, gas_data=None, por_hc=None, perm_dry_max=None):
     """【2026-10-26 R24 用户要求】盖层(盐岩/硬石膏)下气测异常储层水层→油气补偿。
 
     3-SPS-111D 实测：硬石膏盖层(6507-6519m)以下 6676-6721m 石灰岩储层
@@ -26601,7 +26929,17 @@ def rejudge_hc_below_seal(data, gas_data=None, por_hc=None):
          与气测"有显示"双通道口径的比值通道一致。
     同时满足的 WATER/WATER_POSSIBLE 点改判油气——类型按比值法:
     C1/C2>=8 且 C1/C3>=15 → GAS，否则 OIL(组分缺失按 OIL，用户口径)。
-    只动 Water 族；NonReservoir/DRY/TIGHT 保持原口径。
+    NonReservoir/DRY/TIGHT 保持原口径。
+
+    【R197 2026-12-25 用户定案】本井水层改判基于先验经验"以油层为主、
+    目前没见水"：盖层下储层有气测异常(+核磁大孔发育)基本都是油层。
+    曾考虑把 DRY 族纳入补偿，但干层已改为渗透率产能口径(见
+    INTERPRETATION_RULES R197 注)：PERM<perm_dry_max 出不了油才是干层，
+    有气测异常也不能把没产能的致密段改成油层——故 DRY 不参与补偿，
+    本补偿只动 WATER 族。产能护栏：PERM<perm_dry_max 的 WATER 点保持
+    原判(高 Sw 致密段=干层口径，规则 deny 已拦，此处兜底)。
+    3-SPS-111D 16 号层修正路径：PHI 9.6%/PERM 0.9-5.6mD/Sw 0.50 →
+    规则不再判 DRY(旧孔隙度带口径废除) → 距离兜底 WATER → 本补偿 OIL。
 
     Returns: (data, 改判点数)（原地修改）。
     """
@@ -26704,11 +27042,45 @@ def rejudge_hc_below_seal(data, gas_data=None, por_hc=None):
             _veto = _veto | (_sw_v > 0.85)
         if _rt_v is not None:
             _veto = _veto | (_rt_v < 1.0)
+        # 【R197】产能护栏：PERM<perm_dry_max 的无产能致密段不补偿——
+        # 气测异常只证明含烃，不能把出不了油的致密段改成油层（干层口径）。
+        _pdm = 0.1 if perm_dry_max is None else float(perm_dry_max)
+        for _pc in ('PERM', 'PERM_LAS'):
+            if _pc in data.columns:
+                _perm_v = pd.to_numeric(data[_pc], errors='coerce')
+                _veto = _veto | (_perm_v < _pdm)
+                break
+        # 【R198 2026-12-25 分异护栏】重力分异一致性：同一砂体（8m 内、
+        # 无泥岩/膏盐隔层口径与 R143 一致）内候选点**上方**存在铁证水层
+        # （Sw>=0.85）→ 不补偿——OWC 之下不应有轻流体，气测异常可能是
+        # 溶解气/运移残留，不能在铁证水层之下"造油"（3-SPS-111D 实测
+        # 6778-6785m Sw=0.95-1.0 铁证水层之下 6787-6791m 曾被补偿成 OIL，
+        # 再被层级整饰降回，判据反复）。铁证水层之上（底水油藏模式）与
+        # 上方无铁证水的独立系统不拦。
+        if _sw_v is not None:
+            _iron = _wm & (_sw_v >= 0.85)
+            _iron_md = np.sort(_md[_iron.values].dropna().values)
+            if len(_iron_md):
+                _rej_md = _md[_rej.values]
+                _pos = np.searchsorted(_iron_md, _rej_md.values,
+                                       side='left') - 1
+                _ok_above = _pos >= 0
+                _dist = np.full(len(_rej_md.values), np.inf)
+                _vd = _rej_md.values[_ok_above] - _iron_md[_pos[_ok_above]]
+                _dist[_ok_above] = _vd
+                _iron_veto = pd.Series(_dist <= 8.0, index=_rej_md.index) \
+                    .reindex(data.index).fillna(False).astype(bool)
+                _n_iv = int((_rej & _iron_veto).sum())
+                if _n_iv:
+                    _rej = _rej & (~_iron_veto)
+                    logger.info("盖层下油气补偿: %d 点因上方8m内有Sw>=0.85"
+                                "铁证水层（重力分异）保持 WATER", _n_iv)
         _n_veto = int((_rej & _veto).sum())
         if _n_veto:
             _rej = _rej & (~_veto)
-            logger.info("盖层下油气补偿: %d 点因 Sw>0.85 或 RT<1.0（水的铁证）"
-                        "被保护，保持原水层结论", _n_veto)
+            logger.info("盖层下油气补偿: %d 点因 Sw>0.85/RT<1.0（水的铁证）或 "
+                        "PERM<%.2f（无产能致密段）被保护，保持原结论",
+                        _n_veto, _pdm)
         n = int(_rej.sum())
         if n == 0:
             logger.info("盖层下油气补偿: 无满足条件点(盖层下WATER储层+气测异常)")

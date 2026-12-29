@@ -25,7 +25,11 @@ import sys
 from logsys.fitz_safe import preload as _fitz_preload  # noqa: E402
 _fitz_preload()
 
-BASE = r'D:\360\src'
+# 【R195】基线路径不再硬编码盘符：项目从 D:\360\src 迁到 F:\360\src 后，
+# 旧常量让 `--check` 直接报「缺少测试数据」，黄金图门禁形同失效。
+# 改为按本文件位置回推项目根（logsys/golden.py → 项目根），可用环境变量覆盖。
+BASE = os.environ.get('LOGINT_HOME') or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
 GOLD_DIR = os.path.join(BASE, 'tests', 'golden')
 GOLD_JSON = os.path.join(GOLD_DIR, 'qlpt_golden.json')
 GOLD_JSON_CMPT = os.path.join(GOLD_DIR, 'cmpt_golden.json')

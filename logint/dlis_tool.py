@@ -142,51 +142,152 @@ def _load_logical_files(path: str):
 
 
 # ────────────── DLIS → DataFrame + 井信息 ────────────── #
+_DEPTH_CANDS = ("DEPTH", "depth", "MD", "md", "DEPT", "z")
+
+
+def _canon_depth(d: pd.DataFrame) -> pd.DataFrame:
+    """把本帧深度列统一命名为 DEPTH，并删除其余深度助记符列。
+
+    【R200 2026-12-28 修复】不同 Frame 的深度通道助记符常不一致
+    （DEPTH/DEPT/MD），pd.concat 合并后 DEPTH 与 DEPT 并存，末尾
+    rename(DEPT→DEPTH) 会造出**重名 DEPTH 列**——`df["DEPTH"]` 返回
+    DataFrame（二维），pd.to_numeric 直接抛
+    "arg must be a list, tuple, 1-d array, or Series"，"DLIS 读取与
+    编辑"整窗报错打不开文件（4-SPS-112 NGI/USIT/NMR/LITHspec 系列
+    全中招）。逐帧先统一命名，重名即不可能发生。
+    """
+    for cand in _DEPTH_CANDS:
+        if cand in d.columns:
+            # 【坑】必须先删其他候选、再改名：若先 rename 成 DEPTH，
+            # 随后 drop 会把刚改好的 DEPTH 当"其他候选"删掉（列整个丢失）
+            for other in _DEPTH_CANDS:
+                if other != cand and other in d.columns:
+                    d = d.drop(columns=[other])
+            if cand != "DEPTH":
+                d = d.rename(columns={cand: "DEPTH"})
+            break
+    return d
+
+
+# Origin 可读/可写字段全集（dlisio 属性名 = dliswriter kwargs 名，个别除外）
+_ORIGIN_KEYS = (
+    "well_id", "well_name", "field_name", "company", "producer_name",
+    "producer_code", "run_nr", "order_number", "api_number", "creation_time",
+    "file_type", "file_set_name", "file_set_nr", "file_nr", "product",
+    "version", "programs", "descent_nr", "uom",
+)
+# dlisio 读出的键 → dliswriter add_origin kwargs（R201 回写映射）
+_WELL_KEY_MAP = {"run_nr": "run_number", "descent_nr": "descent_number",
+                 "file_set_nr": "file_set_number"}
+
+
+def _norm_creation_time(v) -> Optional[str]:
+    """
+    【R201】把 DLIS 标准 DTIME（逗号分隔，如 '2026/08/13,11:10:06.000'）规整为
+    dliswriter 可接受的 '%Y/%m/%d %H:%M:%S'；同时兼容 ISO 8601
+    （%Y-%m-%dT%H:%M:%S）输入。dliswriter 只认空格分隔的两种格式
+    （%Y/%m/%d %H:%M:%S、%Y.%m.%d %H:%M:%S），标准 DLIS 的逗号形式会抛
+    DTimeFormatError——曾导致 add_origin 整体失败、Origin 残缺，进而 FileHeader
+    拿不到 origin_reference 写盘崩溃。无法解析返回 None（调用方丢弃该字段）。
+    """
+    import datetime as _dt
+    if v is None:
+        return None
+    if isinstance(v, _dt.datetime):
+        return v.strftime("%Y/%m/%d %H:%M:%S")
+    t = str(v).strip().replace(",", " ")
+    for frac in (".%f", ""):
+        for f in ("%Y/%m/%d %H:%M:%S", "%Y.%m.%d %H:%M:%S",
+                  "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+            try:
+                return _dt.datetime.strptime(t, f + frac).strftime("%Y/%m/%d %H:%M:%S")
+            except ValueError:
+                pass
+    return None
+
+
+def _ascii_safe(s) -> str:
+    """
+    【R201】dliswriter 的 IDENT/UNITS 属性按 ASCII 序列化，中文/全角字符会抛
+    UnicodeEncodeError 写盘失败（DLIS RP66v1 规范 IDENT 本就限 ASCII 可打印
+    子集）。本函数把非 ASCII 字符剔除、保留 ASCII 部分；结果为空则返回 ''。
+    """
+    try:
+        return str(s).encode('ascii', 'ignore').decode('ascii').strip()
+    except Exception:
+        return ''
+
+
 def _extract_well_info(logical_files) -> Dict[str, Any]:
     """
     从 LogicalFile 提取井信息（dlisio 1.x/0.x 统一属性访问）。
 
+    【R201 2026-12-28 扩全】参照斯伦贝谢 DLIS 读取程序口径：FileHeader
+    （fh_* 键）、Origin 全字段（_ORIGIN_KEYS）、Parameter 参数记录、
+    Channel 注释（long_name）/单位/维度一并读出，供「文件头」「曲线
+    信息」页签查看编辑；save_dlis 回写按同一套键写回。
+
     返回结构与 logInt._extract_las_info 一致:
         {'well': {...}, 'parameter': {...}}
-    well 段: 井名、油田、公司等（扁平字典，值为 str）
-    parameter 段: 额外元信息 + 各 Frame/Channel 描述
+    well 段: 文件头 + Origin 扁平字典（值统一 str，键为 dlisio 属性名）
+    parameter 段: index_type / channel_info / parameter_records
     """
     well: Dict[str, str] = {}
-    parameter: Dict[str, str] = {}
+    parameter: Dict[str, Any] = {}
     channel_info: Dict[str, Any] = {}
+    param_records: List[Dict[str, Any]] = []
 
     for lf in logical_files:
-        # fileheader（属性）
+        # fileheader（属性）：id / 序号 / identifier —— R201 起读全
         fh = getattr(lf, "fileheader", None)
         if fh is not None:
-            try:
-                fn = str(getattr(fh, "filename", "") or getattr(fh, "id", "") or "")
-                if fn:
-                    well.setdefault("filename", fn)
-            except Exception:
-                pass
+            for _src, _dst in (("id", "fh_id"),
+                               ("sequencenr", "fh_sequence_number"),
+                               ("sequence_number", "fh_sequence_number"),
+                               ("identifier", "fh_identifier")):
+                try:
+                    v = getattr(fh, _src, None)
+                    if v is not None and str(v).strip() and _dst not in well:
+                        well[_dst] = str(v).strip()
+                except Exception:
+                    pass
 
-        # origins（属性 → list[Origin]）
+        # origins（属性 → list[Origin]）：R201 起全字段
         for o in getattr(lf, "origins", []) or []:
-            try:
-                # 井名
-                for key, target in (
-                    ("well_name", "well_name"),
-                    ("name", "well_name"),
-                    ("field_name", "field_name"),
-                    ("company", "company"),
-                    ("producer_name", "producer_name"),
-                    ("run_nr", "run_nr"),
-                    ("uom", "uom"),
-                    ("api_number", "api_number"),
-                ):
+            for key in _ORIGIN_KEYS:
+                try:
                     v = getattr(o, key, None)
-                    if v is not None and str(v).strip():
-                        well.setdefault(target, str(v).strip())
-            except Exception:
-                pass
+                except Exception:
+                    continue
+                if v is None or not str(v).strip():
+                    continue
+                if key == "programs" and isinstance(v, (list, tuple)):
+                    v = ", ".join(str(x) for x in v)
+                elif isinstance(v, (list, tuple)) and len(v) == 1:
+                    # 【R201】dlisio 把 UNORM 等多值属性一律返回列表（如 run_nr
+                    # '[12]'），单元素解包成标量，否则回写 int 化失败被跳过
+                    v = v[0]
+                well.setdefault(key, str(v).strip())
 
-        # channels → parameter.channel_info
+        # parameters（属性 → list[Parameter]）：参数记录（类似 LAS 其他段）
+        for p in getattr(lf, "parameters", []) or []:
+            try:
+                pname = str(getattr(p, "name", "") or "").strip()
+                pvals = getattr(p, "values", None)
+                if not pname or pvals is None:
+                    continue
+                _arr = np.asarray(pvals).ravel()
+                _vals = [x.item() if hasattr(x, "item") else x
+                         for x in _arr.tolist()[:64]]
+                param_records.append({
+                    "name": pname,
+                    "long_name": str(getattr(p, "long_name", "") or ""),
+                    "values": _vals,
+                })
+            except Exception:
+                continue
+
+        # channels → parameter.channel_info（R201 增维度）
         for ch in getattr(lf, "channels", []) or []:
             try:
                 ch_name = str(getattr(ch, "name", "") or "").strip()
@@ -194,9 +295,14 @@ def _extract_well_info(logical_files) -> Dict[str, Any]:
                     continue
                 ch_unit = str(getattr(ch, "units", "") or "").strip()
                 ch_desc = str(getattr(ch, "long_name", "") or "").strip()
+                try:
+                    _dim = int(np.asarray(getattr(ch, "dimension", 1)).ravel()[0])
+                except Exception:
+                    _dim = 1
                 channel_info[ch_name] = {
                     "unit": ch_unit,
                     "description": ch_desc,
+                    "dimension": _dim,
                 }
             except Exception:
                 continue
@@ -213,11 +319,12 @@ def _extract_well_info(logical_files) -> Dict[str, Any]:
 
     if channel_info:
         parameter["channel_info"] = channel_info
+    if param_records:
+        parameter["parameter_records"] = param_records
 
     # DLIS 不像 LAS 有显式 parameter 区，把 well 里未归类的杂项透传到 parameter
     for k, v in list(well.items()):
-        if k in ("filename", "well_name", "field_name", "company",
-                 "producer_name", "run_nr", "uom", "api_number"):
+        if k in _ORIGIN_KEYS or k.startswith("fh_"):
             continue
         parameter.setdefault(k, v)
 
@@ -298,7 +405,7 @@ def _frames_to_dataframe(logical_files) -> pd.DataFrame:
                     _tb.print_exc(limit=2)
                 continue
             if len(df):
-                frames_data.append(df)
+                frames_data.append(_canon_depth(df))
 
     _LAST_PARSE_STATS.clear()
     _LAST_PARSE_STATS.update({
@@ -365,13 +472,18 @@ def _frames_to_dataframe(logical_files) -> pd.DataFrame:
         else:
             df = pd.concat(frames_data, ignore_index=True)
 
-    # 深度列置顶（统一叫 DEPTH）
-    for cand in ("DEPTH", "depth", "MD", "md", "DEPT", "z"):
+    # 【R200】重名防御：任何合并路径残留的重名列都会让 df[col] 变
+    # DataFrame（二维），下游 pd.to_numeric/统计全部报 TypeError
+    df = df.loc[:, ~df.columns.duplicated(keep="first")]
+    # 深度列置顶（统一叫 DEPTH；逐帧已在 _canon_depth 统一，此处兜底）
+    for cand in _DEPTH_CANDS:
         if cand in df.columns and cand != "DEPTH":
             df = df.rename(columns={cand: "DEPTH"})
             break
     # 深度列转数值、去重复
     if "DEPTH" in df.columns:
+        if isinstance(df["DEPTH"], pd.DataFrame):
+            df = df.loc[:, ~df.columns.duplicated(keep="first")]
         df["DEPTH"] = pd.to_numeric(df["DEPTH"], errors="coerce")
         df = df.sort_values("DEPTH").reset_index(drop=True)
     return df
@@ -633,6 +745,73 @@ class DlisTool:
             raise ValueError(f'曲线 {curve_name} 无原始值快照可恢复')
         self._require_df()[curve_name] = self._original_df[curve_name].values
 
+    # ──────── 元数据编辑（R201：文件头/曲线注释，另存 DLIS 时写盘）──────── #
+    def set_well_info(self, key, value) -> None:
+        """修改文件头/Origin 字段（内存生效，另存 DLIS 时写盘）。
+
+        key 为 _extract_well_info 读出的扁平键：fh_id/fh_sequence_number/
+        fh_identifier（文件头）与 _ORIGIN_KEYS（Origin 全字段）。
+        """
+        self._require_df()
+        key = str(key).strip()
+        if not key:
+            raise ValueError('字段名不能为空')
+        val = '' if value is None else str(value).strip()
+        self.info.setdefault('well', {})[key] = val
+
+    def set_channel_info(self, curve_name, unit=None, description=None) -> None:
+        """修改曲线注释（long_name）/单位（内存生效，另存 DLIS 时写盘）。"""
+        self._check_curve(curve_name)
+        ch = ((self.info.setdefault('parameter', {})
+               .setdefault('channel_info', {}))
+              .setdefault(curve_name, {}))
+        if unit is not None:
+            ch['unit'] = str(unit).strip()
+        if description is not None:
+            ch['description'] = str(description)
+
+    def add_curve(self, curve_name, values, unit='', description='') -> None:
+        """新增曲线：标量（常量列）或与深度等长的一维序列。"""
+        df = self._require_df()
+        name = str(curve_name).strip()
+        if not name:
+            raise ValueError('曲线名不能为空')
+        if name in df.columns:
+            raise ValueError(f'曲线已存在: {name}')
+        n = len(df)
+        if np.isscalar(values):
+            arr = np.full(n, float(values), dtype=float)
+        else:
+            arr = np.asarray(values, dtype=float)
+            if arr.ndim != 1 or len(arr) != n:
+                raise ValueError(f'新增曲线长度需等于深度点数 {n}')
+        df[name] = arr
+        # 新增曲线写入原值快照（同值），「恢复原值」语义一致
+        if self._original_df is not None and name not in self._original_df.columns:
+            self._original_df[name] = arr
+        if unit or description:
+            ((self.info.setdefault('parameter', {})
+              .setdefault('channel_info', {}))
+             .setdefault(name, {})).update(
+                {'unit': str(unit or ''), 'description': str(description or ''),
+                 'dimension': 1})
+
+    def move_curve(self, curve_name, delta) -> None:
+        """曲线在 Frame 内排序：delta=-1 上移 / +1 下移。"""
+        df = self._require_df()
+        self._check_curve(curve_name)
+        if curve_name == 'DEPTH':
+            raise ValueError('深度列不参与排序')
+        cols = list(df.columns)
+        i = cols.index(curve_name)
+        j = i + int(delta)
+        if j < 0 or j >= len(cols):
+            raise ValueError('已到边界，无法再移动')
+        cols[i], cols[j] = cols[j], cols[i]
+        self.df = df[cols]
+        if self._original_df is not None:
+            self._original_df = self._original_df[cols]
+
     def curve_summary(self, curve_name: str) -> Dict[str, Any]:
         """曲线统计：数点、有效/空值、极值/均值、维度与单位。"""
         self._check_curve(curve_name)
@@ -676,28 +855,90 @@ class DlisTool:
                 "为避免保存未修改的原文件副本，已中止写盘") from e
 
     def _write_dlis_via_dliswriter(self, fp: str) -> None:
-        """用 dliswriter 把 self.df 写为全新 DLIS 文件。"""
+        """用 dliswriter 把 self.df 写为全新 DLIS 文件。
+
+        【R201 2026-12-28】除曲线数据外，「文件头」页签编辑的
+        FileHeader（fh_* 键）、Origin 全字段（_ORIGIN_KEYS，经
+        _WELL_KEY_MAP 映射到 dliswriter kwargs）、「曲线信息」页签
+        编辑的 long_name/units、Parameter 参数记录一并写盘。
+        """
         import dliswriter
 
         dlis = dliswriter.DLISFile()
-        lf = dlis.add_logical_file()
+        _w = self.info.get("well") if isinstance(self.info, dict) else None
+        if isinstance(_w, str):
+            # data_ops.export_curves 等老调用方传 {'well': '井名字符串'}
+            _w = {'well_name': _w}
+        elif not isinstance(_w, dict):
+            _w = {}
+        _fh_id = _ascii_safe(_w.get('fh_id') or 'FILE-HEADER') or 'FILE-HEADER'
+        try:
+            _fh_seq = int(float(str(_w.get('fh_sequence_number') or 1)))
+        except (TypeError, ValueError):
+            _fh_seq = 1
+        # DLIS 规范：FileHeader identifier 为单字符（dliswriter 强校验）
+        _fh_ident = (str(_w.get('fh_identifier') or '0').strip() or '0')[:1]
+        lf = dlis.add_logical_file(fh_id=_fh_id, fh_sequence_number=_fh_seq,
+                                   fh_identifier=_fh_ident)
 
-        # Origin（dliswriter 要求至少一个）
-        _w = self.info.get("well") or {}
+        # Origin（dliswriter 要求至少一个）：全字段写回
         well = (_w.get("well_name") if isinstance(_w, dict) else None) \
             or self.info.get("well_name") or self.info.get("name") or "UNKNOWN"
-        field = ((_w.get("field_name") if isinstance(_w, dict) else None)
-                 or self.info.get("field") or self.info.get("field_name") or "")
-        company = ((_w.get("company") if isinstance(_w, dict) else None)
-                   or self.info.get("company") or self.info.get("producer") or "")
+        _origin_kwargs = {}
+        for k in _ORIGIN_KEYS:
+            v = _w.get(k)
+            if v is None or str(v).strip() == '':
+                continue
+            dk = _WELL_KEY_MAP.get(k, k)
+            if dk in ('producer_code', 'run_number', 'file_number',
+                      'file_set_number', 'descent_number'):
+                try:
+                    v = int(float(str(v)))
+                except (TypeError, ValueError):
+                    continue
+            elif dk == 'programs':
+                v = [s.strip() for s in str(v).split(',') if s.strip()]
+                if not v:
+                    continue
+            elif dk == 'creation_time':
+                v = _norm_creation_time(v)
+                if not v:
+                    continue
+            else:
+                v = _ascii_safe(v)
+                if not v:
+                    continue
+            _origin_kwargs[dk] = v
+        _origin_kwargs.setdefault('well_name', str(well))
+        # 【R201 坑】dliswriter add_origin 失败会把残缺 OriginItem 留在集合里
+        # （构造器先注册后转属性），使回退 Origin 成为第 2 个，触发不了其
+        # "首个 Origin 自动绑定 origin_reference" 逻辑 → FileHeader 写盘崩溃。
+        # 故失败后先按快照过滤掉残留条目，再回退；并显式补绑 FileHeader。
         try:
-            lf.add_origin("ORIGIN", well_name=str(well), field_name=str(field),
-                          company=str(company))
+            from dliswriter.logical_record.eflr_types import OriginSet as _OS
+            _known = set(lf._eflr_sets.get_all_items_for_set_type(_OS))
         except Exception:
+            _OS, _known = None, set()
+        try:
+            lf.add_origin("ORIGIN", **_origin_kwargs)
+        except Exception:
+            try:
+                for _s in lf._eflr_sets.get_all_items_for_set_type(_OS):
+                    _s._eflr_item_list = [it for it in _s._eflr_item_list
+                                          if it in _known]
+            except Exception:
+                pass
             try:
                 lf.add_origin("ORIGIN", well_name=str(well))
             except Exception:
                 pass
+        # FileHeader origin_reference 显式绑定（不依赖 dliswriter 的 count==1 内部逻辑）
+        try:
+            if lf.file_header_item.origin_reference is None \
+                    and lf.default_origin_reference is not None:
+                lf.file_header_item.origin_reference = lf.default_origin_reference
+        except Exception:
+            pass
 
         # 找深度列（作为 Frame index + spacing）
         dep_col = None
@@ -768,12 +1009,27 @@ class DlisTool:
                     continue
             arr = np.where(np.isfinite(arr), arr, np.nan)
             _nm = _dep_name if (dep_col and col == dep_col) else _uniq_name(col)
-            try:
-                ch = lf.add_channel(_nm, data=arr)
-                channels.append(ch)
-            except Exception:
-                # 极个别 mnemonic / dtype 不兼容：跳过，不拖垮整份 DLIS
-                continue
+            # 【R201】曲线注释（long_name）与单位随「曲线信息」页签编辑写盘；
+            # 助记符限 8 字符，全名进 long_name
+            _meta = ((self.info.get('parameter') or {}).get('channel_info')
+                     or {}).get(col) or {}
+            _ln = _ascii_safe(_meta.get('description') or '')
+            _un = _ascii_safe(_meta.get('unit') or '')
+            ch = None
+            if _ln or _un:
+                try:
+                    ch = lf.add_channel(_nm, data=arr,
+                                        long_name=_ln or None,
+                                        units=_un or None)
+                except Exception:
+                    ch = None
+            if ch is None:
+                try:
+                    ch = lf.add_channel(_nm, data=arr)
+                except Exception:
+                    # 极个别 mnemonic / dtype 不兼容：跳过，不拖垮整份 DLIS
+                    continue
+            channels.append(ch)
 
         if not channels:
             raise RuntimeError("没有可用的曲线写入 DLIS")
@@ -789,6 +1045,35 @@ class DlisTool:
                          index_type=index_type, spacing=spacing)
         except TypeError:
             lf.add_frame("FRAME", channels=channels, index_type=index_type)
+
+        # 【R201】Parameter 参数记录回写（类似 LAS 其他段；单条失败跳过，
+        # 不拖垮整份文件）
+        for _p in ((self.info.get('parameter') or {}).get('parameter_records')
+                   or []):
+            try:
+                _pn = str(_p.get('name') or '').strip()
+                _pv = _p.get('values') or []
+                if not _pn or not _pv:
+                    continue
+                _pln = _ascii_safe(_p.get('long_name') or '') or None
+                _pv = [(_ascii_safe(x) if isinstance(x, str) else x) for x in _pv]
+                # 【R201】RP66 规范：多值 Parameter 必须挂 Zone；dliswriter 强校验。
+                # 读取时未捕获 Zone 元数据，无 Zone 多值只保首值并记诊断。
+                if len(_pv) > 1:
+                    self.diagnostics.setdefault(
+                        'skip_multi_value_params', []).append(_pn)
+                    _pv = _pv[:1]
+                if len(_pv) == 1:
+                    try:
+                        lf.add_parameter(_pn[:64], long_name=_pln,
+                                         values=[[_pv[0]]], dimension=[1])
+                    except Exception:
+                        lf.add_parameter(_pn[:64], values=[[_pv[0]]])
+                else:
+                    lf.add_parameter(_pn[:64], long_name=_pln, values=[_pv],
+                                     dimension=[len(_pv)])
+            except Exception:
+                continue
 
         # 写文件
         dlis.write(str(fp))

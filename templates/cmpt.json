@@ -207,6 +207,7 @@
       1,
       1,
       1,
+      1,
       1
     ],
     "widths_with_gas": [
@@ -214,6 +215,7 @@
       1,
       1,
       0.5,
+      1,
       1,
       1,
       "gas",
@@ -325,7 +327,7 @@
         ]
       }
     },
-    "note": "道宽度比例：widths_no_gas 为无气测 10 道（岩性/电阻率/孔隙度/深度/Sw/孔隙度2/岩性填充/沉积相/剖面/解释），widths_with_gas 为有气测 11 道，\"gas\" 由 gas_track_width 参数替换；raw_curves/valid_curves 为有效曲线候选表（按此顺序识别绘制）；resistivity 为电阻率曲线识别别名表（传统/阵列感应 AT/多阵列 M2R）。",
+    "note": "道宽度比例：widths_no_gas 为无气测 10 道（岩性/电阻率/孔隙度/深度/Sw/孔隙度2/岩性填充/沉积相/剖面/解释），widths_with_gas 为有气测 11 道，\"gas\" 由 gas_track_width 参数替换；raw_curves/valid_curves 为有效曲线候选表（按此顺序识别绘制）；resistivity 为电阻率曲线识别别名表（传统/阵列感应 AT/多阵列 M2R）。【R196 2026-12-25】新增核磁道 NMR（MBVM 可动/MPHS 总孔隙度 pu 0-50 线性 + PERM mD 0.2-2000 对数），enabled=auto：有 MR 曲线（MBVM/MPHE/MPHS）才开道，综合图带入核磁解释结果。",
     "layout": [
       {
         "id": "LITHO",
@@ -362,6 +364,12 @@
         "name": "含水饱和度道",
         "width": 1.0,
         "enabled": true
+      },
+      {
+        "id": "NMR",
+        "name": "核磁道",
+        "width": 1.0,
+        "enabled": "auto"
       },
       {
         "id": "GAS",
@@ -427,6 +435,41 @@
       },
       "INTERP": {
         "name": "解释结论道"
+      },
+      "NMR": {
+        "name": "核磁道",
+        "curves": [
+          {
+            "column": "MBVM",
+            "label": "MBVM 可动流体",
+            "color": "#1f77b4",
+            "linestyle": "--",
+            "linewidth": 0.9,
+            "scale": "lin",
+            "xmin": 0,
+            "xmax": 50
+          },
+          {
+            "column": "MPHS",
+            "label": "MPHS 总孔隙度",
+            "color": "#000000",
+            "linestyle": "-",
+            "linewidth": 0.9,
+            "scale": "lin",
+            "xmin": 0,
+            "xmax": 50
+          },
+          {
+            "column": "PERM",
+            "label": "PERM 渗透率",
+            "color": "#2ca02c",
+            "linestyle": "-",
+            "linewidth": 0.9,
+            "scale": "log",
+            "xmin": 0.2,
+            "xmax": 2000
+          }
+        ]
       }
     }
   },

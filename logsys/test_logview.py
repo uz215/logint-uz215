@@ -933,6 +933,108 @@ def test_r135_grid():
           and "if not getattr(spec, 'enabled', True)" in src)
 
 
+def test_r195_curve_filter_cutoff_stats():
+    """【R195】显示滤波 / 截止线 / 统计：纯函数 + 真画布渲染 + 布局往返 + 接线。"""
+    import pandas as pd
+    from matplotlib.figure import Figure
+
+    base = np.array([1.0, 1.0, 1.0, 9.0, 1.0, 1.0, 1.0, 1.0])
+    check('R195 均值平滑按窗取邻域',
+          np.allclose(lv.smooth_values(base, 3, 'mean')[2:5], 11.0 / 3))
+    check('R195 中值滤掉单点尖峰',
+          np.allclose(lv.smooth_values(base, 3, 'median'), np.ones_like(base)))
+    check('R195 平滑关闭/单点窗原样返回',
+          np.array_equal(lv.smooth_values(base, 0), base)
+          and np.array_equal(lv.smooth_values(base, 1), base))
+    gap = np.array([1.0, np.nan, np.nan, np.nan, np.nan, 2.0])
+    gs = lv.smooth_values(gap, 3, 'mean')
+    check('R195 平滑不把空井段补出假值', bool(np.isnan(gs[2]) and np.isnan(gs[3])))
+
+    st = lv.curve_stats(np.arange(1, 101, dtype=float), 'lin', bins=10)
+    check('R195 统计分位与直方图分箱',
+          st['n'] == 100 and abs(st['p50'] - 50.5) < 0.51
+          and int(st['counts'].sum()) == 100 and len(st['counts']) == 10)
+    stl = lv.curve_stats(np.array([-5.0, 0.0, 1.0, 10.0]), 'log', bins=4)
+    check('R195 对数统计只取正值', stl['n'] == 2 and stl['min'] == 1.0)
+    check('R195 常量曲线统计不炸',
+          lv.curve_stats(np.full(10, 3.0), 'lin')['n'] == 10)
+
+    cuts = lv.normalize_cutoffs([0.5, {'value': 0.2, 'fill': 'right'},
+                                 {'value': 'x'}, 0.5, None])
+    check('R195 截止线规范化（去脏/去重/升序/缺省色）',
+          [c['value'] for c in cuts] == [0.2, 0.5]
+          and cuts[0]['fill'] == 'right' and cuts[0]['color'].startswith('#'))
+
+    md = np.arange(100.0, 121.0, 1.0)
+    df = pd.DataFrame({'MD': md,
+                       'VSH': np.linspace(0.1, 0.9, md.size),
+                       'CNL': np.linspace(45.0, 0.0, md.size)})
+    wd = types.SimpleNamespace(df=df, depth=md, columns=list(df.columns),
+                               has_data=True, depth_unit='m')
+    spec = lv.CurveSpec(column='VSH', scale='lin', xmin=0.0, xmax=1.0,
+                        cutoffs=[lv.cutoff_entry(0.5, '#d62728', 'right'),
+                                 lv.cutoff_entry(2.0, '#000000', 'none')])
+    fig = Figure()
+    ax = fig.add_subplot(111)
+    cvs = _bare_canvas(well_data=wd, top=100.0, bottom=120.0, depth_col='MD')
+    cvs._draw_curve_track(ax, lv.TrackSpec(id='T', name='泥质', kind='curve',
+                                           curves=[spec]), 400)
+    vlines = [ln for ln in ax.lines
+              if len(ln.get_xdata()) == 2 and ln.get_xdata()[0] == ln.get_xdata()[-1]]
+    check('R195 截止线只画刻度范围内的值', len(vlines) == 1)
+    check('R195 截止线坐标按本条曲线刻度换算',
+          bool(np.allclose(vlines[0].get_xdata()[0], 0.5)))
+    check('R195 超限充填只填指定一侧', len(ax.collections) == 1)
+
+    spec_rev = lv.CurveSpec(column='CNL', scale='lin', xmin=45.0, xmax=0.0)
+    u = lv.TrackCanvas._curve_x_to_unit(np.array([30.0]), 'lin', 45.0, 0.0)
+    check('R195 反向刻度下截止位置仍按同一把尺换算',
+          u is not None and abs(float(u[0]) - 1.0 / 3.0) < 1e-9)
+    ax2 = Figure().add_subplot(111)
+    spec_rev.cutoffs = [lv.cutoff_entry(30.0, '#1f77b4', 'left')]
+    n_draw = cvs._draw_curve_cutoffs(ax2, spec_rev, 45.0, 0.0, 0.0, 1.0)
+    check('R195 截止线渲染返回条数', n_draw == 1 and len(ax2.collections) == 1)
+
+    # 显示滤波必须真的作用在曲线数据上：包络抽稀保留极值，不先滤就滤不掉尖峰
+    df2 = pd.DataFrame({'MD': md, 'GR': np.full(md.size, 90.0)})
+    df2.loc[5, 'GR'] = 900.0
+    wd2 = types.SimpleNamespace(df=df2, depth=md, columns=list(df2.columns),
+                                has_data=True, depth_unit='m')
+    cvs2 = _bare_canvas(well_data=wd2, top=100.0, bottom=120.0, depth_col='MD')
+    raw_spec = lv.CurveSpec(column='GR', xmin=0.0, xmax=1000.0)
+    filt_spec = lv.CurveSpec(column='GR', xmin=0.0, xmax=1000.0,
+                             smooth=5, smooth_mode='median')
+    peaks = []
+    for sp in (raw_spec, filt_spec):
+        axx = Figure().add_subplot(111)
+        cvs2._draw_curve_track(axx, lv.TrackSpec(id='G', name='GR', kind='curve',
+                                                curves=[sp]), 400)
+        peaks.append(float(np.nanmax(axx.lines[0].get_xdata())))
+    check('R195 显示滤波压低尖峰（未滤波时应保留）',
+          peaks[0] > 0.85 and peaks[1] < 0.5)
+
+    tr = lv.TrackSpec(id='T', name='泥质', kind='curve', curves=[filt_spec])
+    back = lv.TrackSpec.from_dict(json.loads(json.dumps(tr.to_dict())))
+    check('R195 滤波/截止线随布局往返',
+          back.curves[0].smooth == 5 and back.curves[0].smooth_mode == 'median'
+          and len(back.curves[0].cutoffs) == 0)
+    old = lv.TrackSpec.from_dict({'id': 'X', 'curves': [{'column': 'GR'}]})
+    check('R195 旧布局（无新字段）照常载入',
+          old.curves[0].smooth == 0 and old.curves[0].cutoffs == []
+          and old.curves[0].smooth_mode == 'mean')
+
+    src = open(os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), 'logvis.py'), encoding='utf-8').read()
+    check('R195 树上标出滤波/截止线', '✂' in src and '~{int(c.smooth)}' in src)
+    check('R195 统计页签与截止快捷键已接线',
+          "addTab(tab_stat, '统计')" in src and '设截止' in src
+          and '_edit_cutoff_selected' in src and 'Ctrl+Shift+K' in src)
+    from . import golden as _gd
+    check('R195 黄金图基线路径按项目位置解析（不再写死盘符）',
+          os.path.exists(_gd.PROC) and os.path.exists(_gd.INFO)
+          and not getattr(_gd, 'BASE', '').startswith('D:') )
+
+
 def main():
     test_layout_fallback_matches_logvis()
     test_layout_conditions()
@@ -964,6 +1066,7 @@ def main():
     test_r134_track_frames_and_no_interp_text()
     test_r136_profile_proportional()
     test_r135_grid()
+    test_r195_curve_filter_cutoff_stats()
     print('\n结果: %d 通过, %d 失败' % (len(PASS), len(FAIL)))
     if FAIL:
         print('失败项:')

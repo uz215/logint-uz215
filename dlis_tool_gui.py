@@ -1,11 +1,16 @@
 """
 dlis_tool_gui.py
-DLIS 读取与编辑工具（数据菜单独立功能）：单文件 + 批量，支持任意 DLIS 文件。
+DLIS 读写工具（数据菜单独立功能）：单文件 + 批量，支持任意 DLIS 文件。
 
 【R83】GUI 由 tkinter 迁移到 PyQt5。
 【R190】接入主界面「数据」菜单，支持二维通道读取、曲线诊断与统计、
         偏移 / 缩放 / 深度平移 / 替换 / 重命名 / 删除 / 恢复原值，
         另存 DLIS（真实回写，自动备份原文件）或导出 LAS / CSV / XLSX。
+【R201 2026-12-28】参照斯伦贝谢 DLIS 读取程序升级为"DLIS 读写"：
+        页签化（数据编辑 / 文件头 / 曲线信息 / 批量）——文件头
+        （FileHeader + Origin 全字段）读取与编辑回写、曲线注释
+        （long_name）/单位查看编辑、新增曲线（常量/表达式/复制）、
+        曲线排序、Parameter 参数记录回写。
 """
 import os
 import shutil
@@ -13,20 +18,23 @@ import shutil
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QLineEdit,
-    QComboBox, QListWidget, QTextEdit, QTabWidget, QFrame,
+    QComboBox, QListWidget, QTextEdit, QTabWidget, QFrame, QDialog,
+    QDialogButtonBox, QFormLayout, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QHBoxLayout, QGridLayout,
 )
 from logsys import qtgui as _qg
-from logint.dlis_tool import DlisTool
+from logint.dlis_tool import DlisTool, _is_array_column
 
 
 class DlisToolWindow(QMainWindow):
     def __init__(self, parent=None, init_file=''):
         super().__init__(parent)
-        self.setWindowTitle('DLIS 读取与编辑 | logint-win-f360')
-        self.resize(880, 720)
+        self.setWindowTitle('DLIS 读写 | logint-win-f360')
+        self.resize(960, 760)
         self.tool = DlisTool()
         self.in_file = ''
+        self._well_updating = False
+        self._ch_updating = False
         self.build_ui()
         self.fill_config()
         if init_file and os.path.isfile(init_file):
@@ -47,8 +55,8 @@ class DlisToolWindow(QMainWindow):
         top_bar.addStretch(1)
         root.addLayout(top_bar)
 
-        tabs = QTabWidget()
-        root.addWidget(tabs, 1)
+        self.tabs = QTabWidget()   # R201：挂到 self，供测试/冒烟访问页签
+        root.addWidget(self.tabs, 1)
 
         # ========== 单文件 ==========
         single = QWidget()
@@ -107,6 +115,9 @@ class DlisToolWindow(QMainWindow):
         self.rename_entry.setPlaceholderText('新曲线名')
         row2.addWidget(self.rename_entry)
         for text, slot in (('重命名', self.rename_selected),
+                           ('新增曲线', self.add_curve_dialog),
+                           ('上移', self._move_up),
+                           ('下移', self._move_down),
                            ('删除曲线', self.delete_selected),
                            ('恢复原值', self.restore_selected),
                            ('重新读取', self.reload_file)):
@@ -128,7 +139,43 @@ class DlisToolWindow(QMainWindow):
             export_frame.addWidget(b)
         export_frame.addStretch(1)
         sl.addLayout(export_frame)
-        tabs.addTab(single, '单文件处理')
+        self.tabs.addTab(single, '数据编辑')
+
+        # ========== 文件头（R201）==========
+        hdr = QWidget()
+        hl = QVBoxLayout(hdr)
+        hl.addWidget(QLabel(
+            '文件头 / Origin 全字段（双击"值"列编辑，另存 DLIS 时写盘）'))
+        self.well_table = QTableWidget(0, 2)
+        self.well_table.setHorizontalHeaderLabels(['字段', '值'])
+        self.well_table.horizontalHeader().setStretchLastSection(True)
+        self.well_table.setColumnWidth(0, 200)
+        self.well_table.itemChanged.connect(self._on_well_item_changed)
+        hl.addWidget(self.well_table, 1)
+        hb = QHBoxLayout()
+        hb.addWidget(QLabel(
+            '支持：fh_id / fh_sequence_number / fh_identifier（文件头）与 '
+            'well_id、well_name、field_name、company、producer_name、'
+            'run_nr、order_number、creation_time 等 Origin 字段'))
+        hb.addStretch(1)
+        hl.addLayout(hb)
+        self.tabs.addTab(hdr, '文件头')
+
+        # ========== 曲线信息（R201）==========
+        chinfo = QWidget()
+        cil = QVBoxLayout(chinfo)
+        cil.addWidget(QLabel(
+            '曲线信息（双击"单位/注释"列编辑——注释写 long_name，'
+            '助记符限 8 字符全名进注释）'))
+        self.channel_table = QTableWidget(0, 4)
+        self.channel_table.setHorizontalHeaderLabels(
+            ['曲线名', '单位', '注释（long_name）', '维度'])
+        self.channel_table.horizontalHeader().setStretchLastSection(True)
+        self.channel_table.setColumnWidth(0, 160)
+        self.channel_table.setColumnWidth(1, 110)
+        self.channel_table.itemChanged.connect(self._on_channel_item_changed)
+        cil.addWidget(self.channel_table, 1)
+        self.tabs.addTab(chinfo, '曲线信息')
 
         # ========== 批量 ==========
         batch = QWidget()
@@ -169,7 +216,7 @@ class DlisToolWindow(QMainWindow):
         self.batch_log = QTextEdit()
         self.batch_log.setReadOnly(True)
         bl.addWidget(self.batch_log, 1)
-        tabs.addTab(batch, '批量文件夹处理')
+        self.tabs.addTab(batch, '批量文件夹处理')
 
     # -- 配置 --------------------------------------------------------------
     def fill_config(self):
@@ -213,6 +260,8 @@ class DlisToolWindow(QMainWindow):
                dg.get('parsed_frames', '?'), dg.get('array_channels', 0),
                dg.get('frame_failures', 0), len(df.columns)))
         self._refresh_curve_list()
+        self._refresh_well_table()
+        self._refresh_channel_table()
         if not quiet:
             _qg.info('成功', 'DLIS读取完成：%d 点 × %d 曲线' % df.shape, self)
         return df
@@ -362,6 +411,150 @@ class DlisToolWindow(QMainWindow):
             _qg.info('完成', '%s 已恢复原始值' % name, self)
         except Exception as e:
             _qg.error('错误', str(e), self)
+
+    # -- 文件头 / 曲线信息（R201）------------------------------------------
+    def _refresh_well_table(self):
+        """文件头页签：字段/值表格，值列可编辑。"""
+        self._well_updating = True
+        try:
+            well = (self.tool.info or {}).get('well') or {}
+            self.well_table.setRowCount(len(well))
+            for r, (k, v) in enumerate(sorted(well.items())):
+                ki = QTableWidgetItem(str(k))
+                ki.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+                vi = QTableWidgetItem('' if v is None else str(v))
+                self.well_table.setItem(r, 0, ki)
+                self.well_table.setItem(r, 1, vi)
+        finally:
+            self._well_updating = False
+
+    def _on_well_item_changed(self, item):
+        if self._well_updating or item.column() != 1 or self.tool.df is None:
+            return
+        key = self.well_table.item(item.row(), 0)
+        if key is None:
+            return
+        try:
+            self.tool.set_well_info(key.text(), item.text())
+        except Exception as e:
+            _qg.error('错误', str(e), self)
+
+    def _refresh_channel_table(self):
+        """曲线信息页签：曲线名/单位/注释/维度，单位与注释列可编辑。"""
+        self._ch_updating = True
+        try:
+            df = self.tool.df
+            ch = ((self.tool.info or {}).get('parameter') or {}) \
+                .get('channel_info') or {}
+            if df is None:
+                self.channel_table.setRowCount(0)
+                return
+            self.channel_table.setRowCount(len(df.columns))
+            for r, c in enumerate(df.columns):
+                meta = ch.get(c) or {}
+                ni = QTableWidgetItem(str(c))
+                ni.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+                ui = QTableWidgetItem(str(meta.get('unit') or ''))
+                di = QTableWidgetItem(str(meta.get('description') or ''))
+                try:
+                    dim = str(meta.get('dimension') or
+                              (2 if _is_array_column(df[c]) else 1))
+                except Exception:
+                    dim = '1'
+                ti = QTableWidgetItem(dim)
+                ti.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+                self.channel_table.setItem(r, 0, ni)
+                self.channel_table.setItem(r, 1, ui)
+                self.channel_table.setItem(r, 2, di)
+                self.channel_table.setItem(r, 3, ti)
+        finally:
+            self._ch_updating = False
+
+    def _on_channel_item_changed(self, item):
+        if self._ch_updating or item.column() not in (1, 2) or self.tool.df is None:
+            return
+        ni = self.channel_table.item(item.row(), 0)
+        if ni is None:
+            return
+        try:
+            if item.column() == 1:
+                self.tool.set_channel_info(ni.text(), unit=item.text())
+            else:
+                self.tool.set_channel_info(ni.text(), description=item.text())
+        except Exception as e:
+            _qg.error('错误', str(e), self)
+
+    def add_curve_dialog(self):
+        """新增曲线：常量 / 表达式（pandas eval，反引号引用列名）/ 复制现有。"""
+        if self.tool.df is None:
+            _qg.warn('提示', '请先打开 DLIS 文件', self)
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle('新增曲线')
+        form = QFormLayout(dlg)
+        name_e = QLineEdit()
+        form.addRow('曲线名：', name_e)
+        mode_c = QComboBox()
+        mode_c.addItems(['常量', '表达式（如 RT*2 / (RT+GR)/2）', '复制现有曲线'])
+        form.addRow('方式：', mode_c)
+        val_e = QLineEdit()
+        val_e.setPlaceholderText('常量值 / 表达式（列名可用反引号包裹）')
+        form.addRow('值 / 表达式：', val_e)
+        src_c = QComboBox()
+        src_c.addItems([str(c) for c in self.tool.df.columns])
+        form.addRow('源曲线（复制时用）：', src_c)
+        unit_e = QLineEdit()
+        form.addRow('单位：', unit_e)
+        desc_e = QLineEdit()
+        form.addRow('注释（long_name）：', desc_e)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        name = name_e.text().strip()
+        if not name:
+            _qg.warn('提示', '曲线名不能为空', self)
+            return
+        try:
+            mode = mode_c.currentText()
+            if mode.startswith('常量'):
+                self.tool.add_curve(name, float(val_e.text().strip()),
+                                    unit_e.text(), desc_e.text())
+            elif mode.startswith('复制'):
+                src = src_c.currentText()
+                self.tool.add_curve(name, self.tool.df[src].to_numpy(float),
+                                    unit_e.text(), desc_e.text())
+            else:
+                expr = val_e.text().strip()
+                if not expr:
+                    raise ValueError('表达式不能为空')
+                res = self.tool.df.eval(expr)
+                self.tool.add_curve(name, res.to_numpy(float),
+                                    unit_e.text(), desc_e.text())
+            self._refresh_curve_list(select=name)
+            self._refresh_channel_table()
+            _qg.info('完成', '已新增曲线 %s' % name, self)
+        except Exception as e:
+            _qg.error('新增失败', str(e), self)
+
+    def _move_selected(self, delta):
+        name = self._selected_curve()
+        if name is None:
+            return
+        try:
+            self.tool.move_curve(name, delta)
+            self._refresh_curve_list(select=name)
+            self._refresh_channel_table()
+        except Exception as e:
+            _qg.error('错误', str(e), self)
+
+    def _move_up(self):
+        self._move_selected(-1)
+
+    def _move_down(self):
+        self._move_selected(1)
 
     def save_dlis(self):
         d, fn = self._default_out('.dlis')
